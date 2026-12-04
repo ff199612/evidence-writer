@@ -25,11 +25,17 @@ async function main(): Promise<void> {
       const store = new Store(config);
       const port = Number(process.env.WEB_PORT ?? 5173);
       const staticDir = join(process.cwd(), 'web-dist');
+      const addinDir = join(process.cwd(), 'word-addin-dist');
+      const addinReady = existsSync(join(addinDir, 'taskpane.html'));
       const app = createWebApp(store, config, {
         staticDir: existsSync(join(staticDir, 'index.html')) ? staticDir : undefined,
+        addinDir: addinReady ? addinDir : undefined,
       });
       app.listen(port, '127.0.0.1', () => {
         console.log(`evidence-writer web UI: http://127.0.0.1:${port}`);
+        if (addinReady) {
+          console.log(`Word add-in: http://127.0.0.1:${port}/word-addin/taskpane.html`);
+        }
         if (!existsSync(join(staticDir, 'index.html'))) {
           console.warn('Web assets not built. Run: npm run build:web');
         }

@@ -11,6 +11,8 @@
     "build": "tsc -p tsconfig.json",
     "build:web": "vite build",
     "typecheck:web": "tsc --noEmit -p web/tsconfig.json",
+    "build:addin": "npm --prefix word-addin run build",
+    "typecheck:addin": "npm --prefix word-addin run typecheck",
     "web": "tsx src/index.ts web",
     "test": "vitest run --root .",
     "test:watch": "vitest --root .",

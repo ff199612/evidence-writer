@@ -4,7 +4,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 
 仿 Flowing 的开源替代：证据锚定写作，但数据全在本地，模型与知识源都可替换。
 
-## 当前状态（P5-4 证据卡片修改建议）
+## 当前状态（P6 Word 插件 MVP）
 
 - [x] stdio MCP Server（官方 SDK），**21 个工具**
 - [x] SQLite + FTS5 全文索引，块级字符偏移与文件哈希（可验证出处）
@@ -25,6 +25,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] P5-3: 分级比对索引——项目级参考库（绑定草稿）/ 通用知识库 / 外部 MCP 知识库（实时检索）/ SAG，一次检索分类展示
 - [x] P5-4: 证据卡片简短修改建议（模型建议 + 规则兜底）与「一键采纳」，只替换对应正文、保留引文标记
 - [x] P5-5: 核验结果持久化缓存（文本/证据/模型指纹命中，不再调用模型）+ 多库维度贯穿 recall / verify / cards
+- [x] P6: Word 桌面插件 MVP（任务窗格 + 核验选中句 + 证据卡片 + 高亮/批注回写 + 一键采纳），见 [docs/word-addin.md](docs/word-addin.md)
 - [x] 依赖安全审计：`npm audit` 0 漏洞（vitest 5.1.2 / katex 0.18.2 / zod 4.6.7）
 - [ ] P4-4: Tauri 桌面壳 + 本地替代治理（方案待确认）+ 多模型对比 + 增量重索引
 - [ ] P5-6 起：表格/链接编辑、三视图同步、Tectonic 实时 PDF（清单见 [docs/flowing-next-features.md](docs/flowing-next-features.md)）
@@ -45,6 +46,8 @@ npm run smoke:agents
 ```bash
 npm run web
 ```
+
+在 Windows 桌面 Word 里使用证据卡片：先 `npm --prefix word-addin install && npm run build:addin`，启动 `npm run web` 后在 Word 的「我的加载项」中上传 `word-addin/manifest.xml`。完整步骤与限制见 [docs/word-addin.md](docs/word-addin.md)。
 
 自检（含 SAG CLI 探测）：
 

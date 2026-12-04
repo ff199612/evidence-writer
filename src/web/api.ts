@@ -106,10 +106,26 @@ function parseMcpBody(body: Record<string, unknown>): Omit<McpSource, 'id' | 'cr
 export function createWebApp(
   store: Store,
   config: AppConfig,
-  options: { staticDir?: string } = {}
+  options: { staticDir?: string; addinDir?: string } = {}
 ) {
   const app = express();
   app.disable('x-powered-by');
+  // The Word add-in loads from its own origin during development. Allow only
+  // loopback origins so no remote page can talk to the local evidence store.
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   // Base64 file uploads expand by ~33%; batch import needs more headroom than plain JSON.
   app.use(express.json({ limit: '96mb' }));
 
@@ -674,6 +690,10 @@ export function createWebApp(
     });
     res.json({ ok: true, docId: doc.id, pageCount: extraction.pageCount, pages });
   }));
+
+  if (options.addinDir) {
+    app.use('/word-addin', express.static(options.addinDir));
+  }
 
   if (options.staticDir) {
     app.use(express.static(options.staticDir));

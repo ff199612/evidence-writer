@@ -5,6 +5,7 @@ node_modules/
 # Build outputs
 dist/
 web-dist/
+word-addin-dist/
 *.tsbuildinfo
 
 # Local data / private evidence databases
