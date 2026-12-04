@@ -244,6 +244,23 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border-left: 3px solid var(--purple-soft); margin: 14px 0; padding: 2px 16px; color: var(--ink-soft);
 }
 .manuscript ul, .manuscript ol { padding-left: 26px; }
+.manuscript a { color: var(--purple); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.manuscript a:hover { color: var(--ink); }
+.manuscript table {
+  border-collapse: collapse; width: 100%; margin: 12px 0 18px;
+  font-family: var(--sans); font-size: 14px; line-height: 1.6; table-layout: fixed;
+}
+.manuscript .tableWrapper { overflow-x: auto; margin: 12px 0 18px; }
+.manuscript .tableWrapper table { margin: 0; min-width: 320px; }
+.manuscript table th, .manuscript table td {
+  border: 1px solid var(--line); padding: 6px 10px; vertical-align: top;
+  min-width: 44px; word-break: break-word;
+}
+.manuscript table th { background: var(--paper-3); font-weight: 700; text-align: center; }
+.manuscript table th p, .manuscript table td p { margin: 0; }
+.manuscript table .selectedCell { background: var(--purple-soft); }
+.manuscript table .column-resize-handle { position: absolute; right: -2px; top: 0; bottom: 0; width: 4px; background: var(--purple); pointer-events: none; }
+.ProseMirror resize-cursor { cursor: col-resize; }
 .manuscript code { background: var(--paper); padding: 2px 5px; border-radius: 4px; font-size: 0.85em; }
 .manuscript pre { background: #f1eee8; padding: 14px; border-radius: 7px; overflow: auto; }
 .manuscript p.is-editor-empty:first-child::before {
@@ -614,6 +631,33 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 }
 .severity.high { background: var(--red); }
 
+/* --- rich text: link/table popovers --- */
+.rich-popover {
+  position: absolute; z-index: 30; top: 108px; left: 20px; width: 300px;
+  padding: 10px 12px 12px; border: 1px solid #d9d0ee; border-radius: 8px;
+  background: #fff; box-shadow: 0 10px 26px rgba(52, 38, 84, 0.14);
+  font-family: var(--sans); font-size: 12px;
+}
+.rich-popover .mention-head { padding: 0 0 8px; border: 0; }
+.popover-close {
+  border: 0; background: none; color: var(--muted); font-size: 18px; line-height: 1; cursor: pointer;
+}
+.popover-close:hover { color: var(--ink); }
+.rich-popover .field { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.rich-popover .field span { color: var(--muted); font-size: 11px; }
+.rich-popover input[type='text'], .rich-popover input:not([type]) {
+  width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: 5px;
+  font: inherit; color: var(--ink); background: #fff;
+}
+.rich-popover input[type='number'] {
+  width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: 5px;
+  font: inherit; color: var(--ink); background: #fff;
+}
+.rich-popover input:focus { outline: none; border-color: var(--purple); }
+.table-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.check-line { display: flex; align-items: center; gap: 7px; margin: 6px 0 10px; color: var(--ink-soft); }
+.popover-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
 /* --- Flowing-style context workflow --- */
 .tool-btn.flow { color: var(--purple); border-color: #d9d0ee; }
 .tool-btn.flow:hover { background: #f3effb; }
@@ -943,6 +987,9 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
     font-size: 16pt; line-height: 28pt; text-align: justify;
   }
   .manuscript p { text-indent: 2em; }
+  .manuscript table th, .manuscript table td { border: 1px solid #666; font-family: '仿宋_GB2312', serif; }
+  .manuscript table th p, .manuscript table td p { text-indent: 0; }
+  .manuscript a { color: inherit; text-decoration: underline; }
   .evidence-ref { background: none; color: inherit; border: 0; }
   .verify-gutter, .recall-keyword { display: none !important; }
 }

@@ -84,7 +84,7 @@ Flowing 在正文里选中文字后会弹出浮动菜单，直接触发 Ask / Po
 
 | 功能 | Flowing 做法 | 本项目现状 | 建议实现 |
 |---|---|---|---|
-| **表格与链接编辑** | 富文本工具栏含 styles、equations、tables、links | `@tiptap/extension-link` 已装但未接工具栏；无表格扩展 | 接链接按钮；新增 `@tiptap/extension-table` 及行列操作 |
+| **表格与链接编辑** | 富文本工具栏含 styles、equations、tables、links | P5-7 已实现：Link + TableKit 接入工具栏，Ctrl/Cmd+K 链接弹窗，行列/表头/删表操作，DOCX 导出保留真实表格与超链接 | 等价已达成；表格样式仍按 GB/T 9704 简化处理 |
 | **证据卡片修改建议** | 卡片给出简短改写，可一键采纳 | P5-4 已实现：模型建议 + 规则兜底、一键替换且保留引文标记 | 等价已达成；建议仅作人工草稿，采纳后仍需重新核验 |
 | **核验结果缓存** | 切换文档加载缓存；段落未变复用上次结果；取消勾选库即时移除卡片 | 每次核验重新调用模型、计税 | 以 `draftId + 段落哈希 + passageId 集合` 为键缓存判定与卡片，段落未变直接复用，省 token |
 
@@ -118,7 +118,7 @@ Flowing 在正文里选中文字后会弹出浮动菜单，直接触发 Ask / Po
 - [x] **P5-3** 分级比对索引：项目 / 通用 / MCP / SAG 四级检索与分类展示
 - [x] **P5-4** 证据卡片简短修改建议与一键采纳（本轮）
 - [x] **P5-5** 核验结果缓存与多库维度贯穿 verify / recall / cards（省 token、按库过滤）。`verification_cache` 以文本+证据指纹+模型指纹+草稿 ID+维度为键；命中跳过模型调用与 token 记账，卡片状态实时回读；写作台维度开关作用于检索/召回/核验/Ask，证据卡片显示项目/通用/SAG 来源；MCP 仍仅作比对。新增 4 个 P5-5 用例（92 passed），build / typecheck:web / build:web / smoke / 双 Agent 联调全通过；浏览器实测维度开关切换使通用命中 0→1，用量弹窗显示缓存统计与清空入口。
-- [ ] **P5-6** 表格/链接编辑（补齐富文本工具栏）
-- [ ] **P5-7** 三视图同步与 Tectonic 实时 PDF（需评估磁盘与编译依赖，再做）
+- [x] **P5-7** 表格/链接编辑（补齐富文本工具栏）：Link + TableKit，链接弹窗与 Ctrl/Cmd+K，表格行列/表头/删除；`src/html-docx.ts` 把 Tiptap HTML 结构化转 DOCX，保留真实表格、超链接、加粗、列表与公式；新增 5 个用例（105 passed），浏览器实测插入表格与链接，导出的 DOCX 含 `<w:tbl>` 与 `<w:hyperlink>` 关系
+- [ ] **P5-8** 三视图同步与 Tectonic 实时 PDF（需评估磁盘与编译依赖，再做）
 
 每一步都沿用既有节奏：实现 → 测试 → build/tests/smoke/smoke:agents/doctor/audit → 浏览器实测 → 文档同步。

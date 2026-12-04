@@ -6,9 +6,11 @@ import {
   Packer,
   PageNumber,
   Paragraph,
+  Table,
   TextRun,
 } from 'docx';
 import type { Draft, EvidenceCardStatus } from './db.js';
+import { htmlToDocxChildren } from './html-docx.js';
 
 /**
  * GB/T 9704-2012 layout for 党政机关公文.
@@ -69,16 +71,15 @@ export async function buildDocx(
   cards: EvidenceCardStatus[],
   options: ExportOptions = {}
 ): Promise<Buffer> {
-  const paragraphs = htmlToParagraphs(draft.content);
   const title = options.title?.trim() || draft.title || '未命名草稿';
 
-  const children: Paragraph[] = [
+  const children: Array<Paragraph | Table> = [
     new Paragraph({
       alignment: AlignmentType.CENTER,
       spacing: { line: 720, lineRule: LineRuleType.EXACT, after: 240 },
       children: [new TextRun({ text: title, font: '方正小标宋简体', size: 44, bold: false })],
     }),
-    ...paragraphs.map(bodyParagraph),
+    ...htmlToDocxChildren(draft.content),
   ];
 
   if (options.includeEvidence !== false) {

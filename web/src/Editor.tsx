@@ -6,6 +6,8 @@ import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
 import Underline from '@tiptap/extension-underline';
 import Highlight from '@tiptap/extension-highlight';
+import Link from '@tiptap/extension-link';
+import { TableKit } from '@tiptap/extension-table';
 import Mathematics from '@tiptap/extension-mathematics';
 import type {
   BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange, Suggestion,
@@ -94,8 +96,16 @@ export function Editor({
   const mentionInsertRef = useRef(onMentionInsert);
   const gutterClickRef = useRef(onVerifyGutterClick);
   const cardAdoptedRef = useRef(onCardAdopted);
+  const richMenuRef = useRef<'link' | 'table' | null>(null);
   const [mention, setMention] = useState<MentionState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [richMenu, setRichMenu] = useState<'link' | 'table' | null>(null);
+  const [linkRange, setLinkRange] = useState<EditorRange>({ from: 0, to: 0 });
+  const [linkUrl, setLinkUrl] = useState('');
+  const [linkText, setLinkText] = useState('');
+  const [tableRows, setTableRows] = useState(3);
+  const [tableCols, setTableCols] = useState(3);
+  const [tableHeader, setTableHeader] = useState(true);
 
   useEffect(() => { suggestionRef.current = suggestion; }, [suggestion]);
   useEffect(() => { acceptRef.current = onAcceptSuggestion; }, [onAcceptSuggestion]);
@@ -105,6 +115,7 @@ export function Editor({
   useEffect(() => { mentionInsertRef.current = onMentionInsert; }, [onMentionInsert]);
   useEffect(() => { gutterClickRef.current = onVerifyGutterClick; }, [onVerifyGutterClick]);
   useEffect(() => { cardAdoptedRef.current = onCardAdopted; }, [onCardAdopted]);
+  useEffect(() => { richMenuRef.current = richMenu; }, [richMenu]);
   useEffect(() => { setMentionIndex(0); }, [mention?.query, references]);
 
   const mentionEntries = useMemo(() => {
@@ -121,6 +132,14 @@ export function Editor({
       StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
       Underline,
       Highlight,
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        linkOnPaste: true,
+        protocols: ['http', 'https', 'mailto'],
+        HTMLAttributes: { rel: 'noopener noreferrer nofollow', target: '_blank' },
+      }),
+      TableKit.configure({ table: { resizable: true, renderWrapper: true } }),
       Placeholder.configure({ placeholder: '在此撰写。输入 @ 插入参考文献，选中句子核验，或按 Tab 预览证据补全…' }),
       Mathematics.configure({ katexOptions: { throwOnError: false } }),
       EvidenceRef,
@@ -149,7 +168,7 @@ export function Editor({
         }
         return false;
       },
-      handleKeyDown: (_view, event) => {
+      handleKeyDown: (view, event) => {
         const active = mentionRef.current;
         if (active) {
           const entries = mentionEntriesRef.current;
@@ -171,6 +190,22 @@ export function Editor({
             setMention(null);
             return true;
           }
+        }
+        if (event.key === 'Escape' && richMenuRef.current) {
+          setRichMenu(null);
+          return true;
+        }
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+          const { state } = view;
+          const { from, to } = state.selection;
+          const href = state.doc.rangeHasMark(from, to, state.schema.marks.link)
+            ? state.doc.resolve(from).marks().find((mark) => mark.type.name === 'link')?.attrs.href
+            : undefined;
+          setLinkRange({ from, to });
+          setLinkUrl(typeof href === 'string' ? href : '');
+          setLinkText(state.doc.textBetween(from, to, ' '));
+          setRichMenu('link');
+          return true;
         }
         if (event.key === 'Tab' && suggestionRef.current?.text) {
           acceptRef.current();
@@ -280,6 +315,30 @@ export function Editor({
     editor.commands.focus();
   };
 
+  const normalizeLinkUrl = (value: string): string => {
+    const url = value.trim();
+    if (!url) return '';
+    if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(url)) {
+      return /^(https?|mailto):/i.test(url) ? url : '';
+    }
+    return `https://${url}`;
+  };
+
+  const applyLink = () => {
+    const href = normalizeLinkUrl(linkUrl);
+    if (!href) return;
+    const { from, to } = linkRange;
+    const hasSelection = to > from;
+    const chain = editor.chain().focus().setTextSelection({ from, to });
+    if (hasSelection) {
+      chain.extendMarkRange('link').setLink({ href }).run();
+    } else {
+      const text = linkText.trim() || href;
+      chain.insertContent(`<a href="${href.replace(/"/g, '&quot;')}">${escapeHtmlText(text)}</a>`).run();
+    }
+    setRichMenu(null);
+  };
+
   const pickMention = (entry: BibliographyEntry) => {
     if (!mentionRef.current) return;
     onMentionInsert(entry, { from: mentionRef.current.from, to: mentionRef.current.to });
@@ -304,6 +363,37 @@ export function Editor({
           <ToolButton label="∑ 公式" title="插入 LaTeX 公式" onClick={run(() => {
             editor.chain().focus().insertBlockMath({ latex: 'E = mc^2' }).run();
           })} />
+          <span className="tool-sep" />
+          <ToolButton
+            label="🔗 链接"
+            title="插入或编辑超链接（Ctrl/Cmd+K）"
+            active={editor.isActive('link')}
+            onClick={() => {
+              const linkAttrs = editor.getAttributes('link');
+              setLinkRange({ from: editor.state.selection.from, to: editor.state.selection.to });
+              setLinkUrl(typeof linkAttrs.href === 'string' ? linkAttrs.href : '');
+              setLinkText(editor.state.doc.textBetween(
+                editor.state.selection.from, editor.state.selection.to, ' '
+              ));
+              setRichMenu(richMenu === 'link' ? null : 'link');
+            }}
+          />
+          <ToolButton
+            label="▦ 表格"
+            title="插入表格"
+            active={editor.isActive('table')}
+            onClick={() => setRichMenu(richMenu === 'table' ? null : 'table')}
+          />
+          {editor.isActive('table') && (
+            <>
+              <ToolButton label="行+" title="在下方插入行" onClick={run(() => editor.chain().focus().addRowAfter().run())} />
+              <ToolButton label="行−" title="删除当前行" onClick={run(() => editor.chain().focus().deleteRow().run())} />
+              <ToolButton label="列+" title="在右侧插入列" onClick={run(() => editor.chain().focus().addColumnAfter().run())} />
+              <ToolButton label="列−" title="删除当前列" onClick={run(() => editor.chain().focus().deleteColumn().run())} />
+              <ToolButton label="表头" title="切换表头行" active={editor.isActive('tableHeader')} onClick={run(() => editor.chain().focus().toggleHeaderRow().run())} />
+              <ToolButton label="删表" title="删除整个表格" onClick={run(() => editor.chain().focus().deleteTable().run())} />
+            </>
+          )}
           <span className="tool-sep" />
           <ToolButton label="召回" title="根据正文上下文召回证据片段" flow onClick={() => onRecall(editor.getText())} disabled={busy} />
           {highlightKeywords.length > 0 && (
@@ -390,8 +480,93 @@ export function Editor({
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onRecall(selection())}>
             召回
           </button>
+          <span className="bubble-sep" />
+          <button
+            type="button"
+            onMouseDown={keepSelection}
+            onClick={() => {
+              const linkAttrs = editor.getAttributes('link');
+              setLinkRange({ from: editor.state.selection.from, to: editor.state.selection.to });
+              setLinkUrl(typeof linkAttrs.href === 'string' ? linkAttrs.href : '');
+              setLinkText(selection());
+              setRichMenu('link');
+            }}
+          >
+            链接
+          </button>
         </div>
       </BubbleMenu>
+
+      {richMenu === 'link' && (
+        <div className="rich-popover" role="dialog" aria-label="超链接设置">
+          <div className="mention-head">
+            <span className="eyebrow">LINK · 插入或编辑超链接</span>
+            <button type="button" className="popover-close" onClick={() => setRichMenu(null)} aria-label="关闭">×</button>
+          </div>
+          <label className="field">
+            <span>显示文字</span>
+            <input
+              value={linkText}
+              onChange={(event) => setLinkText(event.target.value)}
+              placeholder="选中文字后自动填入"
+            />
+          </label>
+          <label className="field">
+            <span>链接地址</span>
+            <input
+              value={linkUrl}
+              onChange={(event) => setLinkUrl(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') { event.preventDefault(); applyLink(); }
+              }}
+              placeholder="https://example.com"
+            />
+          </label>
+          <div className="popover-actions">
+            <button type="button" className="action-btn small" disabled={!normalizeLinkUrl(linkUrl)} onClick={applyLink}>应用</button>
+            <button
+              type="button"
+              className="action-btn small subtle"
+              disabled={!editor.isActive('link')}
+              onClick={() => {
+                editor.chain().focus().setTextSelection(linkRange).unsetLink().run();
+                setRichMenu(null);
+              }}
+            >
+              移除链接
+            </button>
+          </div>
+        </div>
+      )}
+
+      {richMenu === 'table' && (
+        <div className="rich-popover" role="dialog" aria-label="插入表格">
+          <div className="mention-head">
+            <span className="eyebrow">TABLE · 插入表格</span>
+            <button type="button" className="popover-close" onClick={() => setRichMenu(null)} aria-label="关闭">×</button>
+          </div>
+          <div className="table-fields">
+            <label className="field"><span>行数</span>
+              <input type="number" min={1} max={30} value={tableRows}
+                onChange={(event) => setTableRows(Math.max(1, Math.min(30, Number(event.target.value) || 1)))} />
+            </label>
+            <label className="field"><span>列数</span>
+              <input type="number" min={1} max={12} value={tableCols}
+                onChange={(event) => setTableCols(Math.max(1, Math.min(12, Number(event.target.value) || 1)))} />
+            </label>
+          </div>
+          <label className="check-line">
+            <input type="checkbox" checked={tableHeader} onChange={(event) => setTableHeader(event.target.checked)} />
+            首行作为表头
+          </label>
+          <div className="popover-actions">
+            <button type="button" className="action-btn small" onClick={() => {
+              editor.chain().focus().insertTable({ rows: tableRows, cols: tableCols, withHeaderRow: tableHeader }).run();
+              setRichMenu(null);
+            }}>插入</button>
+          </div>
+        </div>
+      )}
 
       <EditorContent editor={editor} className="editor-content" />
       <div className="editor-footer">

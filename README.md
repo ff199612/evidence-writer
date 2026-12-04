@@ -4,7 +4,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 
 仿 Flowing 的开源替代：证据锚定写作，但数据全在本地，模型与知识源都可替换。
 
-## 当前状态（P5-6 联网核查 + P6 Word 插件 MVP）
+## 当前状态（P5-7 富文本编辑 + P5-6 联网核查 + P6 Word 插件 MVP）
 
 - [x] stdio MCP Server（官方 SDK），**21 个工具**
 - [x] SQLite + FTS5 全文索引，块级字符偏移与文件哈希（可验证出处）
@@ -15,7 +15,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] 全文逐段核验、判定冲突告警与人工裁定写回、引用失效标记
 - [x] GB/T 9704 版式 DOCX 导出 + 浏览器打印式 PDF 导出
 - [x] 前端按需加载：首屏 JS 45.53 KB（导入面板 7.42 KB、知识源面板 5.33 KB 独立 chunk）
-- [x] tests（100 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 真实浏览器验证
+- [x] tests（105 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 真实浏览器验证
 - [x] P4-1: WorkBuddy / DeepSeek Harness 多 Agent 联调
 - [x] P4-2: 对标 Flowing 的上下文工作流（召回 / Ask / 润色 / 补全 / 续写 / 参考文献 / 本地用量）
 - [x] P4-3: `@` 文献 picker + 冲突裁定工作流（采纳/保留/忽略/撤销，写回证据集）
@@ -27,9 +27,10 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] P5-5: 核验结果持久化缓存（文本/证据/模型指纹命中，不再调用模型）+ 多库维度贯穿 recall / verify / cards
 - [x] P5-6: 联网核查（最低优先级兜底，默认关闭），项目库 ＞ 通用库 ＞ 外部 MCP ＞ 联网；写作台与 Word 插件同步，见 [docs/web-verification.md](docs/web-verification.md)
 - [x] P6: Word 桌面插件 MVP（任务窗格 + 核验选中句 + 证据卡片 + 高亮/批注回写 + 一键采纳），见 [docs/word-addin.md](docs/word-addin.md)
+- [x] P5-7: 富文本编辑——表格插入与行列/表头操作、超链接插入/编辑/移除（Ctrl/Cmd+K）；DOCX 导出保留真实表格、超链接、加粗、列表与公式
 - [x] 依赖安全审计：`npm audit` 0 漏洞（vitest 5.1.2 / katex 0.18.2 / zod 4.6.7）
 - [ ] P4-4: Tauri 桌面壳 + 本地替代治理（方案待确认）+ 多模型对比 + 增量重索引
-- [ ] P5-7 起：表格/链接编辑、三视图同步、Tectonic 实时 PDF（清单见 [docs/flowing-next-features.md](docs/flowing-next-features.md)）
+- [ ] P5-8 起：三视图同步、Tectonic 实时 PDF（清单见 [docs/flowing-next-features.md](docs/flowing-next-features.md)）
 
 ## 快速开始
 
@@ -118,7 +119,7 @@ npm run smoke:agents
 | 区域 | 内容 |
 |---|---|
 | 左栏 | 证据召回：FTS5 + SAG 混合检索、项目/通用/MCP/SAG 四级命中勾选；「管理证据库」跳转到独立管理页，本栏不再承担建库/导入/源配置 |
-| 中栏 | Tiptap 编辑器：H1–H3、粗斜体、下划线、高亮、列表、引用块、KaTeX 公式；输入 `@` 弹出文献候选（↑↓/Enter/Esc）并插入 `[n]`；**选中文字弹出浮动菜单（问AI / 润色 / 续写 / 核验 / 召回）**；顶部工具条第一行「召回 / 提问 / 引用」，第二行单独放「核验选中句 / 全文核验 / 证据润色 / Tab 补全 / 续写 / 生成带出处段落」；修改自动保存 |
+| 中栏 | Tiptap 编辑器：H1–H3、粗斜体、下划线、高亮、列表、引用块、KaTeX 公式；**表格（插入、增删行列、表头切换）与超链接（Ctrl/Cmd+K 插入/编辑/移除）**；输入 `@` 弹出文献候选（↑↓/Enter/Esc）并插入 `[n]`；**选中文字弹出浮动菜单（问AI / 润色 / 续写 / 核验 / 召回 / 链接）**；顶部工具条第一行放格式与召回/提问/引用，第二行单独放「核验选中句 / 全文核验 / 证据润色 / Tab 补全 / 续写 / 生成带出处段落」；修改自动保存 |
 | 中栏底部 | 全文核验结果：红绿黄分布、问题段落清单，点击段落滚动定位 |
 | 右栏 | Evidence Cards：红/绿/黄汇总与筛选、冲突告警横幅、失效引用横幅、复核状态（已采纳/已排除/已复核）、逐字引文、来源路径 + 页码/行号 + 字符偏移；点击弹出 PDF 精确高亮 |
 | 顶栏 | 「项目库 / 证据库 / 写作台」三页切换、SAG / PDF 状态、Ask、用量、导出 PDF / DOCX、模型配置弹窗（保存即生效） |
@@ -357,7 +358,7 @@ npx tsx src/index.ts doctor
 
 ## 导出
 
-- **DOCX**：`POST /api/export/docx`（或顶栏按钮），按 GB/T 9704 排版——A4、上 3.7 / 下 3.5 / 左 2.8 / 右 2.6 cm，标题方正小标宋二号，正文仿宋三号、28 磅固定行距、首行缩进 2 字符，页脚居中页码；末尾附证据卡片清单，失效卡片单列标注。
+- **DOCX**：`POST /api/export/docx`（或顶栏按钮），按 GB/T 9704 排版——A4、上 3.7 / 下 3.5 / 左 2.8 / 右 2.6 cm，标题方正小标宋二号，正文仿宋三号、28 磅固定行距、首行缩进 2 字符，页脚居中页码；**正文中的表格、超链接、加粗/斜体/下划线、列表与 KaTeX 公式按结构化 DOCX 元素保留**（表格带表头与边框，链接写成真实超链接关系，危险协议降级为纯文本）；末尾附证据卡片清单，失效卡片单列标注。
 - **PDF**：顶栏「导出 PDF」走浏览器打印，`@media print` 已按同一版式收敛，另存为 PDF 即可；不额外引入字体文件。
 
 ## 前端按需加载
