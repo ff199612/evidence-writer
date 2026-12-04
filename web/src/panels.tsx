@@ -392,8 +392,12 @@ export function EvidencePanel({
                   </span>
                 )}
               </div>
+              {card.selfReference && (
+                <p className="self-ref-warning">同源自证 · 证据来自该稿件自身，不能独立佐证</p>
+              )}
               <h3>{card.claim}</h3>
               <blockquote>“{card.quote}”</blockquote>
+              {card.sourceHeading && <p className="card-heading">章节：{card.sourceHeading}</p>}
               {card.suggestion && card.suggestionStatus !== 'dismissed' && (
                 <div className={`card-suggestion ${card.suggestionStatus === 'accepted' ? 'accepted' : ''}`}>
                   <span className="eyebrow">

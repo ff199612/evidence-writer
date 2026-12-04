@@ -563,6 +563,18 @@ export default function App() {
       setNotice('该卡片没有可采纳的修改建议');
       return;
     }
+    // A claim typed into "核验选中句" may not exist verbatim in the draft. In that case
+    // replacing would silently fail; offer the suggestion as an inserted paragraph instead.
+    const plainDraft = latestHtml.current.replace(/<[^>]+>/g, '').replace(/&[a-z]+;/gi, ' ');
+    if (!plainDraft.includes(card.suggestionTarget)) {
+      setInsertion({ html: `<p>${escapeHtml(card.suggestion)}</p>`, mode: 'insert', token: Date.now() });
+      post(`/api/cards/${card.id}/suggestion`, { status: 'accepted' })
+        .then(() => setCards((current) => current.map((item) => item.id === card.id
+          ? { ...item, suggestionStatus: 'accepted' } : item)))
+        .catch((error) => setNotice(`建议已插入正文，但采纳状态未保存：${String(error)}`));
+      setNotice('正文中未找到该论断，建议已作为新段落插入，请人工复核');
+      return;
+    }
     setCardAdoption({
       cardId: card.id,
       target: card.suggestionTarget,

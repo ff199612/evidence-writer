@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { unzipSync, strFromU8 } from 'fflate';
 import type { AppConfig } from './config.js';
-import type { Store } from './db.js';
+import { fileHash, type Store } from './db.js';
 import { extractPdf } from './pdf.js';
 
 /** Batch import of existing documents and manuscripts. No model calls are made here. */
@@ -11,17 +11,19 @@ export const IMPORT_EXTENSIONS = ['.pdf', '.docx', '.md', '.markdown', '.txt'] a
 
 export type ImportFileType = 'pdf' | 'docx' | 'text' | 'unsupported' | 'missing';
 
+/** Optional heading level: 1 = H1, 2 = H2, 3 = H3. Plain headings default to 2. */
+export interface ParagraphInput {
+  text: string;
+  heading?: boolean;
+  level?: number;
+}
+
 export interface PlannedImport {
   path: string;
   name: string;
   type: ImportFileType;
   size: number;
   reason?: string;
-}
-
-export interface ParagraphInput {
-  text: string;
-  heading?: boolean;
 }
 
 export interface ParsedDocument {
@@ -179,9 +181,17 @@ export function parseDocxParagraphs(buffer: Buffer): ParagraphInput[] {
     while ((textMatch = textPattern.exec(raw)) !== null) texts.push(decodeXml(textMatch[1]));
     const text = texts.join('').replace(/\u00a0/g, ' ').trim();
     if (!text) continue;
-    const heading = /<w:pStyle[^>]*w:val="[^"]*(?:Heading|Title|标题)[^"]*"/i.test(raw)
-      || /<w:outlineLvl[^>]*w:val="[0-2]"/i.test(raw);
-    paragraphs.push({ text, heading });
+    const styleMatch = raw.match(/<w:pStyle[^>]*w:val="([^"]+)"/i);
+    const outlineMatch = raw.match(/<w:outlineLvl[^>]*w:val="(\d+)"/i);
+    const styleName = styleMatch?.[1] ?? '';
+    const heading = /Heading|Title|标题/i.test(styleName) || outlineMatch !== null;
+    let level: number | undefined;
+    if (heading) {
+      const fromStyle = styleName.match(/Heading\s*(\d)|标题\s*(\d)/i);
+      const fromOutline = outlineMatch ? Number(outlineMatch[1]) + 1 : 0;
+      level = fromStyle ? Math.min(4, Math.max(1, Number(fromStyle[1] ?? fromStyle[2]))) : Math.min(4, Math.max(1, fromOutline || 2));
+    }
+    paragraphs.push({ text, heading, level });
   }
   if (paragraphs.length === 0) throw new Error('DOCX 中没有可提取的文字段落（可能是扫描件）');
   return paragraphs;
@@ -261,11 +271,46 @@ export function escapeHtml(value: string): string {
   })[ch] ?? ch);
 }
 
+/** Convert a limited set of inline Markdown markers into HTML after escaping. */
+export function renderInlineMarkdown(value: string): string {
+  return escapeHtml(value)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+/**
+ * Word manuscripts sometimes contain literal Markdown markers, including a
+ * `**` pair split across several paragraphs. Balance those markers per
+ * paragraph so no raw asterisks leak into the editor or DOCX export.
+ */
+function balanceStrongMarkers(paragraphs: ParagraphInput[]): ParagraphInput[] {
+  let open = false;
+  return paragraphs.map((paragraph) => {
+    let text = paragraph.text;
+    const count = (text.match(/\*\*/g) ?? []).length;
+    if (!open) {
+      if (count % 2 === 0) return paragraph;
+      const index = text.lastIndexOf('**');
+      text = `${text.slice(0, index)}${text.slice(index + 2)}`;
+      open = true;
+      return { ...paragraph, text: `**${text}**` };
+    }
+    if (count === 0) return { ...paragraph, text: `**${text}**` };
+    const index = text.indexOf('**');
+    text = `${text.slice(0, index)}${text.slice(index + 2)}`;
+    open = false;
+    return { ...paragraph, text: `**${text}**` };
+  });
+}
+
 export function paragraphsToHtml(paragraphs: ParagraphInput[]): string {
-  return paragraphs.map((paragraph) => paragraph.heading
-    ? `<h2>${escapeHtml(paragraph.text)}</h2>`
-    : `<p>${escapeHtml(paragraph.text)}</p>`
-  ).join('');
+  return balanceStrongMarkers(paragraphs).map((paragraph) => {
+    const html = renderInlineMarkdown(paragraph.text);
+    if (!paragraph.heading) return `<p>${html}</p>`;
+    const level = Math.min(4, Math.max(1, paragraph.level ?? 2));
+    return `<h${level}>${html}</h${level}>`;
+  }).join('');
 }
 
 function titleFromFile(path: string): string {
@@ -363,7 +408,9 @@ export function startImportJob(options: StartImportOptions): ImportJob {
           const parsed = await parseDocument(options.config, file.path);
           const item: ImportJobItem = { path: file.path, title: parsed.title, status: 'ok' };
           if (options.mode === 'draft') {
-            const draft = options.store.createDraft(parsed.title, parsed.bodyHtml);
+            const draft = options.store.createDraft(parsed.title, parsed.bodyHtml, {
+              path: parsed.path, hash: fileHash(parsed.text),
+            });
             item.draftId = draft.id;
             if (options.alsoImport && options.libraryId) {
               const imported = parsed.kind === 'pdf'

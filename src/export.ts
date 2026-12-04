@@ -68,6 +68,48 @@ function appendixParagraph(text: string): Paragraph {
   });
 }
 
+function sourceFileName(path: string): string {
+  const cleaned = path.trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '未标注来源';
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cleaned;
+}
+
+function sourceLabel(card: EvidenceCardStatus): string {
+  if (card.source_kind === 'web') return '联网核查摘录';
+  if (card.source_kind === 'mcp') return `外部 MCP：${sourceFileName(card.source_path)}`;
+  if (card.source_kind === 'sag') return `SAG：${sourceFileName(card.source_path)}`;
+  const name = sourceFileName(card.source_path);
+  const hash = card.source_file_hash?.trim().slice(0, 8);
+  return hash ? `${name}（${hash}）` : name;
+}
+
+function cardLocation(card: EvidenceCardStatus): string {
+  const heading = card.source_heading?.trim();
+  if (card.source_kind === 'sag') {
+    return `第 ${card.line_start}–${card.line_end} 行${heading ? `，${heading}` : ''}`;
+  }
+  if (card.source_kind === 'web') {
+    return '联网核查摘录，需人工复核来源与时效';
+  }
+  if (card.source_kind === 'mcp') {
+    return '外部 MCP 知识库摘录，仅供比对，需人工复核';
+  }
+  const page = card.page > 1 ? `第 ${card.page} 页，` : '';
+  return `${heading ? `${heading}，` : ''}${page}字符 ${card.offset_start}–${card.offset_end}`;
+}
+
+function groupCards(cards: EvidenceCardStatus[]): Array<{ label: string; cards: EvidenceCardStatus[] }> {
+  const groups = new Map<string, EvidenceCardStatus[]>();
+  for (const card of cards) {
+    const label = sourceLabel(card);
+    const group = groups.get(label) ?? [];
+    group.push(card);
+    groups.set(label, group);
+  }
+  return Array.from(groups, ([label, grouped]) => ({ label, cards: grouped }));
+}
+
 export async function buildDocx(
   draft: Draft,
   cards: EvidenceCardStatus[],
@@ -97,22 +139,22 @@ export async function buildDocx(
     if (active.length === 0 && stale.length === 0) {
       children.push(appendixParagraph('（无证据卡片）'));
     }
-    for (const card of active) {
-      const location = card.source_kind === 'sag'
-        ? `第 ${card.line_start}–${card.line_end} 行`
-        : card.source_kind === 'web'
-          ? '联网核查摘录，需人工复核来源与时效'
-          : card.source_kind === 'mcp'
-            ? '外部 MCP 知识库摘录，仅供比对，需人工复核'
-            : `${card.page > 1 ? `第 ${card.page} 页，` : ''}字符 ${card.offset_start}–${card.offset_end}`;
-      children.push(appendixParagraph(
-        `[${card.verdict}] ${card.claim}\n引文：“${card.quote}”\n来源：${card.source_path}（${location}）`
-      ));
+    for (const group of groupCards(active)) {
+      children.push(appendixParagraph(`来源：${group.label}（${group.cards.length} 条）`));
+      for (const card of group.cards) {
+        const selfRef = card.self_reference ? '，同源自证' : '';
+        children.push(appendixParagraph(
+          `  [${card.verdict}] ${card.claim}\n    引文：“${card.quote}”\n    位置：${cardLocation(card)}${selfRef}`
+        ));
+      }
     }
-    for (const card of stale) {
-      children.push(appendixParagraph(
-        `[引用失效·${card.verdict}] ${card.claim}\n来源：${card.source_path}（${card.staleReason}）`
-      ));
+    for (const group of groupCards(stale)) {
+      children.push(appendixParagraph(`来源：${group.label}（引用失效 ${group.cards.length} 条）`));
+      for (const card of group.cards) {
+        children.push(appendixParagraph(
+          `  [引用失效·${card.verdict}] ${card.claim}\n    原因：${card.staleReason}`
+        ));
+      }
     }
   }
 

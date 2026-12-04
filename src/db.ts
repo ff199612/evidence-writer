@@ -62,6 +62,9 @@ export interface Draft {
   title: string;
   content: string;
   updated_at: string;
+  /** Source document this draft was imported from; used to detect self-referential evidence. */
+  source_path: string;
+  source_hash: string;
 }
 
 /** A project is an editable draft plus exactly one bound project-scoped library. */
@@ -122,6 +125,9 @@ export interface EvidenceCard {
   confidence: number;
   created_at: string;
   source_kind: 'local' | 'sag' | ExternalKind;
+  /** True when the cited passage comes from the draft's own imported source (self-certification). */
+  self_reference: number;
+  source_heading: string;
   review_status: ReviewStatus;
   decision_id: number | null;
   suggestion: string;
@@ -265,6 +271,8 @@ CREATE TABLE IF NOT EXISTS drafts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL DEFAULT 'Untitled',
   content TEXT NOT NULL DEFAULT '',
+  source_path TEXT NOT NULL DEFAULT '',
+  source_hash TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -284,6 +292,8 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   quote TEXT NOT NULL,
   confidence REAL NOT NULL DEFAULT 0,
   source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
+  self_reference INTEGER NOT NULL DEFAULT 0,
+  source_heading TEXT NOT NULL DEFAULT '',
   review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
   decision_id INTEGER,
   suggestion TEXT NOT NULL DEFAULT '',
@@ -376,6 +386,13 @@ export class Store {
     if (!columns.some((c) => c.name === 'page')) {
       this.db.exec('ALTER TABLE passages ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
     }
+    const draftColumns = this.db.prepare('PRAGMA table_info(drafts)').all() as Array<{ name: string }>;
+    if (!draftColumns.some((c) => c.name === 'source_path')) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN source_path TEXT NOT NULL DEFAULT ''");
+    }
+    if (!draftColumns.some((c) => c.name === 'source_hash')) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN source_hash TEXT NOT NULL DEFAULT ''");
+    }
     const cardColumns = this.db.prepare('PRAGMA table_info(evidence_cards)').all() as Array<{ name: string }>;
     if (!cardColumns.some((c) => c.name === 'page')) {
       this.db.exec('ALTER TABLE evidence_cards ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
@@ -404,6 +421,12 @@ export class Store {
     if (!cardColumns.some((c) => c.name === 'suggestion_status')) {
       this.db.exec("ALTER TABLE evidence_cards ADD COLUMN suggestion_status TEXT NOT NULL DEFAULT 'pending'");
     }
+    if (!cardColumns.some((c) => c.name === 'self_reference')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN self_reference INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cardColumns.some((c) => c.name === 'source_heading')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN source_heading TEXT NOT NULL DEFAULT ''");
+    }
     // SQLite cannot ALTER a CHECK constraint: rebuild once so mcp/web cards can be stored.
     const cardTable = this.db.prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evidence_cards'"
@@ -428,6 +451,8 @@ export class Store {
           quote TEXT NOT NULL,
           confidence REAL NOT NULL DEFAULT 0,
           source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
+          self_reference INTEGER NOT NULL DEFAULT 0,
+          source_heading TEXT NOT NULL DEFAULT '',
           review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
           decision_id INTEGER,
           suggestion TEXT NOT NULL DEFAULT '',
@@ -438,12 +463,13 @@ export class Store {
         );
         INSERT INTO evidence_cards_v2 (id, draft_id, claim, verdict, source_document_id, source_path,
           source_file_hash, offset_start, offset_end, page, line_start, line_end, quote, confidence,
-          source_kind, review_status, decision_id, suggestion, suggestion_source, suggestion_target,
-          suggestion_status, created_at)
+          source_kind, self_reference, source_heading, review_status, decision_id, suggestion,
+          suggestion_source, suggestion_target, suggestion_status, created_at)
         SELECT id, draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
           offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
-          review_status, decision_id, suggestion, suggestion_source, suggestion_target,
-          suggestion_status, created_at FROM evidence_cards;
+          COALESCE(self_reference, 0), COALESCE(source_heading, ''), review_status, decision_id,
+          suggestion, suggestion_source, suggestion_target, suggestion_status, created_at
+        FROM evidence_cards;
         DROP TABLE evidence_cards;
         ALTER TABLE evidence_cards_v2 RENAME TO evidence_cards;
         COMMIT;
@@ -692,24 +718,28 @@ export class Store {
   addEvidenceCard(card: Omit<EvidenceCard,
     'id' | 'created_at' | 'line_start' | 'line_end' | 'review_status' | 'decision_id'
     | 'suggestion' | 'suggestion_source' | 'suggestion_target' | 'suggestion_status'
+    | 'self_reference' | 'source_heading'
   > & {
     line_start?: number;
     line_end?: number;
     suggestion?: string;
     suggestion_source?: SuggestionSource;
     suggestion_target?: string;
+    self_reference?: boolean;
+    source_heading?: string;
   }): EvidenceCard {
     const info = this.db.prepare(`
       INSERT INTO evidence_cards
         (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
          offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
-         suggestion, suggestion_source, suggestion_target)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         self_reference, source_heading, suggestion, suggestion_source, suggestion_target)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       card.draft_id, card.claim, card.verdict, card.source_document_id, card.source_path,
       card.source_file_hash, card.offset_start, card.offset_end, card.page,
       card.line_start ?? 0, card.line_end ?? 0, card.quote,
       card.confidence, card.source_kind,
+      card.self_reference ? 1 : 0, card.source_heading ?? '',
       card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? ''
     );
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(Number(info.lastInsertRowid)) as EvidenceCard;
@@ -798,8 +828,10 @@ export class Store {
     return true;
   }
 
-  createDraft(title: string, content = ''): Draft {
-    const info = this.db.prepare('INSERT INTO drafts (title, content) VALUES (?, ?)').run(title, content);
+  createDraft(title: string, content = '', source?: { path: string; hash: string }): Draft {
+    const info = this.db.prepare(
+      'INSERT INTO drafts (title, content, source_path, source_hash) VALUES (?, ?, ?, ?)'
+    ).run(title, content, source?.path ?? '', source?.hash ?? '');
     return this.getDraft(Number(info.lastInsertRowid))!;
   }
 

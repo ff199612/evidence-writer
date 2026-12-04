@@ -29,32 +29,37 @@ const server = createServer((req, res) => {
     const passageId = Number(firstMatch(user, /passageId:\s*(\d+)/) || 1);
     const quote = firstMatch(user, /text:\n([^\n]+)/).slice(0, 24);
     const isVerifier = system.includes('evidence verifier');
-    const payload = isVerifier
-      ? {
-          model: 'mock-model',
-          choices: [{
-            message: {
-              role: 'assistant',
-              content: JSON.stringify({
-                verdict: 'support',
-                reason: 'mock：原文支持该论断',
-                confidence: 0.82,
-                evidence: [{ passageId, quote }],
-              }),
-            },
-          }],
-        }
-      : {
-          model: 'mock-model',
-          choices: [{
-            message: {
-              role: 'assistant',
-              content: JSON.stringify({
-                paragraphs: [{ text: '证据写作应当可回溯到原文。', evidence: [{ passageId, quote }] }],
-              }),
-            },
-          }],
-        };
+    const content = JSON.stringify(
+      isVerifier
+        ? {
+            verdict: 'support',
+            reason: 'mock：原文支持该论断',
+            confidence: 0.82,
+            evidence: [{ passageId, quote }],
+          }
+        : {
+            paragraphs: [{ text: '证据写作应当可回溯到原文。', evidence: [{ passageId, quote }] }],
+          }
+    );
+    // OpenAI-compatible mock token accounting, so the local usage ledger is
+    // non-zero and can be exercised without a paid model.
+    const estimateTokens = (text: string): number => Math.max(1, Math.ceil(text.length / 2));
+    const promptTokens = estimateTokens(`${system}\n${user}`);
+    const completionTokens = estimateTokens(content);
+    const payload = {
+      model: 'mock-model',
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: promptTokens + completionTokens,
+      },
+      choices: [{
+        message: {
+          role: 'assistant',
+          content,
+        },
+      }],
+    };
     res.end(JSON.stringify(payload));
   });
 });

@@ -8,7 +8,7 @@ import { Store } from '../src/db.js';
 import { createWebApp } from '../src/web/api.js';
 import { makeConfig } from './mock-model.js';
 import {
-  paragraphize, parseDocxParagraphs, planImport, splitReferences,
+  paragraphize, parseDocxParagraphs, paragraphsToHtml, planImport, splitReferences,
 } from '../src/importer.js';
 
 function docxBuffer(paragraphs: Array<{ text: string; heading?: boolean }>): Buffer {
@@ -32,9 +32,21 @@ describe('batch importer', () => {
     ]);
     const paragraphs = parseDocxParagraphs(buffer);
     expect(paragraphs).toHaveLength(3);
-    expect(paragraphs[0]).toEqual({ text: 'Evidence & grounding', heading: true });
+    expect(paragraphs[0]).toEqual({ text: 'Evidence & grounding', heading: true, level: 1 });
     expect(paragraphs[1].heading).toBe(false);
     expect(paragraphs[2].text).toBe('<结论> 需要引用');
+  });
+
+  it('balances Markdown bold markers split across DOCX paragraphs', () => {
+    const html = paragraphsToHtml([
+      { text: '**AI替代工具层，人类掌控系统层；' },
+      { text: '工具由算力驱动，演化由三大序参量驱动。' },
+      { text: '引导复杂巨系统持续正向涌现。**' },
+    ]);
+    expect(html).toContain('<strong>AI替代工具层，人类掌控系统层；</strong>');
+    expect(html).toContain('<strong>工具由算力驱动，演化由三大序参量驱动。</strong>');
+    expect(html).toContain('<strong>引导复杂巨系统持续正向涌现。</strong>');
+    expect(html).not.toContain('**');
   });
 
   it('rejects files without a document.xml', () => {

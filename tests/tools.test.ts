@@ -155,6 +155,47 @@ describe('MCP tools', () => {
     }
   });
 
+  it('verify_claim downgrades self-referential evidence from support to qualify', async () => {
+    const text = '黄仁勋认为未来三年最稀缺的能力是判断力、审美与好奇心。';
+    const lib = ctx.store.createLibrary('self-reference');
+    const imported = await findTool('import_text')!.handler({
+      libraryId: lib.id,
+      title: '研究札记',
+      text: text.repeat(3),
+      sourcePath: '/data/manuscript.docx',
+    }, ctx) as { fileHash: string };
+    const draft = ctx.store.createDraft('研究札记', `<p>${text}</p>`, {
+      path: '/data/manuscript.docx',
+      hash: imported.fileHash,
+    });
+    const found = await findTool('search_evidence')!.handler({
+      query: '判断力', limit: 1, source: 'local',
+    }, ctx) as { results: Array<{ passageId: number }> };
+    const passageId = found.results[0].passageId;
+
+    const mock = await startMockModel(() => completion(JSON.stringify({
+      verdict: 'support',
+      reason: '原文明确提到判断力',
+      confidence: 0.95,
+      evidence: [{ passageId, quote: text }],
+    })));
+    ctx.config.model = { baseUrl: mock.baseUrl, apiKey: 'sk-test', model: 'mock-model', timeoutMs: 5000, maxRetries: 0 };
+    try {
+      const result = await findTool('verify_claim')!.handler({
+        claim: '黄仁勋认为未来三年最稀缺的能力包括判断力。',
+        query: '判断力',
+        draftId: draft.id,
+      }, ctx) as Record<string, any>;
+      expect(result.verdict).toBe('qualify');
+      expect(result.selfReference).toBe(true);
+      expect(result.reason).toContain('同源自证');
+      expect(result.evidenceCards[0].selfReference).toBe(true);
+      expect(ctx.store.listEvidenceCards(draft.id)[0].source_heading).toBeTruthy();
+    } finally {
+      await mock.close();
+    }
+  });
+
   it('verify_claim downgrades to unclear when the model invents citations', async () => {
     const lib = ctx.store.createLibrary('p2-fake');
     await findTool('import_text')!.handler({

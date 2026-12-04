@@ -109,7 +109,7 @@ const importTextSchema = z.object({
   title: z.string().min(1),
   text: z.string().min(1),
   sourcePath: z.string().min(1).describe('Original file path for citation'),
-  chunkSize: z.number().int().min(200).max(8000).default(1600),
+  chunkSize: z.number().int().min(200).max(8000).default(700),
 });
 
 const importPdfSchema = z.object({
@@ -232,12 +232,60 @@ const getUsageSchema = z.object({
   since: z.string().optional().describe('SQLite datetime lower bound; defaults to the current UTC month start'),
 });
 
-function chunkText(text: string, size: number): Array<{ offset: number; text: string }> {
-  const chunks: Array<{ offset: number; text: string }> = [];
-  for (let offset = 0; offset < text.length; offset += size) {
-    chunks.push({ offset, text: text.slice(offset, offset + size) });
+/** Split text at paragraph/sentence boundaries, never in the middle of a short paragraph. */
+function chunkText(text: string, size: number): Array<{ offset: number; text: string; heading?: string }> {
+  const blocks: Array<{ offset: number; text: string }> = [];
+  const paragraphPattern = /[^\n]+(?:\n(?!\s*\n)[^\n]+)*/g;
+  let match: RegExpExecArray | null;
+  while ((match = paragraphPattern.exec(text)) !== null) {
+    const value = match[0].trim();
+    if (value) blocks.push({ offset: match.index, text: value });
   }
+  if (blocks.length === 0) return [];
+
+  const chunks: Array<{ offset: number; text: string; heading?: string }> = [];
+  let buffer = '';
+  let bufferOffset = blocks[0].offset;
+  let currentHeading = '';
+
+  const flush = () => {
+    if (!buffer.trim()) return;
+    chunks.push({ offset: bufferOffset, text: buffer.trim(), heading: currentHeading || undefined });
+    buffer = '';
+  };
+
+  for (const block of blocks) {
+    const isHeading = block.text.length <= 120 && !/[。；;！？!?]$/.test(block.text)
+      && /^(?:[一二三四五六七八九十百]+[、.．]|第[一二三四五六七八九十百\d]+[章节篇部]|\d+(?:\.\d+){0,3}[\s、.]|#{1,6}\s|[A-Z][A-Z\s]{4,60}$|[^。；;！？!?\n]{2,24}$)/.test(block.text);
+    if (isHeading && buffer.length >= Math.min(size, 320)) flush();
+    const candidate = buffer ? `${buffer}\n\n${block.text}` : block.text;
+    if (candidate.length > size && buffer.length >= Math.min(size, 320)) {
+      flush();
+      let rest = block.text;
+      while (rest.length > size) {
+        const cut = findSentenceCut(rest, size);
+        chunks.push({ offset: block.offset + (block.text.length - rest.length), text: rest.slice(0, cut).trim(), heading: currentHeading || undefined });
+        rest = rest.slice(cut);
+      }
+      buffer = rest;
+      bufferOffset = block.offset + (block.text.length - rest.length);
+    } else {
+      if (!buffer) bufferOffset = block.offset;
+      buffer = candidate;
+    }
+    if (isHeading) currentHeading = block.text.replace(/^#{1,6}\s*/, '');
+  }
+  flush();
   return chunks;
+}
+
+function findSentenceCut(text: string, size: number): number {
+  const window = text.slice(0, size);
+  for (const marker of ['。', '！', '？', '；', '. ', '\n']) {
+    const at = window.lastIndexOf(marker);
+    if (at >= Math.max(20, Math.floor(size * 0.5))) return at + marker.length;
+  }
+  return size;
 }
 
 function escapeFtsQuery(query: string): string {
@@ -484,16 +532,54 @@ function saveVerificationCache(ctx: ToolContext, key: string, tool: string, valu
   }
 }
 
+/**
+ * Mark passages that come from the draft's own imported source. Such evidence is
+ * self-certification: it can restate the manuscript but cannot independently support it.
+ */
+function markSelfReference(pointers: EvidencePointer[], draftId: number | undefined, ctx: ToolContext): boolean {
+  if (!draftId) return false;
+  const draft = ctx.store.getDraft(draftId);
+  if (!draft?.source_path) return false;
+  const path = draft.source_path.replace(/\\/g, '/').toLowerCase();
+  let any = false;
+  for (const pointer of pointers) {
+    if (pointer.sourceKind !== 'local') continue;
+    const samePath = pointer.path.replace(/\\/g, '/').toLowerCase() === path;
+    const sameHash = Boolean(draft.source_hash && pointer.fileHash === draft.source_hash);
+    if (samePath || sameHash) {
+      pointer.selfReference = true;
+      any = true;
+    }
+  }
+  return any;
+}
+
+/** A support verdict built only from the manuscript's own source must not count as green. */
+function downgradeSelfReference(verdict: Verdict, accepted: ValidatedCitation[], reason: string): {
+  verdict: Verdict; reason: string; selfReference: boolean;
+} {
+  const self = accepted.length > 0 && accepted.every((citation) => citation.pointer.selfReference);
+  if (!self) return { verdict, reason, selfReference: false };
+  return {
+    verdict: verdict === 'support' ? 'qualify' : verdict,
+    reason: `${reason}【同源自证：证据来自当前稿件导入的原文，不能独立佐证该论断，需外部证据复核】`.trim(),
+    selfReference: true,
+  };
+}
+
 function evidenceBlock(pointers: EvidencePointer[]): string {
   return pointers.map((p, i) => {
     const page = p.page > 1 ? `, page ${p.page}` : '';
     const truncated = p.text.length > 3500 ? `${p.text.slice(0, 3500)}…[truncated]` : p.text;
+    const selfNote = p.selfReference
+      ? '\ntier: self-referential (imported source of this draft) — restates the manuscript, cannot independently support it'
+      : '';
     const tierNote = p.sourceKind === 'web'
       ? `\ntier: web (lowest priority, live internet excerpt, fetched ${p.fetchedAt ?? 'unknown'} — must be qualified and verified manually)`
       : p.sourceKind === 'mcp'
         ? '\ntier: mcp (external knowledge base, comparison only — must be qualified and verified manually)'
         : `\ntier: ${p.sourceKind === 'sag' ? 'sag wiki' : 'local library'}`;
-    return `--- passage ${i + 1} ---\npassageId: ${p.passageId}\nsource: ${p.path}${page}${tierNote}\noffset: ${p.offsetStart}-${p.offsetEnd}\nheading: ${p.heading || '(none)'}\ntext:\n${truncated}`;
+    return `--- passage ${i + 1} ---\npassageId: ${p.passageId}\nsource: ${p.path}${page}${tierNote}${selfNote}\noffset: ${p.offsetStart}-${p.offsetEnd}\nheading: ${p.heading || '(none)'}\ntext:\n${truncated}`;
   }).join('\n\n');
 }
 
@@ -568,6 +654,8 @@ function cardsFromCitations(
       quote: citation.quote,
       confidence: options.confidence ?? (citation.quoteExact ? 1 : 0.6),
       source_kind: citation.pointer.sourceKind,
+      self_reference: citation.pointer.selfReference,
+      source_heading: citation.pointer.heading,
       line_start: citation.pointer.lineStart,
       line_end: citation.pointer.lineEnd,
       suggestion: suggestion.text,
@@ -591,6 +679,8 @@ function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unk
     offsetEnd: card.offset_end,
     page: card.page,
     sourceKind: card.source_kind,
+    selfReference: Boolean(card.self_reference),
+    sourceHeading: card.source_heading,
     tier: card.source_kind === 'web' ? 'web'
       : card.source_kind === 'mcp' ? 'mcp'
         : card.source_kind === 'sag' ? 'sag' : undefined,
@@ -721,7 +811,7 @@ export const tools: ToolDefinition[] = [
         offset_start: c.offset,
         offset_end: c.offset + c.text.length,
         text: c.text,
-        heading: parsed.title,
+        heading: c.heading || parsed.title,
         page: 1,
       }));
       ctx.store.insertPassages(doc.id, chunks);
@@ -1008,6 +1098,7 @@ export const tools: ToolDefinition[] = [
       }
 
       const pointers = await collectEvidence(parsed, ctx);
+      markSelfReference(pointers, parsed.draftId, ctx);
       if (pointers.length === 0) {
         return {
           ok: true,
@@ -1040,8 +1131,11 @@ export const tools: ToolDefinition[] = [
 
       const allowed: Verdict[] = ['support', 'contradict', 'qualify', 'unclear'];
       let verdict: Verdict = allowed.includes(data.verdict as Verdict) ? data.verdict as Verdict : 'unclear';
-      const validation = validateCitations(data.evidence, pointers);
+      const validation = validateCitations(data.evidence, pointers, parsed.claim);
       if (validation.accepted.length === 0) verdict = 'unclear';
+      const rawReason = typeof data.reason === 'string' ? data.reason : '';
+      const graded = downgradeSelfReference(verdict, validation.accepted, rawReason);
+      verdict = graded.verdict;
 
       const confidence = typeof data.confidence === 'number'
         ? Math.max(0, Math.min(1, data.confidence))
@@ -1066,6 +1160,8 @@ export const tools: ToolDefinition[] = [
           quote: citation.quote,
           confidence: validation.accepted.length ? confidence : 0,
           source_kind: citation.pointer.sourceKind,
+          self_reference: citation.pointer.selfReference,
+          source_heading: citation.pointer.heading,
           line_start: citation.pointer.lineStart,
           line_end: citation.pointer.lineEnd,
           suggestion: suggestion.text,
@@ -1079,7 +1175,8 @@ export const tools: ToolDefinition[] = [
         ok: true,
         claim: parsed.claim,
         verdict,
-        reason: typeof data.reason === 'string' ? data.reason : '',
+        reason: graded.reason,
+        selfReference: graded.selfReference,
         confidence,
         suggestion,
         evidenceCards: cards,
@@ -1088,6 +1185,7 @@ export const tools: ToolDefinition[] = [
           passageId: p.passageId,
           path: p.path,
           sourceKind: p.sourceKind,
+          selfReference: Boolean(p.selfReference),
           page: p.page,
           lineStart: p.lineStart,
           lineEnd: p.lineEnd,
@@ -1183,6 +1281,8 @@ export const tools: ToolDefinition[] = [
             quote: citation.quote,
             confidence: citation.quoteExact ? 1 : 0.6,
             source_kind: citation.pointer.sourceKind,
+            self_reference: citation.pointer.selfReference,
+            source_heading: citation.pointer.heading,
             line_start: citation.pointer.lineStart,
             line_end: citation.pointer.lineEnd,
             suggestion: suggestion.text,
@@ -1244,6 +1344,7 @@ export const tools: ToolDefinition[] = [
         libraryIds: parsed.libraryIds,
         includeSag: parsed.includeSag,
       }, ctx)));
+      paragraphPointers.forEach((pointers) => markSelfReference(pointers, parsed.draftId, ctx));
       const cacheKey = verificationCacheKey('verify_document', parsed, paragraphPointers.flat(), ctx);
       const cached = readVerificationCache<Record<string, unknown>>(ctx, cacheKey);
       if (cached) return cached;
@@ -1290,8 +1391,12 @@ export const tools: ToolDefinition[] = [
 
           const allowed: Verdict[] = ['support', 'contradict', 'qualify', 'unclear'];
           let verdict: Verdict = allowed.includes(data.verdict as Verdict) ? data.verdict as Verdict : 'unclear';
-          const validation = validateCitations(data.evidence, pointers);
+          const validation = validateCitations(data.evidence, pointers, text);
           if (validation.accepted.length === 0) verdict = 'unclear';
+          const graded = downgradeSelfReference(
+            verdict, validation.accepted, typeof data.reason === 'string' ? data.reason : ''
+          );
+          verdict = graded.verdict;
           const confidence = typeof data.confidence === 'number' ? Math.max(0, Math.min(1, data.confidence)) : 0;
           const suggestion = buildCardSuggestion({
             claim: text,
@@ -1312,6 +1417,8 @@ export const tools: ToolDefinition[] = [
               offset_end: citation.pointer.offsetEnd,
               page: citation.pointer.page,
               source_kind: citation.pointer.sourceKind,
+              self_reference: citation.pointer.selfReference,
+              source_heading: citation.pointer.heading,
               line_start: citation.pointer.lineStart,
               line_end: citation.pointer.lineEnd,
               quote: citation.quote,
@@ -1323,13 +1430,14 @@ export const tools: ToolDefinition[] = [
             return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
           });
 
-          const reason = typeof data.reason === 'string' ? data.reason : '';
+          const reason = graded.reason;
           distribution[verdict] += 1;
           const entry = {
             index: index + 1,
             text,
             verdict,
             reason,
+            selfReference: graded.selfReference,
             confidence,
             suggestion,
             evidenceCards: cards,

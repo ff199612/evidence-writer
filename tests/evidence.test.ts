@@ -49,6 +49,17 @@ describe('evidence validation', () => {
     expect(result.rejected.map((r) => r.reason)).toContain('quote does not appear in the source passage');
   });
 
+  it('rejects a real quote that is unrelated to a Chinese claim', () => {
+    const pointers = [pointer(10, '咖啡豆的烘焙温度会影响香气层次。')];
+    const result = validateCitations(
+      [{ passageId: 10, quote: '咖啡豆的烘焙温度会影响香气层次。' }],
+      pointers,
+      '黄仁勋认为未来三年最稀缺的能力是判断力。'
+    );
+    expect(result.accepted).toHaveLength(0);
+    expect(result.rejected[0].reason).toContain('not related to the claim');
+  });
+
   it('accepts an empty quote but marks it as non-verbatim', () => {
     const pointers = [pointer(2, 'Evidence must be traceable.')];
     const result = validateCitations([{ passageId: 2 }], pointers);

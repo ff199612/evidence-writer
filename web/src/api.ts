@@ -90,6 +90,8 @@ export interface EvidenceCardView {
   offsetEnd: number;
   page: number;
   sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
+  selfReference?: boolean;
+  sourceHeading?: string;
   tier?: TierKey;
   url?: string;
   libraryId?: number | null;

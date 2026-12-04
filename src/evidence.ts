@@ -12,6 +12,8 @@ export interface EvidencePointer {
   lineEnd: number;
   text: string;
   sourceKind: 'local' | 'sag' | 'mcp' | 'web';
+  /** Evidence comes from the draft's own imported source: cannot independently support a claim. */
+  selfReference?: boolean;
   url?: string;
   fetchedAt?: string;
 }
@@ -26,6 +28,8 @@ export interface ValidatedCitation {
   pointer: EvidencePointer;
   quote: string;
   quoteExact: boolean;
+  relevance?: number;
+  lowRelevance?: boolean;
 }
 
 export interface RejectedCitation {
@@ -56,11 +60,48 @@ function quoteMatches(quote: string, passageText: string): boolean {
   return prefix.length >= 12 && normalizedPassage.includes(prefix);
 }
 
+/** CJK-dominant text is compared by character bigrams; mixed/English text is left to the model. */
+function isCjkDominant(value: string): boolean {
+  const cjk = (value.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  return cjk >= 6 && cjk / Math.max(1, value.length) >= 0.45;
+}
+
+function cjkBigrams(value: string): Set<string> {
+  const runs = normalizeText(value).match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  const grams = new Set<string>();
+  for (const run of runs) {
+    for (let i = 0; i + 1 < run.length; i += 1) grams.add(run.slice(i, i + 2));
+  }
+  return grams;
+}
+
+/**
+ * Cheap lexical overlap between a claim and its quoted support. Returns undefined when
+ * the pair is not suitable for an automatic check (short / mixed-language text), so
+ * it never becomes a false negative for legitimate cross-language citations.
+ */
+export function claimQuoteRelevance(claim: string, quote: string): number | undefined {
+  if (!isCjkDominant(claim) || !isCjkDominant(quote)) return undefined;
+  const a = cjkBigrams(claim);
+  const b = cjkBigrams(quote);
+  if (a.size < 2 || b.size < 2) return undefined;
+  let shared = 0;
+  for (const gram of a) if (b.has(gram)) shared += 1;
+  return shared / Math.min(a.size, b.size);
+}
+
+/** A quote with virtually no lexical tie to the claim is a misalignment, not support. */
+export const LOW_RELEVANCE_THRESHOLD = 0.08;
+
 /**
  * Validate every model-produced citation against real stored passages.
  * A citation that cannot be traced back to a real passage is dropped, never written.
  */
-export function validateCitations(raw: unknown, pointers: EvidencePointer[]): CitationValidation {
+export function validateCitations(
+  raw: unknown,
+  pointers: EvidencePointer[],
+  claim?: string
+): CitationValidation {
   const accepted: ValidatedCitation[] = [];
   const rejected: RejectedCitation[] = [];
   if (!Array.isArray(raw)) return { accepted, rejected: [{ passageId: null, quote: '', reason: 'citations is not an array' }] };
@@ -87,12 +128,27 @@ export function validateCitations(raw: unknown, pointers: EvidencePointer[]): Ci
     }
     seen.add(id as number);
 
+    let relevance: number | undefined;
+    let lowRelevance = false;
+    if (claim) {
+      relevance = claimQuoteRelevance(claim, quote || pointer.text.slice(0, 240));
+      lowRelevance = relevance !== undefined && relevance < LOW_RELEVANCE_THRESHOLD;
+    }
+
     if (!quote) {
+      if (lowRelevance) {
+        rejected.push({
+          passageId: id, quote: '', reason: `quote is not related to the claim (relevance ${relevance?.toFixed(3)})`,
+        });
+        continue;
+      }
       accepted.push({
         passageId: id as number,
         pointer,
         quote: pointer.text.slice(0, 240),
         quoteExact: false,
+        relevance,
+        lowRelevance,
       });
       continue;
     }
@@ -100,7 +156,13 @@ export function validateCitations(raw: unknown, pointers: EvidencePointer[]): Ci
       rejected.push({ passageId: id, quote, reason: 'quote does not appear in the source passage' });
       continue;
     }
-    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true });
+    if (lowRelevance) {
+      rejected.push({
+        passageId: id, quote, reason: `quote is not related to the claim (relevance ${relevance?.toFixed(3)})`,
+      });
+      continue;
+    }
+    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance });
   }
 
   return { accepted, rejected };

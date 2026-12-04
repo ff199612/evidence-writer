@@ -2,7 +2,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import type { Store, EvidenceCardStatus, McpSource } from '../db.js';
+import { fileHash, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
 import type { AppConfig } from '../config.js';
 import { runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb } from '../config.js';
 import { findTool } from '../tools/registry.js';
@@ -41,6 +41,8 @@ function cardView(card: EvidenceCardStatus) {
     offsetEnd: card.offset_end,
     page: card.page,
     sourceKind: card.source_kind,
+    selfReference: Boolean(card.self_reference),
+    sourceHeading: card.source_heading,
     tier: card.tier,
     libraryId: card.libraryId,
     libraryName: card.libraryName,
@@ -278,7 +280,7 @@ export function createWebApp(
   }));
 
   /** Browser-side file picker: uploaded copies are kept under dataDir/imports for repeat imports. */
-  const saveUploadedFiles = (rawFiles: unknown): { directory: string; paths: string[] } => {
+  const saveUploadedFiles = (rawFiles: unknown): { directory: string; paths: string[]; names: string[] } => {
     const files = Array.isArray(rawFiles) ? rawFiles : [];
     if (files.length === 0) throw new Error('没有上传文件');
     if (files.length > 500) throw new Error('单次最多上传 500 个文件');
@@ -288,10 +290,13 @@ export function createWebApp(
     );
     mkdirSync(directory, { recursive: true });
     const paths: string[] = [];
+    const names: string[] = [];
     let total = 0;
     for (const file of files) {
       const rawName = String((file as { name?: unknown } | null)?.name ?? '');
-      const name = basename(rawName).replace(/[^a-zA-Z0-9._\- \u4e00-\u9fa5]/g, '_');
+      const originalName = basename(rawName);
+      // Only the on-disk copy needs a conservative name; the displayed title keeps 「」《》 etc.
+      const name = originalName.replace(/[^a-zA-Z0-9._\- \u4e00-\u9fa5\u3001-\u303f\uff00-\uffef]/g, '_');
       if (!name || name === '.' || name === '..') continue;
       const data = String((file as { dataBase64?: unknown } | null)?.dataBase64 ?? '');
       const buffer = Buffer.from(data, 'base64');
@@ -303,9 +308,10 @@ export function createWebApp(
       const path = join(directory, name);
       writeFileSync(path, buffer);
       paths.push(path);
+      names.push(originalName);
     }
     if (paths.length === 0) throw new Error('上传文件名均无效');
-    return { directory, paths };
+    return { directory, paths, names };
   };
 
   app.post('/api/import/upload', wrap(async (req, res) => {
@@ -512,10 +518,15 @@ export function createWebApp(
     const saved = saveUploadedFiles(req.body?.files);
     const indexSource = req.body?.indexSource !== false;
     const items: Array<Record<string, unknown>> = [];
-    for (const path of saved.paths) {
+    for (let i = 0; i < saved.paths.length; i += 1) {
+      const path = saved.paths[i];
       try {
         const parsed = await parseDocument(config, path);
-        const draft = store.createDraft(parsed.title, parsed.bodyHtml);
+        // Keep the user-facing name intact (「」《》 etc.); only the disk copy was sanitized.
+        const originalName = saved.names[i] ?? parsed.title;
+        const title = originalName.replace(/\.(pdf|docx|md|markdown|txt)$/i, '');
+        const sourceHash = fileHash(parsed.text);
+        const draft = store.createDraft(title, parsed.bodyHtml, { path, hash: sourceHash });
         const library = store.ensureProjectLibrary(draft.id);
         let indexed = false;
         let warning = '';

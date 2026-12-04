@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { strFromU8, unzipSync } from 'fflate';
 import { Store, SAG_ID_BASE } from '../src/db.js';
 import { detectConflicts } from '../src/evidence.js';
 import { buildDocx } from '../src/export.js';
@@ -134,11 +135,19 @@ describe('extended capabilities', () => {
       source_kind: 'sag',
       line_start: 3,
       line_end: 5,
+      source_heading: '第一节',
+      self_reference: true,
     });
     const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), { includeEvidence: true });
     expect(buffer.subarray(0, 2).toString()).toBe('PK');
     expect(buffer.length).toBeGreaterThan(3000);
     expect(card.source_kind).toBe('sag');
+    const docXml = strFromU8(unzipSync(buffer)['word/document.xml']);
+    expect(docXml).not.toContain('/data/note.md');
+    expect(docXml).toContain('SAG：note.md');
+    expect(docXml).toContain('第 3–5 行');
+    expect(docXml).toContain('第一节');
+    expect(docXml).toContain('同源自证');
   });
 
   it('serves conflicts, citations and docx export over HTTP', async () => {
