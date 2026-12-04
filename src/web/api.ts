@@ -4,10 +4,11 @@ import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Store, EvidenceCardStatus, McpSource } from '../db.js';
 import type { AppConfig } from '../config.js';
-import { runtimeModelPath, saveRuntimeModel } from '../config.js';
+import { runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb } from '../config.js';
 import { findTool } from '../tools/registry.js';
 import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
+import { defaultWebSearchConfig, normalizeProvider, searchWeb, type WebSearchConfig } from '../web-search.js';
 import { checkPdfExtractor, extractPdf } from '../pdf.js';
 import { buildDocx } from '../export.js';
 import {
@@ -163,6 +164,7 @@ export function createWebApp(
       modelProbe: probe,
       sag: checkSagAvailable(config),
       pdf: checkPdfExtractor(config),
+      web: publicWebConfig(config),
     });
   }));
 
@@ -377,10 +379,11 @@ export function createWebApp(
     if (req.query.includeSag !== undefined) args.includeSag = req.query.includeSag !== 'false';
     if (req.query.tiers) {
       const tiers = String(req.query.tiers).split(',').map((value) => value.trim())
-        .filter((value): value is 'project' | 'general' | 'mcp' | 'sag' =>
-          value === 'project' || value === 'general' || value === 'mcp' || value === 'sag');
+        .filter((value): value is 'project' | 'general' | 'mcp' | 'sag' | 'web' =>
+          value === 'project' || value === 'general' || value === 'mcp' || value === 'sag' || value === 'web');
       if (tiers.length > 0) args.tiers = tiers;
     }
+    if (req.query.includeWeb !== undefined) args.includeWeb = req.query.includeWeb !== 'false';
     res.json(await call('search_tiered', args));
   }));
 
@@ -614,6 +617,33 @@ export function createWebApp(
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${filename}`);
     res.send(buffer);
+  }));
+
+  app.get('/api/web-search', wrap(async (_req, res) => {
+    res.json({ ok: true, ...publicWebConfig(config) });
+  }));
+
+  app.put('/api/web-search', wrap(async (req, res) => {
+    const patch: Partial<WebSearchConfig> = {};
+    if (typeof req.body?.enabled === 'boolean') patch.enabled = req.body.enabled;
+    if (req.body?.provider !== undefined) patch.provider = normalizeProvider(req.body.provider);
+    if (typeof req.body?.apiKey === 'string') patch.apiKey = req.body.apiKey;
+    if (req.body?.timeoutMs !== undefined) patch.timeoutMs = Number(req.body.timeoutMs);
+    if (req.body?.maxResults !== undefined) patch.maxResults = Number(req.body.maxResults);
+    saveRuntimeWeb(config, patch);
+    res.json({ ok: true, ...publicWebConfig(config), message: '已保存，无需重启' });
+  }));
+
+  app.post('/api/web-search/test', wrap(async (req, res) => {
+    const query = String(req.body?.query ?? '').trim() || '证据核查 测试';
+    const previous = config.web?.enabled ?? false;
+    if (config.web && typeof req.body?.enabled === 'boolean') config.web.enabled = req.body.enabled;
+    try {
+      const result = await searchWeb(config.web ?? defaultWebSearchConfig(), query, 3);
+      res.json({ ok: true, hits: result.hits, warning: result.warning ?? '' });
+    } finally {
+      if (config.web) config.web.enabled = previous;
+    }
   }));
 
   app.get('/api/model', wrap(async (_req, res) => {

@@ -7,8 +7,14 @@ import { extractPdf, checkPdfExtractor } from '../pdf.js';
 import { chunkPdfPages } from '../chunk.js';
 import { fileHash } from '../db.js';
 import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus } from '../db.js';
-import { SAG_ID_BASE } from '../db.js';
+import { EXTERNAL_ID_BASE, SAG_ID_BASE } from '../db.js';
 import { chatJson, checkModelConfig, type ChatResult } from '../model.js';
+import { defaultWebSearchConfig, searchWeb, type WebSearchConfig } from '../web-search.js';
+
+/** Tests and older callers may construct AppConfig without the optional web tier. */
+function webConfig(ctx: ToolContext): WebSearchConfig {
+  return ctx.config.web ?? defaultWebSearchConfig();
+}
 import {
   validateCitations,
   validateParagraphs,
@@ -60,13 +66,18 @@ const createLibrarySchema = z.object({
     .describe('Required when scope is project: the draft this library belongs to'),
 });
 
-/** Shared tier filter. MCP is comparison-only and never becomes a citable local passage. */
+/**
+ * Shared tier filter. Priority when collecting evidence:
+ * project > general > external MCP (live) > web (live, opt-in). SAG is an independent local tier.
+ */
+const TIER_VALUES = ['project', 'general', 'mcp', 'sag', 'web'] as const;
 const evidenceScopeShape = {
-  tiers: z.array(z.enum(['project', 'general', 'sag'])).max(3).optional()
-    .describe('Evidence tiers to search/verify. MCP is comparison-only and cannot be cited.'),
+  tiers: z.array(z.enum(TIER_VALUES)).max(5).optional()
+    .describe('Evidence tiers to search/verify, in priority order: project > general > mcp > web. SAG is a separate local tier.'),
   libraryIds: z.array(z.number().int().positive()).max(50).optional()
     .describe('Exact local library IDs to search; takes precedence over tiers'),
   includeSag: z.boolean().optional().describe('Include SAG tier when tiers is not supplied'),
+  includeWeb: z.boolean().optional().describe('Allow the lowest-priority live web search when higher tiers are insufficient'),
 };
 
 const searchTieredSchema = z.object({
@@ -75,8 +86,9 @@ const searchTieredSchema = z.object({
     .describe('Scope project tier to this draft; project tier is empty when omitted'),
   limit: z.number().int().min(1).max(20).default(8),
   includeSag: z.boolean().default(true),
-  tiers: z.array(z.enum(['project', 'general', 'mcp', 'sag'])).max(4).optional()
-    .describe('Return only these tiers; MCP is comparison-only'),
+  tiers: z.array(z.enum(TIER_VALUES)).max(5).optional()
+    .describe('Return only these tiers; MCP and web are external and need human review'),
+  includeWeb: z.boolean().optional().describe('Allow live web search when local/MCP evidence is insufficient'),
 });
 
 const searchEvidenceSchema = z.object({
@@ -235,7 +247,7 @@ function escapeFtsQuery(query: string): string {
   return tokens.map((token) => `"${token}"`).join(' OR ') || '""';
 }
 
-type EvidenceTier = 'project' | 'general' | 'sag';
+type EvidenceTier = typeof TIER_VALUES[number];
 
 interface EvidenceScopeInput {
   passageIds?: number[];
@@ -245,6 +257,7 @@ interface EvidenceScopeInput {
   tiers?: EvidenceTier[];
   libraryIds?: number[];
   includeSag?: boolean;
+  includeWeb?: boolean;
   source?: 'local' | 'sag' | 'both';
 }
 
@@ -252,7 +265,52 @@ function defaultTiers(input: EvidenceScopeInput): EvidenceTier[] {
   if (input.tiers && input.tiers.length > 0) return input.tiers;
   if (input.source === 'local') return ['project', 'general'];
   if (input.source === 'sag') return ['sag'];
-  return ['project', 'general', 'sag'];
+  // Web is opt-in: never silently send a claim to an external search engine.
+  return ['project', 'general', 'mcp', 'sag'];
+}
+
+async function collectLiveMcp(query: string, limit: number, ctx: ToolContext): Promise<number[]> {
+  const ids: number[] = [];
+  for (const source of ctx.store.listMcpSources(true)) {
+    try {
+      const hits = await queryMcpSource(source, query, Math.min(limit, 6));
+      for (const hit of hits) {
+        const text = hit.text.trim();
+        if (!text) continue;
+        const snippet = ctx.store.addExternalSnippet({
+          kind: 'mcp',
+          sourcePath: hit.path || `mcp://${source.name}`,
+          title: hit.title,
+          url: hit.url,
+          text,
+          fetchedAt: new Date().toISOString(),
+        });
+        if (snippet) ids.push(EXTERNAL_ID_BASE + snippet.id);
+      }
+    } catch {
+      // One failing MCP source must not break the whole verification.
+    }
+  }
+  return ids;
+}
+
+async function collectLiveWeb(query: string, limit: number, ctx: ToolContext): Promise<number[]> {
+  const result = await searchWeb(webConfig(ctx), query, limit);
+  const ids: number[] = [];
+  for (const hit of result.hits) {
+    const text = hit.snippet.trim() || hit.title.trim();
+    if (!text) continue;
+    const snippet = ctx.store.addExternalSnippet({
+      kind: 'web',
+      sourcePath: hit.url,
+      title: hit.title,
+      url: hit.url,
+      text,
+      fetchedAt: hit.fetchedAt,
+    });
+    if (snippet) ids.push(EXTERNAL_ID_BASE + snippet.id);
+  }
+  return ids;
 }
 
 function resolveLocalLibraryIds(input: EvidenceScopeInput, ctx: ToolContext, tiers: EvidenceTier[]): number[] {
@@ -270,16 +328,57 @@ function resolveLocalLibraryIds(input: EvidenceScopeInput, ctx: ToolContext, tie
   return ids;
 }
 
+/**
+ * Collect evidence in strict priority order. Higher tiers are tried first; each lower tier
+ * is consulted only when the tiers above it did not produce enough passages.
+ *
+ *   project library > general library > external MCP (live) > web (live, opt-in)
+ *   SAG Wiki is an independent local tier and is collected alongside the ladder.
+ */
 async function collectEvidence(input: EvidenceScopeInput, ctx: ToolContext): Promise<EvidencePointer[]> {
   let ids = input.passageIds ?? [];
   if (ids.length === 0) {
     const query = input.query?.trim();
     if (!query) return [];
     const tiers = defaultTiers(input);
-    const localIds = resolveLocalLibraryIds(input, ctx, tiers);
-    if (localIds.length > 0) {
-      ids.push(...ctx.store.searchPassages(escapeFtsQuery(query), input.limit, { libraryIds: localIds }).map((row) => row.id));
+    if (input.includeWeb === true && !tiers.includes('web')) tiers.push('web');
+    const needed = Math.max(1, Math.min(input.limit, 6));
+    const enough = Math.min(needed, 3);
+    const fts = escapeFtsQuery(query);
+    const explicit = input.libraryIds?.filter((id) => Boolean(ctx.store.getLibrary(id)));
+
+    const localIdsFor = (scope: 'project' | 'general'): number[] => {
+      if (explicit) return explicit.filter((id) => ctx.store.getLibrary(id)?.scope === scope);
+      if (!tiers.includes(scope)) return [];
+      if (scope === 'project') {
+        const library = input.draftId
+          ? ctx.store.listLibraries('project').find((item) => item.draft_id === input.draftId)
+          : undefined;
+        return library ? [library.id] : [];
+      }
+      return ctx.store.listLibraries('general').map((library) => library.id);
+    };
+
+    // 1) Project-scoped library: most specific to the current manuscript.
+    const projectIds = localIdsFor('project');
+    if (projectIds.length > 0) {
+      ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: projectIds }).map((row) => row.id));
     }
+
+    // 2) General library: only when the project library was thin.
+    if (ids.length < enough) {
+      const generalIds = localIdsFor('general');
+      if (generalIds.length > 0) {
+        ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: generalIds }).map((row) => row.id));
+      }
+    }
+
+    // 3) External MCP knowledge bases, queried live. Only when local tiers were insufficient.
+    if (tiers.includes('mcp') && ids.length < enough) {
+      ids.push(...await collectLiveMcp(query, needed, ctx));
+    }
+
+    // SAG Wiki is a separate local tier, not part of the web fallback ladder.
     if (tiers.includes('sag') && input.includeSag !== false) {
       const sag = await sagSearch(ctx.config, query, Math.min(input.limit, 8));
       for (const hit of sag.hits) {
@@ -291,6 +390,12 @@ async function collectEvidence(input: EvidenceScopeInput, ctx: ToolContext): Pro
           : undefined;
         if (snippet) ids.push(SAG_ID_BASE + snippet.id);
       }
+    }
+
+    // 4) Web search: lowest priority, requires explicit opt-in and a configured provider.
+    if (tiers.includes('web') && input.includeWeb !== false
+      && webConfig(ctx).enabled && ids.length < enough) {
+      ids.push(...await collectLiveWeb(query, needed, ctx));
     }
   }
   return ctx.store.getEvidencePointers(ids).slice(0, 12);
@@ -325,6 +430,12 @@ function verificationCacheKey(
       tiers: input.tiers ?? null,
       libraryIds: input.libraryIds ?? null,
       includeSag: input.includeSag ?? null,
+      includeWeb: input.includeWeb ?? null,
+      webFingerprint: fileHash(JSON.stringify({
+        enabled: webConfig(ctx).enabled,
+        provider: webConfig(ctx).provider,
+        apiKey: webConfig(ctx).apiKey,
+      })),
       maxParagraphs: input.maxParagraphs ?? null,
     },
     passages: passageFingerprint,
@@ -377,7 +488,12 @@ function evidenceBlock(pointers: EvidencePointer[]): string {
   return pointers.map((p, i) => {
     const page = p.page > 1 ? `, page ${p.page}` : '';
     const truncated = p.text.length > 3500 ? `${p.text.slice(0, 3500)}…[truncated]` : p.text;
-    return `--- passage ${i + 1} ---\npassageId: ${p.passageId}\nsource: ${p.path}${page}\noffset: ${p.offsetStart}-${p.offsetEnd}\nheading: ${p.heading || '(none)'}\ntext:\n${truncated}`;
+    const tierNote = p.sourceKind === 'web'
+      ? `\ntier: web (lowest priority, live internet excerpt, fetched ${p.fetchedAt ?? 'unknown'} — must be qualified and verified manually)`
+      : p.sourceKind === 'mcp'
+        ? '\ntier: mcp (external knowledge base, comparison only — must be qualified and verified manually)'
+        : `\ntier: ${p.sourceKind === 'sag' ? 'sag wiki' : 'local library'}`;
+    return `--- passage ${i + 1} ---\npassageId: ${p.passageId}\nsource: ${p.path}${page}${tierNote}\noffset: ${p.offsetStart}-${p.offsetEnd}\nheading: ${p.heading || '(none)'}\ntext:\n${truncated}`;
   }).join('\n\n');
 }
 
@@ -475,6 +591,11 @@ function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unk
     offsetEnd: card.offset_end,
     page: card.page,
     sourceKind: card.source_kind,
+    tier: card.source_kind === 'web' ? 'web'
+      : card.source_kind === 'mcp' ? 'mcp'
+        : card.source_kind === 'sag' ? 'sag' : undefined,
+    ...(card.source_kind === 'web' && /^https?:\/\//i.test(card.source_path)
+      ? { url: card.source_path } : {}),
     lineStart: card.line_start,
     lineEnd: card.line_end,
     quote: card.quote,
@@ -500,6 +621,8 @@ Rules:
 - support = the passage directly confirms the claim; contradict = the passage states the opposite;
   qualify = the passage confirms only part of it or adds an important limitation; unclear = insufficient evidence.
 - If evidence is insufficient, return verdict "unclear" and an empty evidence array.
+- Prefer local library passages. For passages marked tier "mcp" or "web", never claim certainty:
+  choose "qualify" and say the excerpt needs independent verification; cite the URL/path as shown.
 - Do not use outside knowledge. Output in Chinese for reason.`;
 
 const DRAFT_SYSTEM = `You are an academic writer. Write a coherent Chinese draft using ONLY the numbered evidence passages supplied by the user.
@@ -719,12 +842,12 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'search_tiered',
-    description: 'Compare evidence across four tiers in one call: the current draft\'s project library, shared general libraries, external MCP knowledge bases (live query), and SAG Wiki. MCP hits are comparison-only and cannot be cited.',
+    description: 'Compare evidence across five tiers in one call, in priority order: project library > general library > external MCP (live) > web (live, opt-in), plus the independent SAG Wiki tier. External hits need human review.',
     schema: searchTieredSchema,
     handler: async (args, ctx) => {
       const parsed = searchTieredSchema.parse(args);
-      const tiers: Record<'project' | 'general' | 'mcp' | 'sag', Array<Record<string, unknown>>> = {
-        project: [], general: [], mcp: [], sag: [],
+      const tiers: Record<EvidenceTier, Array<Record<string, unknown>>> = {
+        project: [], general: [], mcp: [], sag: [], web: [],
       };
       const warnings: string[] = [];
       const ftsQuery = escapeFtsQuery(parsed.query);
@@ -799,11 +922,41 @@ export const tools: ToolDefinition[] = [
         }
       }
 
-      for (const key of ['project', 'general', 'mcp', 'sag'] as const) {
+      const wantsWeb = parsed.includeWeb === true || (selectedTiers?.has('web') ?? false);
+      if (wantsWeb && webConfig(ctx).enabled) {
+        const webResult = await searchWeb(webConfig(ctx), parsed.query, parsed.limit);
+        if (webResult.warning) warnings.push(webResult.warning);
+        for (const hit of webResult.hits) {
+          const text = hit.snippet.trim() || hit.title.trim();
+          const snippet = text
+            ? ctx.store.addExternalSnippet({
+                kind: 'web',
+                sourcePath: hit.url,
+                title: hit.title,
+                url: hit.url,
+                text,
+                fetchedAt: hit.fetchedAt,
+              })
+            : undefined;
+          tiers.web.push({
+            source: 'web',
+            tier: 'web',
+            passageId: snippet ? EXTERNAL_ID_BASE + snippet.id : undefined,
+            title: hit.title,
+            path: hit.url,
+            url: hit.url,
+            text: hit.snippet,
+            fetchedAt: hit.fetchedAt,
+            warning: '联网检索片段：来源与时效需人工复核，不可直接作为权威引用',
+          });
+        }
+      }
+
+      for (const key of TIER_VALUES) {
         tiers[key] = tiers[key].slice(0, parsed.limit);
       }
       const counts = Object.fromEntries(
-        (['project', 'general', 'mcp', 'sag'] as const).map((key) => [key, tiers[key].length]),
+        TIER_VALUES.map((key) => [key, tiers[key].length]),
       );
       return {
         query: parsed.query,
@@ -811,7 +964,8 @@ export const tools: ToolDefinition[] = [
         counts,
         tiers,
         warnings,
-        citationNote: 'Project/general/SAG hits are verifiable. MCP hits are external and comparison-only: they carry no local offsets and must not be cited.',
+        priority: 'project > general > mcp > web (SAG is an independent local tier)',
+        citationNote: 'Project/general/SAG hits are verifiable. MCP and web hits are external: they need human review and must not be treated as authoritative citations.',
       };
     },
   },

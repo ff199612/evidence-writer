@@ -1,6 +1,11 @@
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  defaultWebSearchConfig,
+  normalizeProvider,
+  type WebSearchConfig,
+} from './web-search.js';
 
 export interface AppConfig {
   dataDir: string;
@@ -26,6 +31,8 @@ export interface AppConfig {
   usage?: {
     monthlyTokenQuota: number;
   };
+  /** Lowest-priority evidence tier. Off by default so no manuscript text leaves the machine silently. */
+  web: WebSearchConfig;
 }
 
 function defaultDataDir(): string {
@@ -35,6 +42,48 @@ function defaultDataDir(): string {
 
 export function runtimeModelPath(config: AppConfig): string {
   return join(config.dataDir, 'model.json');
+}
+
+export function runtimeWebPath(config: AppConfig): string {
+  return join(config.dataDir, 'web-search.json');
+}
+
+/** UI-saved web search settings override environment variables. */
+export function loadRuntimeWeb(config: AppConfig): void {
+  const path = runtimeWebPath(config);
+  if (!existsSync(path)) return;
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as Partial<WebSearchConfig>;
+    if (typeof saved.enabled === 'boolean') config.web.enabled = saved.enabled;
+    if (saved.provider !== undefined) config.web.provider = normalizeProvider(saved.provider);
+    if (typeof saved.apiKey === 'string') config.web.apiKey = saved.apiKey;
+    if (Number.isFinite(saved.timeoutMs)) config.web.timeoutMs = Number(saved.timeoutMs);
+    if (Number.isFinite(saved.maxResults)) config.web.maxResults = Number(saved.maxResults);
+  } catch {
+    // A broken config file must never prevent the server from starting.
+  }
+}
+
+/** Never return the API key to the UI; only whether one is configured. */
+export function publicWebConfig(config: AppConfig): Omit<WebSearchConfig, 'apiKey'> & { apiKeySet: boolean; configuredInUi: boolean } {
+  const { apiKey, ...rest } = config.web ?? defaultWebSearchConfig();
+  return { ...rest, apiKeySet: Boolean(apiKey), configuredInUi: existsSync(runtimeWebPath(config)) };
+}
+
+export function saveRuntimeWeb(config: AppConfig, patch: Partial<WebSearchConfig>): WebSearchConfig {
+  const path = runtimeWebPath(config);
+  let existing: Partial<WebSearchConfig> = {};
+  if (existsSync(path)) {
+    try { existing = JSON.parse(readFileSync(path, 'utf8')) as Partial<WebSearchConfig>; } catch { /* ignore */ }
+  }
+  const next = { ...(config.web ?? defaultWebSearchConfig()), ...existing, ...patch };
+  next.provider = normalizeProvider(next.provider);
+  next.timeoutMs = Math.max(2000, Math.min(Number(next.timeoutMs) || 12_000, 60_000));
+  next.maxResults = Math.max(1, Math.min(Number(next.maxResults) || 6, 20));
+  writeFileSync(path, JSON.stringify(next, null, 2), 'utf8');
+  config.web = next;
+  loadRuntimeWeb(config);
+  return config.web;
 }
 
 /** UI-saved model settings override environment variables. */
@@ -101,7 +150,17 @@ export function loadConfig(): AppConfig {
     usage: {
       monthlyTokenQuota: Number(process.env.EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA ?? 0),
     },
+    web: {
+      ...defaultWebSearchConfig(),
+      enabled: (process.env.EVIDENCE_WRITER_WEB_SEARCH ?? '').toLowerCase() === '1'
+        || (process.env.EVIDENCE_WRITER_WEB_SEARCH ?? '').toLowerCase() === 'true',
+      provider: normalizeProvider(process.env.WEB_SEARCH_PROVIDER),
+      apiKey: process.env.WEB_SEARCH_API_KEY ?? '',
+      timeoutMs: Number(process.env.WEB_SEARCH_TIMEOUT_MS ?? 12_000),
+      maxResults: Number(process.env.WEB_SEARCH_MAX_RESULTS ?? 6),
+    },
   };
   loadRuntimeModel(config);
+  loadRuntimeWeb(config);
   return config;
 }

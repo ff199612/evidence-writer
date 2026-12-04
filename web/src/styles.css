@@ -140,7 +140,11 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border: 1px solid var(--line); border-radius: 7px;
   background: var(--paper-3); padding: 8px 10px; color: var(--ink); outline: none;
 }
-.search-row input:focus, .settings-body input:focus { border-color: var(--purple); }
+.search-row input:focus, .settings-body input:focus, .settings-body select:focus { border-color: var(--purple); }
+.settings-body select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink); }
+.settings-body .hint a { color: #2a6386; }
+.warn-text { color: var(--amber); }
+.row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .hint { font-size: 11px; color: var(--muted); margin: 8px 0 0; line-height: 1.5; }
 .warning { font-size: 11px; color: var(--amber); padding: 0 16px; }
 
@@ -502,6 +506,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .pill.tier-general { background: var(--purple-soft); color: var(--purple); }
 .pill.tier-mcp { background: var(--amber-soft); color: var(--amber); }
 .pill.tier-sag { background: var(--purple-soft); color: var(--purple); }
+.pill.tier-web { background: #e7f0f7; color: #2a6386; }
 .hit-card.reference-only { cursor: default; border-left: 2px solid var(--amber); }
 .hit-card.reference-only:hover { border-color: var(--line); border-left-color: var(--amber); }
 .hit-warning { display: block; margin-top: 5px; color: var(--amber); font-size: 10px; line-height: 1.4; }
@@ -514,6 +519,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .tier-chip.active.tier-project { border-color: var(--green); color: var(--green); background: var(--green-soft); }
 .tier-chip.active.tier-general { border-color: var(--purple); color: var(--purple); background: var(--purple-soft); }
 .tier-chip.active.tier-sag { border-color: var(--purple); color: var(--purple); background: var(--purple-soft); }
+.tier-chip.active.tier-web { border-color: #2a6386; color: #2a6386; background: #e7f0f7; }
 .tier-chip.reference-only { border-style: dashed; color: var(--amber); cursor: default; }
 
 .conflict-banner {

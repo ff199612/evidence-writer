@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
+import { api, post, put } from './api';
 import type {
   AskMessage, BatchResult, BibliographyEntry, CacheStats, ConflictAction, ConflictDecision,
   ConflictGroup, EvidenceCardView, EvidenceTier, LibraryView, McpSourceView, SearchHit,
-  Status, TieredResult, TierKey, UsageData, Verdict,
+  Status, TieredResult, TierKey, UsageData, Verdict, WebSearchConfigView,
 } from './api';
 
 const tierMeta: Array<{ key: TierKey; label: string; hint: string }> = [
@@ -10,6 +11,7 @@ const tierMeta: Array<{ key: TierKey; label: string; hint: string }> = [
   { key: 'general', label: '通用知识库', hint: '跨草稿共享' },
   { key: 'mcp', label: 'MCP 知识库', hint: '实时检索 · 仅作参考' },
   { key: 'sag', label: 'SAG WIKI', hint: '行号可回验' },
+  { key: 'web', label: '联网核查', hint: '最低优先级 · 默认关闭' },
 ];
 
 const verdictMeta: Record<Verdict, { label: string; icon: string; cls: string }> = {
@@ -153,18 +155,19 @@ export function LibraryPanel({
       <div className="search-block">
         <span className="eyebrow">RECALL PASSAGES</span>
         <div className="tier-chips" aria-label="参与比对的证据维度">
-          {(['project', 'general', 'sag'] as EvidenceTier[]).map((tier) => (
+          {(['project', 'general', 'sag', 'web'] as EvidenceTier[]).map((tier) => (
             <button
               key={tier}
               type="button"
               className={`tier-chip tier-${tier} ${activeTiers.includes(tier) ? 'active' : ''}`}
               aria-pressed={activeTiers.includes(tier)}
+              title={tierMeta.find((item) => item.key === tier)?.hint}
               onClick={() => onToggleTier(tier)}
             >
-              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : 'SAG'}
+              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : tier === 'sag' ? 'SAG' : '联网'}
             </button>
           ))}
-          <span className="tier-chip reference-only" title="MCP 结果仅作比对，不生成可回验引用">MCP 仅参考</span>
+          <span className="tier-chip reference-only" title="外部 MCP 实时检索，仅作比对参考">MCP 仅参考</span>
         </div>
         <div className="search-row">
           <input
@@ -286,7 +289,7 @@ export function ParagraphInspectPanel({
                   <span className={`verdict-dot ${verdictMeta[card.verdict]?.cls ?? 'unclear'}`} />
                   <span className="inspect-card-quote">“{card.quote}”</span>
                   <span className="inspect-card-source">
-                    {card.sourceKind === 'sag' ? 'SAG' : 'PDF'} · {card.path.split(/[\\/]/).pop()}
+                    {card.sourceKind === 'web' ? '联网核查' : card.sourceKind === 'mcp' ? '外部 MCP' : card.sourceKind === 'sag' ? 'SAG' : 'PDF'} · {card.path.split(/[\\/]/).pop()}
                     {card.page ? ` · p.${card.page}` : ''}
                     {card.lineStart ? ` · L${card.lineStart}` : ''}
                   </span>
@@ -380,7 +383,7 @@ export function EvidencePanel({
                   <span className="badge-icon">{meta.icon}</span>{meta.label}
                 </span>
                 <span className={`pill tier-${card.tier ?? (card.sourceKind === 'sag' ? 'sag' : 'general')}`}>
-                  {card.tier === 'project' ? '项目库' : card.tier === 'general' ? '通用库' : 'SAG'}
+                  {card.tier === 'project' ? '项目库' : card.tier === 'general' ? '通用库' : card.tier === 'mcp' ? '外部 MCP' : card.tier === 'web' ? '联网核查' : 'SAG'}
                 </span>
                 <span className="confidence">{card.stale ? '失效' : `${Math.round(card.confidence * 100)}%`}</span>
                 {card.reviewStatus && card.reviewStatus !== 'pending' && (
@@ -818,6 +821,143 @@ export function ModelSettings({ status, onSave }: {
                   setMessage(String(error));
                 }
               }}>保存配置</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Live web verification is opt-in: enabling it allows claims/queries to reach a search provider. */
+export function WebSearchSettings({ status, onChanged }: {
+  status: Status | null;
+  onChanged: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [enabled, setEnabled] = useState(false);
+  const [provider, setProvider] = useState<WebSearchConfigView['provider']>('duckduckgo');
+  const [apiKey, setApiKey] = useState('');
+  const [apiKeySet, setApiKeySet] = useState(false);
+  const [maxResults, setMaxResults] = useState(6);
+  const [testQuery, setTestQuery] = useState('证据核查 测试');
+  const [message, setMessage] = useState('');
+  const [hits, setHits] = useState<Array<{ title: string; url: string; snippet: string }>>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    api<WebSearchConfigView & { ok: boolean }>('/api/web-search')
+      .then((config) => {
+        setEnabled(config.enabled);
+        setProvider(config.provider);
+        setApiKeySet(config.apiKeySet);
+        setMaxResults(config.maxResults);
+      })
+      .catch((error: Error) => setMessage(error.message));
+  }, [open]);
+
+  const save = async (nextEnabled: boolean) => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const patch: Record<string, unknown> = { enabled: nextEnabled, provider, maxResults };
+      if (apiKey) patch.apiKey = apiKey;
+      await put('/api/web-search', patch);
+      setEnabled(nextEnabled);
+      setApiKey('');
+      setApiKeySet(Boolean(apiKey) || apiKeySet);
+      setMessage(nextEnabled ? '联网核查已启用（最低优先级）' : '联网核查已关闭');
+      onChanged();
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async () => {
+    setBusy(true);
+    setMessage('');
+    setHits([]);
+    try {
+      const result = await post<{
+        hits: Array<{ title: string; url: string; snippet: string }>;
+        warning: string;
+      }>('/api/web-search/test', { query: testQuery, enabled: true, provider, apiKey, maxResults: 3 });
+      setHits(result.hits);
+      setMessage(result.warning || `找到 ${result.hits.length} 条结果`);
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const active = status?.web?.enabled ?? enabled;
+  return (
+    <>
+      <button
+        type="button"
+        className={`status-chip ${active ? 'on' : ''}`}
+        title="联网核查设置（最低优先级，默认关闭）"
+        onClick={() => setOpen(true)}
+      >
+        联网 {active ? 'ON' : 'OFF'}
+      </button>
+      {open && (
+        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+          <div className="modal settings-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-head">
+              <div><span className="eyebrow">LIVE WEB CHECK</span><h3>联网核查</h3></div>
+              <button type="button" className="action-btn small" onClick={() => setOpen(false)}>关闭</button>
+            </div>
+            <div className="settings-body">
+              <p className="hint">
+                核查顺序：项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库 ＞ 联网核查。
+                仅在前面来源证据不足时才联网；联网结果标注来源与抓取时间，需人工复核。
+              </p>
+              <p className="hint warn-text">
+                启用后，核验用的检索词会发送给所选搜索服务；涉密正文请先关闭。
+              </p>
+              <label>
+                搜索服务
+                <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
+                  <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
+                  <option value="tavily">Tavily</option>
+                  <option value="serper">Serper</option>
+                  <option value="brave">Brave Search</option>
+                </select>
+              </label>
+              <label>
+                API Key（DuckDuckGo 留空）
+                <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)}
+                  placeholder={apiKeySet ? '已设置，留空则不修改' : '粘贴搜索服务 Key'} />
+              </label>
+              <label>
+                单次结果数
+                <input type="number" min={1} max={20} value={maxResults}
+                  onChange={(event) => setMaxResults(Number(event.target.value))} />
+              </label>
+              <label>
+                测试检索词
+                <input value={testQuery} onChange={(event) => setTestQuery(event.target.value)} />
+              </label>
+              {message && <p className="hint">{message}</p>}
+              {hits.map((hit) => (
+                <p className="hint" key={hit.url}>
+                  <a href={hit.url} target="_blank" rel="noreferrer">{hit.title || hit.url}</a>
+                  {' — '}{hit.snippet.slice(0, 160)}
+                </p>
+              ))}
+              <div className="row-actions">
+                <button type="button" className="action-btn" disabled={busy} onClick={() => void save(!enabled)}>
+                  {enabled ? '关闭联网核查' : '启用联网核查'}
+                </button>
+                <button type="button" className="action-btn small subtle" disabled={busy} onClick={() => void test()}>
+                  测试检索
+                </button>
+              </div>
             </div>
           </div>
         </div>

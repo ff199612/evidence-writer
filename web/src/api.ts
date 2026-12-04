@@ -23,10 +23,19 @@ export interface McpSourceView {
   description: string;
 }
 
-export type TierKey = 'project' | 'general' | 'mcp' | 'sag';
+export type TierKey = 'project' | 'general' | 'mcp' | 'sag' | 'web';
 
-/** Tiers that can produce verifiable evidence. MCP is comparison-only. */
-export type EvidenceTier = 'project' | 'general' | 'sag';
+/** Tiers the user can toggle for recall/verification. MCP and web are external, lower confidence. */
+export type EvidenceTier = 'project' | 'general' | 'sag' | 'web';
+
+export interface WebSearchConfigView {
+  enabled: boolean;
+  provider: 'duckduckgo' | 'tavily' | 'serper' | 'brave';
+  apiKeySet: boolean;
+  configuredInUi: boolean;
+  timeoutMs: number;
+  maxResults: number;
+}
 
 export interface TieredResult {
   query: string;
@@ -38,7 +47,7 @@ export interface TieredResult {
 }
 
 export interface SearchHit {
-  source: 'local' | 'sag' | 'mcp';
+  source: 'local' | 'sag' | 'mcp' | 'web';
   tier?: TierKey;
   libraryId?: number;
   libraryName?: string;
@@ -59,7 +68,8 @@ export interface SearchHit {
   endLine?: number;
   lineStart?: number;
   lineEnd?: number;
-  sourceKind?: 'local' | 'sag';
+  sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
+  fetchedAt?: string;
   text: string;
   rank?: number;
   warning?: string;
@@ -79,8 +89,9 @@ export interface EvidenceCardView {
   offsetStart: number;
   offsetEnd: number;
   page: number;
-  sourceKind?: 'local' | 'sag';
-  tier?: 'project' | 'general' | 'sag';
+  sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
+  tier?: TierKey;
+  url?: string;
   libraryId?: number | null;
   libraryName?: string;
   lineStart?: number;
@@ -188,6 +199,7 @@ export interface Status {
   modelProbe: { ok: boolean; models: string[]; message: string } | null;
   sag: { available: boolean; message: string };
   pdf: { available: boolean; message: string };
+  web?: WebSearchConfigView;
 }
 
 export interface AskMessage {

@@ -129,3 +129,19 @@ blockquote {
 .notice { padding: 8px; border-radius: 5px; line-height: 1.5; }
 .notice.ok { background: #e1f5ee; color: #0f6e56; }
 .notice.err { background: #fcebeb; color: #a32d2d; }
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  font-weight: 500;
+}
+.checkbox-row input { accent-color: #a32d2d; }
+.source a {
+  color: #2a6386;
+}
+.card a {
+  color: #2a6386;
+  font-size: 12px;
+}

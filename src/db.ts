@@ -77,6 +77,11 @@ export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
 /** SAG snippets live in their own table; their public passage IDs start here so they never collide with local passages. */
 export const SAG_ID_BASE = 1_000_000_000;
 
+/** Live external snapshots (MCP / web). Stored so a quote can be re-checked against the captured text. */
+export const EXTERNAL_ID_BASE = 3_000_000_000;
+
+export type ExternalKind = 'mcp' | 'web';
+
 export interface SagSnippet {
   id: number;
   source_path: string;
@@ -85,6 +90,18 @@ export interface SagSnippet {
   end_line: number;
   text: string;
   file_hash: string;
+  created_at: string;
+}
+
+export interface ExternalSnippet {
+  id: number;
+  kind: ExternalKind;
+  source_path: string;
+  title: string;
+  url: string;
+  text: string;
+  file_hash: string;
+  fetched_at: string;
   created_at: string;
 }
 
@@ -104,7 +121,7 @@ export interface EvidenceCard {
   quote: string;
   confidence: number;
   created_at: string;
-  source_kind: 'local' | 'sag';
+  source_kind: 'local' | 'sag' | ExternalKind;
   review_status: ReviewStatus;
   decision_id: number | null;
   suggestion: string;
@@ -119,7 +136,7 @@ export type SuggestionStatus = 'pending' | 'accepted' | 'dismissed';
 export interface EvidenceCardStatus extends EvidenceCard {
   stale: boolean;
   staleReason: string;
-  tier: 'project' | 'general' | 'sag';
+  tier: 'project' | 'general' | 'sag' | ExternalKind;
   libraryId: number | null;
   libraryName: string;
 }
@@ -231,6 +248,19 @@ CREATE TABLE IF NOT EXISTS sag_snippets (
   UNIQUE(source_path, start_line, end_line, file_hash)
 );
 
+CREATE TABLE IF NOT EXISTS external_snippets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK(kind IN ('mcp','web')),
+  source_path TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  file_hash TEXT NOT NULL,
+  fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(kind, source_path, file_hash)
+);
+
 CREATE TABLE IF NOT EXISTS drafts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL DEFAULT 'Untitled',
@@ -253,7 +283,7 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   line_end INTEGER NOT NULL DEFAULT 0,
   quote TEXT NOT NULL,
   confidence REAL NOT NULL DEFAULT 0,
-  source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag')),
+  source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
   review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
   decision_id INTEGER,
   suggestion TEXT NOT NULL DEFAULT '',
@@ -373,6 +403,53 @@ export class Store {
     }
     if (!cardColumns.some((c) => c.name === 'suggestion_status')) {
       this.db.exec("ALTER TABLE evidence_cards ADD COLUMN suggestion_status TEXT NOT NULL DEFAULT 'pending'");
+    }
+    // SQLite cannot ALTER a CHECK constraint: rebuild once so mcp/web cards can be stored.
+    const cardTable = this.db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evidence_cards'"
+    ).get() as { sql: string } | undefined;
+    if (cardTable && !cardTable.sql.includes("'web'")) {
+      this.db.exec(`
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE evidence_cards_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          draft_id INTEGER REFERENCES drafts(id) ON DELETE CASCADE,
+          claim TEXT NOT NULL,
+          verdict TEXT NOT NULL CHECK(verdict IN ('support','contradict','qualify','unclear')),
+          source_document_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+          source_path TEXT NOT NULL,
+          source_file_hash TEXT NOT NULL,
+          offset_start INTEGER NOT NULL,
+          offset_end INTEGER NOT NULL,
+          page INTEGER NOT NULL DEFAULT 1,
+          line_start INTEGER NOT NULL DEFAULT 0,
+          line_end INTEGER NOT NULL DEFAULT 0,
+          quote TEXT NOT NULL,
+          confidence REAL NOT NULL DEFAULT 0,
+          source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
+          review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
+          decision_id INTEGER,
+          suggestion TEXT NOT NULL DEFAULT '',
+          suggestion_source TEXT NOT NULL DEFAULT '' CHECK(suggestion_source IN ('','model','rule')),
+          suggestion_target TEXT NOT NULL DEFAULT '',
+          suggestion_status TEXT NOT NULL DEFAULT 'pending' CHECK(suggestion_status IN ('pending','accepted','dismissed')),
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO evidence_cards_v2 (id, draft_id, claim, verdict, source_document_id, source_path,
+          source_file_hash, offset_start, offset_end, page, line_start, line_end, quote, confidence,
+          source_kind, review_status, decision_id, suggestion, suggestion_source, suggestion_target,
+          suggestion_status, created_at)
+        SELECT id, draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
+          offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
+          review_status, decision_id, suggestion, suggestion_source, suggestion_target,
+          suggestion_status, created_at FROM evidence_cards;
+        DROP TABLE evidence_cards;
+        ALTER TABLE evidence_cards_v2 RENAME TO evidence_cards;
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+      `);
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_cards_draft ON evidence_cards(draft_id)');
     }
   }
 
@@ -805,10 +882,35 @@ export class Store {
     return this.db.prepare('SELECT * FROM sag_snippets WHERE id = ?').get(id) as SagSnippet | undefined;
   }
 
+  /** Store a live MCP/web excerpt with its URL and capture time so quotes stay re-verifiable. */
+  addExternalSnippet(hit: {
+    kind: ExternalKind;
+    sourcePath: string;
+    title?: string;
+    url?: string;
+    text: string;
+    fetchedAt?: string;
+  }): ExternalSnippet {
+    const hash = fileHash(`${hit.kind}:${hit.sourcePath}:${hit.text}`);
+    this.db.prepare(`
+      INSERT OR IGNORE INTO external_snippets (kind, source_path, title, url, text, file_hash, fetched_at)
+      VALUES (?,?,?,?,?,?,?)
+    `).run(hit.kind, hit.sourcePath, hit.title ?? '', hit.url ?? '', hit.text, hash, hit.fetchedAt ?? new Date().toISOString());
+    return this.db.prepare(`
+      SELECT * FROM external_snippets
+      WHERE kind = ? AND source_path = ? AND file_hash = ?
+    `).get(hit.kind, hit.sourcePath, hash) as ExternalSnippet;
+  }
+
+  getExternalSnippet(id: number): ExternalSnippet | undefined {
+    return this.db.prepare('SELECT * FROM external_snippets WHERE id = ?').get(id) as ExternalSnippet | undefined;
+  }
+
   getEvidencePointers(passageIds: number[]): EvidencePointer[] {
     const ids = [...new Set(passageIds)].filter((id) => Number.isInteger(id) && id > 0);
     const localIds = ids.filter((id) => id < SAG_ID_BASE);
-    const sagIds = ids.filter((id) => id >= SAG_ID_BASE).map((id) => id - SAG_ID_BASE);
+    const sagIds = ids.filter((id) => id >= SAG_ID_BASE && id < EXTERNAL_ID_BASE).map((id) => id - SAG_ID_BASE);
+    const externalIds = ids.filter((id) => id >= EXTERNAL_ID_BASE).map((id) => id - EXTERNAL_ID_BASE);
     const pointers: EvidencePointer[] = [];
 
     if (localIds.length) {
@@ -840,6 +942,28 @@ export class Store {
         lineEnd: row.end_line,
         text: row.text,
         sourceKind: 'sag' as const,
+      })));
+    }
+
+    if (externalIds.length) {
+      const placeholders = externalIds.map(() => '?').join(',');
+      const rows = this.db.prepare(`SELECT * FROM external_snippets WHERE id IN (${placeholders})`).all(...externalIds) as ExternalSnippet[];
+      pointers.push(...rows.map((row) => ({
+        passageId: EXTERNAL_ID_BASE + row.id,
+        documentId: -1,
+        path: row.url || row.source_path,
+        fileHash: row.file_hash,
+        title: row.title || row.source_path,
+        heading: '',
+        page: 1,
+        offsetStart: 0,
+        offsetEnd: row.text.length,
+        lineStart: 0,
+        lineEnd: 0,
+        text: row.text,
+        sourceKind: row.kind,
+        ...(row.url ? { url: row.url } : {}),
+        ...(row.fetched_at ? { fetchedAt: row.fetched_at } : {}),
       })));
     }
 
@@ -903,6 +1027,14 @@ export class Store {
         return {
           ...card, stale: false, staleReason: '',
           tier: 'sag' as const, libraryId: null, libraryName: 'SAG WIKI',
+        };
+      }
+      if (card.source_kind === 'mcp' || card.source_kind === 'web') {
+        return {
+          ...card, stale: false, staleReason: '',
+          tier: card.source_kind,
+          libraryId: null,
+          libraryName: card.source_kind === 'web' ? '联网核查' : '外部 MCP 知识库',
         };
       }
       const doc = card.source_document_id ? this.getDocument(card.source_document_id) : undefined;

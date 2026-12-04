@@ -11,7 +11,9 @@ export interface EvidencePointer {
   lineStart: number;
   lineEnd: number;
   text: string;
-  sourceKind: 'local' | 'sag';
+  sourceKind: 'local' | 'sag' | 'mcp' | 'web';
+  url?: string;
+  fetchedAt?: string;
 }
 
 export interface RawCitation {
@@ -239,7 +241,11 @@ export function renderDraft(paragraphs: ValidatedParagraph[]): string {
       const label = `[E${p.label}.${j + 1}]`;
       const location = c.pointer.sourceKind === 'sag'
         ? `lines ${c.pointer.lineStart}-${c.pointer.lineEnd}`
-        : `${c.pointer.page > 1 ? `p.${c.pointer.page} · ` : ''}offset ${c.pointer.offsetStart}-${c.pointer.offsetEnd}`;
+        : c.pointer.sourceKind === 'web'
+          ? `联网核查 · ${c.pointer.fetchedAt ?? '抓取时间未知'} · 需人工复核`
+          : c.pointer.sourceKind === 'mcp'
+            ? '外部 MCP · 仅供比对 · 需人工复核'
+            : `${c.pointer.page > 1 ? `p.${c.pointer.page} · ` : ''}offset ${c.pointer.offsetStart}-${c.pointer.offsetEnd}`;
       return `${label} ${c.pointer.path} | ${location} | ${c.quote}`;
     })
   );

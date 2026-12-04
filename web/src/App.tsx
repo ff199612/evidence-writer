@@ -9,7 +9,7 @@ import {
 } from './api';
 import {
   AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel, ModelSettings,
-  ParagraphInspectPanel, PolishPanel, ReferencesPanel, SagPreview, UsagePanel,
+  ParagraphInspectPanel, PolishPanel, ReferencesPanel, SagPreview, UsagePanel, WebSearchSettings,
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
 
@@ -96,7 +96,8 @@ export default function App() {
   const [activeTiers, setActiveTiers] = useState<EvidenceTier[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers') ?? 'null') as EvidenceTier[] | null;
-      return saved?.length ? saved.filter((tier) => tier === 'project' || tier === 'general' || tier === 'sag') : ['project', 'general', 'sag'];
+      const allowed = ['project', 'general', 'sag', 'web'];
+      return saved?.length ? saved.filter((tier) => allowed.includes(tier)) : ['project', 'general', 'sag'];
     } catch { return ['project', 'general', 'sag']; }
   });
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
@@ -236,14 +237,14 @@ export default function App() {
       if (draftId) params.set('draftId', String(draftId));
       const result = await api<TieredResult>(`/api/search/tiered?${params.toString()}`);
       setTiered(result);
-      const auto = (['project', 'general', 'sag'] as const)
+      const auto = (['project', 'general', 'sag', 'web'] as const)
         .flatMap((key) => result.tiers[key] ?? [])
         .filter((hit) => typeof hit.passageId === 'number')
         .slice(0, 8)
         .map((hit) => hit.passageId!);
       setSelected(new Set(auto));
       const counts = result.counts;
-      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${counts.mcp} / SAG ${counts.sag}，已勾选 ${auto.length} 条可回验证据`);
+      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${counts.mcp} / SAG ${counts.sag} / 联网 ${counts.web ?? 0}，已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -407,7 +408,7 @@ export default function App() {
         tiers: activeTiers, draftId: draftId ?? undefined,
       });
       const suggestions = result.suggestions ?? [];
-      const tiers: TieredResult['tiers'] = { project: [], general: [], mcp: [], sag: [] };
+      const tiers: TieredResult['tiers'] = { project: [], general: [], mcp: [], sag: [], web: [] };
       for (const hit of suggestions) {
         const tier = hit.tier ?? (hit.source === 'sag' ? 'sag' : hit.source === 'mcp' ? 'mcp' : 'general');
         tiers[tier].push(hit);
@@ -421,6 +422,7 @@ export default function App() {
           general: tiers.general.length,
           mcp: tiers.mcp.length,
           sag: tiers.sag.length,
+          web: tiers.web.length,
         },
         tiers,
         warnings: [],
@@ -707,6 +709,11 @@ export default function App() {
   const openCitation = (passageId: number) => {
     const card = cards.find((item) => item.passageId === passageId);
     if (card) {
+      if (card.sourceKind === 'web' && card.url) {
+        window.open(card.url, '_blank', 'noopener,noreferrer');
+        setNotice('已打开联网原文，请人工复核来源与时效');
+        return;
+      }
       if (card.sourceKind === 'sag' || card.documentId === null) {
         const hit = hits.find((item) => item.passageId === passageId);
         setPreview({
@@ -737,6 +744,11 @@ export default function App() {
   };
 
   const openCardSource = (card: EvidenceCardView) => {
+    if (card.sourceKind === 'web' && card.url) {
+      window.open(card.url, '_blank', 'noopener,noreferrer');
+      setNotice('已打开联网原文，请人工复核来源与时效');
+      return;
+    }
     if (card.sourceKind === 'sag' || card.documentId === null) {
       const hit = hits.find((item) => item.path === card.path);
       setPreview({
@@ -800,6 +812,7 @@ export default function App() {
           )}
           <button type="button" className="action-btn small subtle" onClick={() => { setImportLockedLibrary(null); setImportMode('draft'); setImportOpen(true); }}>批量导入</button>
           <button type="button" className="action-btn small subtle" onClick={() => { setUsageOpen(true); refreshUsage(); }}>用量</button>
+          <WebSearchSettings status={status} onChanged={refreshStatus} />
           <ModelSettings
             status={status}
             onSave={async (patch) => {

@@ -4,7 +4,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 
 仿 Flowing 的开源替代：证据锚定写作，但数据全在本地，模型与知识源都可替换。
 
-## 当前状态（P6 Word 插件 MVP）
+## 当前状态（P5-6 联网核查 + P6 Word 插件 MVP）
 
 - [x] stdio MCP Server（官方 SDK），**21 个工具**
 - [x] SQLite + FTS5 全文索引，块级字符偏移与文件哈希（可验证出处）
@@ -15,7 +15,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] 全文逐段核验、判定冲突告警与人工裁定写回、引用失效标记
 - [x] GB/T 9704 版式 DOCX 导出 + 浏览器打印式 PDF 导出
 - [x] 前端按需加载：首屏 JS 45.53 KB（导入面板 7.42 KB、知识源面板 5.33 KB 独立 chunk）
-- [x] tests（92 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 真实浏览器验证
+- [x] tests（100 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 真实浏览器验证
 - [x] P4-1: WorkBuddy / DeepSeek Harness 多 Agent 联调
 - [x] P4-2: 对标 Flowing 的上下文工作流（召回 / Ask / 润色 / 补全 / 续写 / 参考文献 / 本地用量）
 - [x] P4-3: `@` 文献 picker + 冲突裁定工作流（采纳/保留/忽略/撤销，写回证据集）
@@ -25,10 +25,11 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] P5-3: 分级比对索引——项目级参考库（绑定草稿）/ 通用知识库 / 外部 MCP 知识库（实时检索）/ SAG，一次检索分类展示
 - [x] P5-4: 证据卡片简短修改建议（模型建议 + 规则兜底）与「一键采纳」，只替换对应正文、保留引文标记
 - [x] P5-5: 核验结果持久化缓存（文本/证据/模型指纹命中，不再调用模型）+ 多库维度贯穿 recall / verify / cards
+- [x] P5-6: 联网核查（最低优先级兜底，默认关闭），项目库 ＞ 通用库 ＞ 外部 MCP ＞ 联网；写作台与 Word 插件同步，见 [docs/web-verification.md](docs/web-verification.md)
 - [x] P6: Word 桌面插件 MVP（任务窗格 + 核验选中句 + 证据卡片 + 高亮/批注回写 + 一键采纳），见 [docs/word-addin.md](docs/word-addin.md)
 - [x] 依赖安全审计：`npm audit` 0 漏洞（vitest 5.1.2 / katex 0.18.2 / zod 4.6.7）
 - [ ] P4-4: Tauri 桌面壳 + 本地替代治理（方案待确认）+ 多模型对比 + 增量重索引
-- [ ] P5-6 起：表格/链接编辑、三视图同步、Tectonic 实时 PDF（清单见 [docs/flowing-next-features.md](docs/flowing-next-features.md)）
+- [ ] P5-7 起：表格/链接编辑、三视图同步、Tectonic 实时 PDF（清单见 [docs/flowing-next-features.md](docs/flowing-next-features.md)）
 
 ## 快速开始
 
@@ -194,8 +195,9 @@ Flowing 0.2.13 的完整主线是 Prepare / Write / Autocomplete / Recall / Veri
 | `import_text` | 导入纯文本，按字符偏移切块建索引 |
 | `import_pdf` | 导入 PDF，PyMuPDF 提取 + 章节标题识别，每块带 `page` |
 | `search_evidence` | 本地 FTS5 和/或 SAG CLI 检索；本地结果带 `path` / `fileHash` / `offsetStart` / `page`，SAG 结果带稳定 `passageId` 与行号 |
+| `search_tiered` | 分级召回：项目库 ＞ 通用库 ＞ 外部 MCP（实时）＞ 联网（实时、需显式开启），另有独立 SAG 维度；支持 `tiers` / `includeWeb` |
 | `read_passage` | 按 passageId 读取原文及上下文（含页码） |
-| `verify_claim` | 对论断给出 `support` / `contradict` / `qualify` / `unclear` 判定，每条判定必须挂可验证的 Evidence Card |
+| `verify_claim` | 对论断给出 `support` / `contradict` / `qualify` / `unclear` 判定，每条判定必须挂可验证的 Evidence Card；`includeWeb: true` 打开联网兜底 |
 | `draft_with_evidence` | 逐段生成草稿并强制挂引用；无出处的段落服务端直接丢弃，草稿与卡片落本地库 |
 | `verify_document` | 全文逐段核验，返回红绿黄分布、问题段落清单与冲突分组 |
 | `detect_conflicts` | 按归一化 claim 分组，检出同一论断的判定冲突并分级；返回 `decisions` 与 `resolvedCount` |
@@ -209,6 +211,18 @@ Flowing 0.2.13 的完整主线是 Prepare / Write / Autocomplete / Recall / Veri
 | `continue_writing` | 证据支撑续写；服务端生成 `[E1]` 等引用标记并落卡片 |
 | `parse_references` | 解析参考文献段为结构化条目，支持编号、BibTeX 与作者-年份；可选 `query` 供 `@` picker 过滤 |
 | `get_usage` | 读取本地 token 账本、按工具/模型统计与本地额度状态 |
+
+## 联网核查（P5-6）
+
+核查优先级固定为 **项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库（实时检索）＞ 联网核查**；SAG Wiki 是独立的本地维度。只有上一级证据不足（少于 3 条）时才进入下一级，联网是最后兜底。
+
+- **默认关闭**：不勾选「联网」维度、或不传 `includeWeb: true`，检索词不会发往任何外部服务。涉密场景请保持关闭。
+- 写作台顶栏的「联网 OFF/ON」按钮可配置：DuckDuckGo（无需 Key）、Tavily、Serper、Brave Search；可填 API Key、结果数与超时，并可先「测试检索」。
+- 联网片段以 `kind='web'` 写入 `external_snippets`，分配 `passageId = 3_000_000_000 + id`，保存 URL、标题、原文摘录和抓取时间，因此引文仍可回验；卡片和 DOCX 附录都标注「需人工复核」。
+- 模型提示词被明确要求：对 MCP / 联网来源只能判 `qualify`，不得当作权威定论。
+- Word 插件的连接设置中有独立开关，判定批注会写入 `【联网核查·需人工复核】` 标记。
+
+详细设计与限制见 [docs/web-verification.md](docs/web-verification.md)。
 
 ## SAG 证据引用
 
@@ -320,9 +334,14 @@ npx tsx src/index.ts doctor
 | `MODEL_TIMEOUT_MS` | `120000` | 单次模型调用超时 |
 | `MODEL_MAX_RETRIES` | `2` | 网络错误/429/5xx 重试次数（401 不重试） |
 | `EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA` | `0` | 本地月度 token 上限；0 表示不限量，用于替代商业套餐额度 |
+| `EVIDENCE_WRITER_WEB_SEARCH` | `false` | 设为 `1` / `true` 启用联网核查（默认关闭）；`1` 表示允许检索词出网 |
+| `WEB_SEARCH_PROVIDER` | `duckduckgo` | `duckduckgo` / `tavily` / `serper` / `brave` |
+| `WEB_SEARCH_API_KEY` | 空 | Tavily / Serper / Brave 的 API Key |
+| `WEB_SEARCH_TIMEOUT_MS` | `12000` | 单次联网检索超时 |
+| `WEB_SEARCH_MAX_RESULTS` | `6` | 单次联网检索最多返回条数 |
 | `WEB_PORT` | `5173` | 写作台监听端口（仅绑定 127.0.0.1） |
 
-运行时配置保存在数据目录 `model.json`，优先级高于环境变量；写作台顶栏可直接改，无需重启。
+运行时配置保存在数据目录 `model.json` 与 `web-search.json`，优先级高于环境变量；写作台顶栏可直接改，无需重启。联网 API Key 只写本地文件，接口只返回 `apiKeySet`，不会回传明文。
 
 ## 相对 Flowing 的改进
 
@@ -363,7 +382,7 @@ npx tsx scripts/mock-model-server.ts 5199
 5. **命令面板与快捷键**：检索、核验、插入引用全键盘操作（`tab` 补全与 `@` picker 已支持键盘）。
 6. **增量重索引**：源文件变更时只重建受影响 passage，保留仍有效的引用。
 
-P4-1 多 Agent 联调见 [docs/agent-integration.md](docs/agent-integration.md)；P4-2 Flowing 功能对照见 [docs/flowing-gap-analysis.md](docs/flowing-gap-analysis.md)；P4-3 完成 `@` picker 与冲突裁定，治理方案见 [docs/local-governance-plan.md](docs/local-governance-plan.md)；P5-0 划词菜单、P5-1 核验标记与关键词高亮、P5-2 批量导入、P5-3 分级比对索引、P5-4 卡片修改建议与一键采纳、后续可补功能优先级见 [docs/flowing-next-features.md](docs/flowing-next-features.md)。浏览器 UI 实测可用 `scripts/ui-demo-model.ts` 起本地 mock 模型，不参与生产配置；批量导入实测样例生成脚本保留在 `.tmp-uibe/make-fixture.cjs`。
+P4-1 多 Agent 联调见 [docs/agent-integration.md](docs/agent-integration.md)；P4-2 Flowing 功能对照见 [docs/flowing-gap-analysis.md](docs/flowing-gap-analysis.md)；P4-3 完成 `@` picker 与冲突裁定，治理方案见 [docs/local-governance-plan.md](docs/local-governance-plan.md)；P5-0 划词菜单、P5-1 核验标记与关键词高亮、P5-2 批量导入、P5-3 分级比对索引、P5-4 卡片修改建议与一键采纳、后续可补功能优先级见 [docs/flowing-next-features.md](docs/flowing-next-features.md)；P5-6 联网核查见 [docs/web-verification.md](docs/web-verification.md)。浏览器 UI 实测可用 `scripts/ui-demo-model.ts` 起本地 mock 模型，不参与生产配置；批量导入实测样例生成脚本保留在 `.tmp-uibe/make-fixture.cjs`。
 
 ## License
 

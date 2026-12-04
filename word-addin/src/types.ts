@@ -8,7 +8,9 @@ export interface EvidenceCardView {
   verdict: Verdict;
   path: string;
   page: number;
-  sourceKind?: 'local' | 'sag';
+  sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
+  tier?: 'project' | 'general' | 'mcp' | 'sag' | 'web';
+  url?: string;
   lineStart?: number;
   lineEnd?: number;
   quote: string;
@@ -38,4 +40,15 @@ export interface VerifyResponse {
   evidenceCards?: EvidenceCardView[];
   rejected?: unknown[];
   cache?: { hit: boolean };
+  passagesConsidered?: Array<{ sourceKind?: string; path?: string; url?: string }>;
+}
+
+export interface WebSearchStatus {
+  ok: boolean;
+  enabled: boolean;
+  provider: string;
+  apiKeySet: boolean;
+  configuredInUi: boolean;
+  timeoutMs: number;
+  maxResults: number;
 }

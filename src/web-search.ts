@@ -1,0 +1,200 @@
+/**
+ * Optional live web verification. This is the LOWEST-priority evidence tier:
+ * local project library > general library > external MCP (live) > web.
+ *
+ * Privacy: nothing is sent until `enabled` is true. The claim/query is sent to
+ * the configured search provider only when the user explicitly opts in.
+ * Results are displayable excerpts, never treated as authoritative facts.
+ */
+
+export type WebSearchProvider = 'duckduckgo' | 'tavily' | 'serper' | 'brave';
+
+export interface WebSearchConfig {
+  enabled: boolean;
+  provider: WebSearchProvider;
+  apiKey: string;
+  timeoutMs: number;
+  maxResults: number;
+}
+
+export interface WebSearchHit {
+  title: string;
+  url: string;
+  snippet: string;
+  engine: WebSearchProvider;
+  fetchedAt: string;
+}
+
+export interface WebSearchResult {
+  hits: WebSearchHit[];
+  warning?: string;
+}
+
+const PROVIDERS: WebSearchProvider[] = ['duckduckgo', 'tavily', 'serper', 'brave'];
+
+export function normalizeProvider(value: unknown): WebSearchProvider {
+  return PROVIDERS.includes(value as WebSearchProvider) ? value as WebSearchProvider : 'duckduckgo';
+}
+
+export function defaultWebSearchConfig(): WebSearchConfig {
+  return {
+    enabled: false,
+    provider: 'duckduckgo',
+    apiKey: '',
+    timeoutMs: 12_000,
+    maxResults: 6,
+  };
+}
+
+function decodeEntities(value: string): string {
+  return value
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function decodeDdgUrl(raw: string): string {
+  try {
+    const url = new URL(raw.startsWith('//') ? `https:${raw}` : raw, 'https://duckduckgo.com');
+    const encoded = url.searchParams.get('uddg');
+    return encoded ? decodeURIComponent(encoded) : url.toString();
+  } catch {
+    return raw;
+  }
+}
+
+function parseDuckDuckGo(html: string, limit: number): WebSearchHit[] {
+  const hits: WebSearchHit[] = [];
+  const blockPattern = /<div[^>]*class="[^"]*result[^"]*"[^>]*>([\s\S]*?)(?=<div[^>]*class="[^"]*result[^"]*"|$)/gi;
+  const titlePattern = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i;
+  const snippetPattern = /<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>/i;
+  for (const match of html.matchAll(blockPattern)) {
+    const titleMatch = titlePattern.exec(match[1]);
+    if (!titleMatch) continue;
+    const snippetMatch = snippetPattern.exec(match[1]);
+    const url = decodeDdgUrl(titleMatch[1]);
+    if (!/^https?:\/\//i.test(url)) continue;
+    hits.push({
+      title: decodeEntities(titleMatch[2]),
+      url,
+      snippet: decodeEntities(snippetMatch?.[1] ?? ''),
+      engine: 'duckduckgo',
+      fetchedAt: new Date().toISOString(),
+    });
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
+
+async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
+    return await response.json() as unknown;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function asArray(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === 'object') {
+    const object = value as Record<string, unknown>;
+    for (const key of ['results', 'organic', 'web', 'data']) {
+      if (Array.isArray(object[key])) return object[key] as unknown[];
+    }
+  }
+  return [];
+}
+
+function normalizeHit(item: unknown, engine: WebSearchProvider, limit: number): WebSearchHit | null {
+  if (!item || typeof item !== 'object') return null;
+  const record = item as Record<string, unknown>;
+  const nested = record.web && typeof record.web === 'object' ? record.web as Record<string, unknown> : record;
+  const url = String(nested.url ?? nested.link ?? '').trim();
+  if (!/^https?:\/\//i.test(url)) return null;
+  const title = String(nested.title ?? nested.name ?? '').trim();
+  const snippet = String(nested.snippet ?? nested.content ?? nested.description ?? nested.text ?? '').trim();
+  if (!title && !snippet) return null;
+  return {
+    title: title.slice(0, 240) || url,
+    url: url.slice(0, 2000),
+    snippet: snippet.slice(0, 3000),
+    engine,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/** Run one web search. Failures produce a warning and zero hits, never an exception. */
+export async function searchWeb(
+  config: WebSearchConfig,
+  query: string,
+  limit = config.maxResults,
+): Promise<WebSearchResult> {
+  if (!config.enabled) {
+    return { hits: [], warning: '联网核查未启用（需在设置中打开）' };
+  }
+  const term = query.trim();
+  if (!term) return { hits: [] };
+
+  const cap = Math.max(1, Math.min(limit, config.maxResults));
+  const timeoutMs = Math.max(2000, Math.min(config.timeoutMs, 60_000));
+  try {
+    if (config.provider === 'duckduckgo') {
+      if (config.apiKey) {
+        return { hits: [], warning: 'DuckDuckGo 模式不需要 API Key，请清空后重试' };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(term)}`, {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; evidence-writer/1.0)' },
+        });
+        if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
+        return { hits: parseDuckDuckGo(await response.text(), cap) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!config.apiKey.trim()) {
+      return { hits: [], warning: `${config.provider} 需要配置 API Key` };
+    }
+
+    let payload: unknown;
+    if (config.provider === 'tavily') {
+      payload = await fetchJson('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: config.apiKey.trim(), query: term, max_results: cap, search_depth: 'basic' }),
+      }, timeoutMs);
+    } else if (config.provider === 'serper') {
+      payload = await fetchJson('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-KEY': config.apiKey.trim() },
+        body: JSON.stringify({ q: term, num: cap }),
+      }, timeoutMs);
+    } else {
+      payload = await fetchJson(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(term)}&count=${cap}`, {
+        headers: { Accept: 'application/json', 'X-Subscription-Token': config.apiKey.trim() },
+      }, timeoutMs);
+    }
+
+    const hits = asArray(payload)
+      .map((item) => normalizeHit(item, config.provider, cap))
+      .filter((hit): hit is WebSearchHit => hit !== null)
+      .slice(0, cap);
+    return { hits };
+  } catch (error) {
+    return { hits: [], warning: `联网核查失败：${(error as Error).message}` };
+  }
+}

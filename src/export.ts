@@ -97,7 +97,11 @@ export async function buildDocx(
     for (const card of active) {
       const location = card.source_kind === 'sag'
         ? `第 ${card.line_start}–${card.line_end} 行`
-        : `${card.page > 1 ? `第 ${card.page} 页，` : ''}字符 ${card.offset_start}–${card.offset_end}`;
+        : card.source_kind === 'web'
+          ? '联网核查摘录，需人工复核来源与时效'
+          : card.source_kind === 'mcp'
+            ? '外部 MCP 知识库摘录，仅供比对，需人工复核'
+            : `${card.page > 1 ? `第 ${card.page} 页，` : ''}字符 ${card.offset_start}–${card.offset_end}`;
       children.push(appendixParagraph(
         `[${card.verdict}] ${card.claim}\n引文：“${card.quote}”\n来源：${card.source_path}（${location}）`
       ));

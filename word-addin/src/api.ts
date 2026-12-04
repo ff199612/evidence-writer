@@ -1,4 +1,4 @@
-import type { VerifyResponse } from './types';
+import type { VerifyResponse, WebSearchStatus } from './types';
 
 const DEFAULT_BASE = 'http://127.0.0.1:5173';
 const KEY = 'evidence-writer.apiBase';
@@ -48,10 +48,27 @@ export function checkHealth(): Promise<HealthResponse> {
   return request<HealthResponse>('/api/health');
 }
 
-export function verifyClaim(claim: string): Promise<VerifyResponse> {
+export interface VerifyOptions {
+  /** Lowest-priority live web fallback. Requires the service to have web search enabled. */
+  includeWeb?: boolean;
+  tiers?: string[];
+}
+
+export function verifyClaim(claim: string, options: VerifyOptions = {}): Promise<VerifyResponse> {
   return request<VerifyResponse>('/api/verify', {
     method: 'POST',
-    body: JSON.stringify({ claim }),
+    body: JSON.stringify({ claim, ...options }),
+  });
+}
+
+export function getWebSearchStatus(): Promise<WebSearchStatus> {
+  return request<WebSearchStatus>('/api/web-search');
+}
+
+export function testWebSearch(query: string): Promise<{ hits: Array<{ title: string; url: string; snippet: string }>; warning: string }> {
+  return request('/api/web-search/test', {
+    method: 'POST',
+    body: JSON.stringify({ query, enabled: true }),
   });
 }
 

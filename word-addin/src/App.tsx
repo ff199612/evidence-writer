@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { checkHealth, getApiBase, setApiBase, setSuggestionStatus, verifyClaim } from './api';
+import { checkHealth, getApiBase, getWebSearchStatus, setApiBase, setSuggestionStatus, verifyClaim } from './api';
 import {
   clearMarks, ensureWord, getSelectionText, markSelection, replaceSelection,
   type MarkupRecord,
 } from './word';
-import type { EvidenceCardView, Verdict, VerifyResponse } from './types';
+import type { EvidenceCardView, Verdict, VerifyResponse, WebSearchStatus } from './types';
 import './styles.css';
 
 const VERDICT_LABEL: Record<Verdict, string> = {
@@ -15,6 +15,8 @@ const VERDICT_LABEL: Record<Verdict, string> = {
 };
 
 function sourceLabel(card: EvidenceCardView): string {
+  if (card.sourceKind === 'web') return '联网核查 · 需人工复核';
+  if (card.sourceKind === 'mcp') return '外部 MCP · 仅供比对';
   if (card.sourceKind === 'sag') {
     return `SAG Wiki · ${card.lineStart ?? '?'}-${card.lineEnd ?? '?'}`;
   }
@@ -23,6 +25,8 @@ function sourceLabel(card: EvidenceCardView): string {
 }
 
 function location(card: EvidenceCardView): string {
+  if (card.sourceKind === 'web') return card.url ?? card.path;
+  if (card.sourceKind === 'mcp') return card.path;
   if (card.sourceKind === 'sag') return `行 ${card.lineStart ?? '?'}-${card.lineEnd ?? '?'}`;
   return card.page > 1 ? `第 ${card.page} 页` : '正文';
 }
@@ -39,6 +43,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [marks, setMarks] = useState<MarkupRecord[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [webEnabled, setWebEnabled] = useState(() => localStorage.getItem('evidence-writer.webVerify') === '1');
+  const [webService, setWebService] = useState<WebSearchStatus | null>(null);
 
   const refreshSelection = useCallback(async () => {
     try {
@@ -57,9 +63,11 @@ export default function App() {
       const health = await checkHealth();
       setConnected(true);
       setConnectionNote(`已连接 v${health.version ?? '?'}`);
+      void getWebSearchStatus().then(setWebService).catch(() => setWebService(null));
     } catch (cause) {
       setConnected(false);
       setConnectionNote((cause as Error).message);
+      setWebService(null);
     }
   }, []);
 
@@ -100,9 +108,11 @@ export default function App() {
     setMessage('');
     setResult(null);
     try {
-      const response = await verifyClaim(selection);
+      const response = await verifyClaim(selection, { includeWeb: webEnabled });
       setResult(response);
-      setMessage(response.cache?.hit ? '命中核验缓存，未重复调用模型' : '核验完成');
+      const cacheTag = response.cache?.hit ? '命中核验缓存，未重复调用模型' : '核验完成';
+      const webUsed = response.passagesConsidered?.some((item) => item.sourceKind === 'web') ?? false;
+      setMessage(`${cacheTag}${webUsed ? ' · 已使用联网核查，结果需人工复核' : ''}`);
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -118,9 +128,12 @@ export default function App() {
       const lines = [
         `判定：${VERDICT_LABEL[result.verdict]}`,
         result.reason ? `理由：${result.reason}` : '',
-        ...(result.evidenceCards ?? []).map(
-          (card, index) => `证据 ${index + 1}：${card.path} · ${location(card)} · “${card.quote.slice(0, 160)}”`
-        ),
+        ...(result.evidenceCards ?? []).map((card, index) => {
+          const caveat = card.sourceKind === 'web'
+            ? '【联网核查·需人工复核】'
+            : card.sourceKind === 'mcp' ? '【外部 MCP·仅供比对】' : '';
+          return `${caveat}证据 ${index + 1}：${card.path} · ${location(card)} · “${card.quote.slice(0, 160)}”`;
+        }),
       ].filter(Boolean);
       const record = await markSelection(result.verdict, lines.join('\n'));
       setMarks((previous) => [...previous, record]);
@@ -194,6 +207,25 @@ export default function App() {
             />
             <button onClick={() => void testConnection(apiInput.trim())}>测试连接</button>
             <p className={connected ? 'note' : 'note warn'}>{connectionNote || '尚未测试连接'}</p>
+            <label className="checkbox-row" htmlFor="webVerify">
+              <input
+                id="webVerify"
+                type="checkbox"
+                checked={webEnabled}
+                onChange={(event) => {
+                  setWebEnabled(event.target.checked);
+                  localStorage.setItem('evidence-writer.webVerify', event.target.checked ? '1' : '0');
+                }}
+              />
+              允许联网核查兜底（最低优先级）
+            </label>
+            <p className="note">
+              服务端搜索：{webService ? (webService.enabled ? `已启用 · ${webService.provider}` : '未启用') : '未探测'}
+            </p>
+            {webService?.enabled === false && (
+              <p className="note warn">请先在写作台「联网」设置中启用并配置搜索服务</p>
+            )}
+            <p className="note">优先级：项目知识库 ＞ 通用知识库 ＞ 外部 MCP ＞ 联网核查。启用后检索词会发送给搜索服务。</p>
           </div>
         )}
       </section>
@@ -221,6 +253,7 @@ export default function App() {
             <p className="note">置信度 {Math.round(result.confidence * 100)}%</p>
           )}
           {result.reason && <p className="reason">{result.reason}</p>}
+          <p className="note">核查优先级：项目知识库 ＞ 通用知识库 ＞ 外部 MCP ＞ 联网核查</p>
           <div className="actions">
             <button disabled={busy} onClick={() => void writeBack()}>高亮并写入批注</button>
             <button className="ghost" disabled={busy || marks.length === 0} onClick={() => void clear()}>
@@ -240,6 +273,9 @@ export default function App() {
                 <span className="source">{sourceLabel(card)}</span>
               </div>
               <p className="path" title={card.path}>{card.path}</p>
+              {card.sourceKind === 'web' && card.url && (
+                <p><a href={card.url} target="_blank" rel="noreferrer">打开联网原文 ↗</a></p>
+              )}
               <blockquote>{card.quote}</blockquote>
               {!card.quoteExact && <p className="note warn">原文已变化，引用可能不再精确</p>}
               {card.suggestion && (
