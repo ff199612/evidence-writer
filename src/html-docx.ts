@@ -2,6 +2,7 @@ import {
   AlignmentType,
   BorderStyle,
   ExternalHyperlink,
+  ImageRun,
   Paragraph,
   Table,
   TableCell,
@@ -34,7 +35,18 @@ interface InlineStyle {
   highlight?: boolean;
   href?: string;
   math?: boolean;
+  font?: string;
+  size?: string;
+  color?: string;
+  superScript?: boolean;
+  subScript?: boolean;
+  insertion?: boolean;
+  deletion?: boolean;
+  align?: 'left' | 'center' | 'right' | 'justify';
 }
+
+/** Resolves an <img src> into binary data; injected by the caller when exporting. */
+export type ImageResolver = (src: string) => { data: Uint8Array; type: string } | null;
 
 interface TextChunk {
   text: string;
@@ -102,6 +114,22 @@ export function parseHtmlFragments(html: string): Array<HtmlNode | string> {
   return root.children;
 }
 
+function parseCssStyle(raw: string | undefined): Partial<InlineStyle> {
+  if (!raw) return {};
+  const result: Partial<InlineStyle> = {};
+  for (const declaration of raw.split(';')) {
+    const [key, value] = declaration.split(':').map((part) => part.trim());
+    if (!key || !value) continue;
+    if (key === 'font-family') result.font = value.replace(/^["']|["']$/g, '');
+    else if (key === 'font-size') result.size = value;
+    else if (key === 'color' && /^#[0-9a-f]{6}$/i.test(value)) result.color = value.slice(1).toUpperCase();
+    else if (key === 'text-align' && ['left', 'center', 'right', 'justify'].includes(value)) {
+      result.align = value as 'left' | 'center' | 'right' | 'justify';
+    }
+  }
+  return result;
+}
+
 function inlineChunks(nodes: Array<HtmlNode | string>, style: InlineStyle = {}): TextChunk[] {
   const chunks: TextChunk[] = [];
   for (const node of nodes) {
@@ -112,6 +140,8 @@ function inlineChunks(nodes: Array<HtmlNode | string>, style: InlineStyle = {}):
     const tag = node.tag;
     if (tag === 'br') {
       chunks.push({ text: '\n', style });
+    } else if (tag === 'img') {
+      // Images are handled at block level; see collectInlineImages.
     } else if (tag === 'a') {
       const href = node.attrs.href ?? '';
       chunks.push(...inlineChunks(node.children, {
@@ -135,6 +165,16 @@ function inlineChunks(nodes: Array<HtmlNode | string>, style: InlineStyle = {}):
     } else if (tag === 'span' && 'data-evidence-ref' in node.attrs) {
       // Citation markers stay as visible text; verification still happens server-side.
       chunks.push(...inlineChunks(node.children, { ...style, code: true }));
+    } else if (tag === 'sup') {
+      chunks.push(...inlineChunks(node.children, { ...style, superScript: true }));
+    } else if (tag === 'sub') {
+      chunks.push(...inlineChunks(node.children, { ...style, subScript: true }));
+    } else if (tag === 'ins' && node.attrs['data-revision'] === 'insertion') {
+      chunks.push(...inlineChunks(node.children, { ...style, insertion: true, underline: true }));
+    } else if (tag === 'del' && node.attrs['data-revision'] === 'deletion') {
+      chunks.push(...inlineChunks(node.children, { ...style, deletion: true, strike: true }));
+    } else if (tag === 'span' && node.attrs.style) {
+      chunks.push(...inlineChunks(node.children, { ...style, ...parseCssStyle(node.attrs.style) }));
     } else {
       chunks.push(...inlineChunks(node.children, style));
     }
@@ -142,28 +182,51 @@ function inlineChunks(nodes: Array<HtmlNode | string>, style: InlineStyle = {}):
   return chunks;
 }
 
+/** CSS pt string (e.g. "16pt") -> docx half-points. */
+function ptSize(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const match = /^([\d.]+)\s*pt$/i.exec(value.trim());
+  if (!match) return fallback;
+  const points = Number(match[1]);
+  return Number.isFinite(points) && points > 0 ? Math.round(points * 2) : fallback;
+}
+
 function textRun(chunk: TextChunk, font: string, size: number): TextRun {
   const { style } = chunk;
+  const color = style.deletion ? 'C00000'
+    : style.insertion ? '008000'
+    : style.color ?? undefined;
   return new TextRun({
     text: chunk.text,
-    font: style.code || style.math ? 'Consolas' : font,
-    size: style.code || style.math ? Math.max(18, size - 4) : size,
+    font: style.font ?? (style.code || style.math ? 'Consolas' : font),
+    size: style.size ? ptSize(style.size, size) : (style.code || style.math ? Math.max(18, size - 4) : size),
     bold: style.bold,
     italics: style.italics,
     underline: style.underline ? {} : undefined,
     strike: style.strike,
+    color,
+    superScript: style.superScript,
+    subScript: style.subScript,
     shading: style.highlight ? { fill: 'FFF2A8' } : undefined,
   });
 }
 
-function chunkChildren(chunks: TextChunk[], font: string, size: number): ParagraphChild[] {
+function chunkChildren(
+  chunks: TextChunk[], font: string, size: number,
+  resolver?: ImageResolver, alignment?: (typeof AlignmentType)[keyof typeof AlignmentType]
+): ParagraphChild[] {
   if (chunks.length === 0) return [new TextRun({ text: '', font, size })];
-  return chunks.map((chunk) => {
-    const run = textRun(chunk, font, size);
-    return chunk.style.href
-      ? new ExternalHyperlink({ children: [run], link: chunk.style.href })
-      : run;
-  });
+  const children: ParagraphChild[] = [];
+  for (const chunk of chunks) {
+    if (chunk.style.href) {
+      children.push(new ExternalHyperlink({ children: [textRun(chunk, font, size)], link: chunk.style.href }));
+    } else {
+      children.push(textRun(chunk, font, size));
+    }
+  }
+  void resolver;
+  void alignment;
+  return children;
 }
 
 const BODY_FONT = '仿宋_GB2312';
@@ -174,11 +237,16 @@ const HEAD_FONT = '黑体';
 
 function bodyParagraph(chunks: TextChunk[], options: {
   font?: string; size?: number; indent?: boolean; heading?: boolean; center?: boolean;
+  align?: 'left' | 'center' | 'right' | 'justify';
 } = {}): Paragraph {
   const font = options.font ?? BODY_FONT;
   const size = options.size ?? BODY_SIZE;
+  const alignment = options.align === 'left' ? AlignmentType.LEFT
+    : options.align === 'right' ? AlignmentType.RIGHT
+    : options.align === 'center' || options.center ? AlignmentType.CENTER
+    : AlignmentType.JUSTIFIED;
   return new Paragraph({
-    alignment: options.center ? AlignmentType.CENTER : AlignmentType.JUSTIFIED,
+    alignment,
     spacing: {
       line: 560,
       lineRule: LineRuleType.EXACT,
@@ -187,6 +255,32 @@ function bodyParagraph(chunks: TextChunk[], options: {
     },
     indent: options.indent === false ? undefined : { firstLine: 640 },
     children: chunkChildren(chunks, font, size),
+  });
+}
+
+/** Horizontal separator, used for Tiptap's horizontalRule node. */
+function separatorParagraph(): Paragraph {
+  return new Paragraph({
+    spacing: { before: 120, after: 120 },
+    border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: '999999', space: 1 } },
+    children: [new TextRun({ text: '', size: 2 })],
+  });
+}
+
+/** Inline image paragraph, resolved through the caller-provided resolver. */
+function imageParagraph(src: string, resolver?: ImageResolver): Paragraph | null {
+  const resolved = resolver?.(src);
+  if (!resolved) return null;
+  const type = (resolved.type === 'jpeg' ? 'jpg' : resolved.type) as 'png' | 'jpg' | 'gif' | 'bmp';
+  return new Paragraph({
+    alignment: AlignmentType.CENTER,
+    spacing: { before: 160, after: 160 },
+    children: [new ImageRun({
+      type,
+      data: resolved.data,
+      transformation: { width: 480, height: 320 },
+      altText: { title: '插图', description: '正文插图', name: 'image' },
+    } as ConstructorParameters<typeof ImageRun>[0])],
   });
 }
 
@@ -239,7 +333,7 @@ function tableFromNode(node: HtmlNode): Table {
 }
 
 /** Convert editor HTML into top-level DOCX children, preserving tables and hyperlinks. */
-export function htmlToDocxChildren(html: string): Array<Paragraph | Table> {
+export function htmlToDocxChildren(html: string, imageResolver?: ImageResolver): Array<Paragraph | Table> {
   const blocks: Array<Paragraph | Table> = [];
   const walk = (nodes: Array<HtmlNode | string>): void => {
     let pending: Array<HtmlNode | string> = [];
@@ -256,7 +350,13 @@ export function htmlToDocxChildren(html: string): Array<Paragraph | Table> {
       switch (node.tag) {
         case 'p':
           flush();
-          blocks.push(bodyParagraph(inlineChunks(node.children)));
+          {
+            const align = parseCssStyle(node.attrs.style).align;
+            blocks.push(bodyParagraph(inlineChunks(node.children), {
+              align: align === 'center' || align === 'left' || align === 'right' || align === 'justify'
+                ? align : undefined,
+            }));
+          }
           break;
         case 'h1':
         case 'h2':
@@ -295,6 +395,18 @@ export function htmlToDocxChildren(html: string): Array<Paragraph | Table> {
         case 'pre':
           flush();
           blocks.push(bodyParagraph(inlineChunks(node.children), { font: 'Consolas', size: 22, indent: false }));
+          break;
+        case 'hr':
+          flush();
+          blocks.push(separatorParagraph());
+          break;
+        case 'img':
+          flush();
+          {
+            const src = node.attrs.src ?? '';
+            const image = imageParagraph(src, imageResolver);
+            if (image) blocks.push(image);
+          }
           break;
         case 'table':
           flush();

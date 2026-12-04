@@ -10,7 +10,7 @@ import {
   TextRun,
 } from 'docx';
 import type { Draft, EvidenceCardStatus } from './db.js';
-import { htmlToDocxChildren } from './html-docx.js';
+import { htmlToDocxChildren, type ImageResolver } from './html-docx.js';
 
 /**
  * GB/T 9704-2012 layout for 党政机关公文.
@@ -24,6 +24,8 @@ const MM_TO_TWIP = 56.6929;
 export interface ExportOptions {
   includeEvidence?: boolean;
   title?: string;
+  /** Resolves draft <img src> to binary for embedding; omitted = skip images. */
+  imageResolver?: ImageResolver;
 }
 
 function mm(value: number): number {
@@ -79,7 +81,7 @@ export async function buildDocx(
       spacing: { line: 720, lineRule: LineRuleType.EXACT, after: 240 },
       children: [new TextRun({ text: title, font: '方正小标宋简体', size: 44, bold: false })],
     }),
-    ...htmlToDocxChildren(draft.content),
+    ...htmlToDocxChildren(draft.content, options.imageResolver),
   ];
 
   if (options.includeEvidence !== false) {

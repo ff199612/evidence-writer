@@ -9,6 +9,20 @@ import Highlight from '@tiptap/extension-highlight';
 import Link from '@tiptap/extension-link';
 import { TableKit } from '@tiptap/extension-table';
 import Mathematics from '@tiptap/extension-mathematics';
+import Image from '@tiptap/extension-image';
+import { TextStyle } from '@tiptap/extension-text-style';
+import FontFamily from '@tiptap/extension-font-family';
+import Color from '@tiptap/extension-color';
+import TextAlign from '@tiptap/extension-text-align';
+import Superscript from '@tiptap/extension-superscript';
+import Subscript from '@tiptap/extension-subscript';
+import { FontSize, FindHighlight, findHighlightKey, findMatches, setFontSize, clearInlineFormat } from './editor-extensions';
+import {
+  TrackChanges, InsertionMark, DeletionMark, collectRevisions, setRevisionMode,
+  acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions,
+  setRevisionAuthor, getRevisionAuthor, type Revision,
+} from './revisions';
+import { post } from './api';
 import type {
   BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange, Suggestion,
 } from './api';
@@ -106,6 +120,22 @@ export function Editor({
   const [tableRows, setTableRows] = useState(3);
   const [tableCols, setTableCols] = useState(3);
   const [tableHeader, setTableHeader] = useState(true);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findText, setFindText] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [findIndex, setFindIndex] = useState(0);
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [revisions, setRevisions] = useState<Revision[]>([]);
+  const [revisionOn, setRevisionOn] = useState(false);
+  const [revisionAuthor, setRevisionAuthorState] = useState(() => getRevisionAuthor());
+  const [ocrOpen, setOcrOpen] = useState(false);
+  const [ocrSource, setOcrSource] = useState('');
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrText, setOcrText] = useState('');
+  const [ocrError, setOcrError] = useState('');
+  const [ocrRect, setOcrRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [notice, setNotice] = useState('');
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => { suggestionRef.current = suggestion; }, [suggestion]);
   useEffect(() => { acceptRef.current = onAcceptSuggestion; }, [onAcceptSuggestion]);
@@ -129,9 +159,16 @@ export function Editor({
 
   const editor = useEditor({
     extensions: [
-      StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
+      StarterKit.configure({ heading: { levels: [1, 2, 3, 4] } }),
       Underline,
       Highlight,
+      TextStyle,
+      FontFamily.configure({ types: ['textStyle'] }),
+      Color.configure({ types: ['textStyle'] }),
+      FontSize,
+      TextAlign.configure({ types: ['heading', 'paragraph'] }),
+      Superscript,
+      Subscript,
       Link.configure({
         openOnClick: false,
         autolink: true,
@@ -140,8 +177,13 @@ export function Editor({
         HTMLAttributes: { rel: 'noopener noreferrer nofollow', target: '_blank' },
       }),
       TableKit.configure({ table: { resizable: true, renderWrapper: true } }),
+      Image.configure({ inline: false, allowBase64: true, HTMLAttributes: { class: 'draft-image' } }),
       Placeholder.configure({ placeholder: '在此撰写。输入 @ 插入参考文献，选中句子核验，或按 Tab 预览证据补全…' }),
       Mathematics.configure({ katexOptions: { throwOnError: false } }),
+      InsertionMark,
+      DeletionMark,
+      TrackChanges,
+      FindHighlight,
       EvidenceRef,
       editorDecorations,
     ],
@@ -165,6 +207,15 @@ export function Editor({
             onCitationClick(id);
             return true;
           }
+        }
+        const image = target?.closest?.('img.draft-image') as HTMLImageElement | null;
+        if (image) {
+          setOcrSource(image.src);
+          setOcrText('');
+          setOcrError('');
+          setOcrRect(null);
+          setOcrOpen(true);
+          return true;
         }
         return false;
       },
@@ -193,6 +244,10 @@ export function Editor({
         }
         if (event.key === 'Escape' && richMenuRef.current) {
           setRichMenu(null);
+          return true;
+        }
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+          setFindOpen(true);
           return true;
         }
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
@@ -345,12 +400,165 @@ export function Editor({
     setMention(null);
   };
 
+  const matches = useMemo(() => findMatches(editor, findText), [editor, findText, editor.state.doc]);
+
+  const updateFind = (text: string) => {
+    setFindText(text);
+    setFindIndex(0);
+    editor.view.dispatch(editor.state.tr.setMeta(findHighlightKey, { text }));
+  };
+
+  const gotoMatch = (index: number) => {
+    if (matches.length === 0) return;
+    const target = matches[((index % matches.length) + matches.length) % matches.length];
+    setFindIndex(index);
+    editor.chain().focus().setTextSelection({ from: target.from, to: target.to }).scrollIntoView().run();
+  };
+
+  const replaceCurrent = () => {
+    if (matches.length === 0) return;
+    const target = matches[findIndex % matches.length];
+    editor.chain().focus().insertContentAt(target, replaceText).run();
+    updateFind(findText);
+  };
+
+  const replaceAll = () => {
+    if (matches.length === 0) return;
+    const tr = editor.state.tr;
+    for (const match of [...matches].reverse()) {
+      tr.insertText(replaceText, match.from, match.to);
+    }
+    editor.view.dispatch(tr);
+    updateFind('');
+  };
+
+  const refreshRevisions = () => setRevisions(collectRevisions(editor));
+
+  const toggleRevisionMode = () => {
+    const next = !revisionOn;
+    setRevisionMode(editor, next);
+    setRevisionOn(next);
+    setNotice(`修订模式已${next ? '开启' : '关闭'}`);
+  };
+
+  const uploadImage = async (file: File) => {
+    const body = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error ?? new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+    const result = await post<{ url: string }>('/api/image/upload', { dataUrl: body, name: file.name });
+    editor.chain().focus().setImage({ src: result.url, alt: file.name }).run();
+    setNotice(`图片已插入：${file.name}`);
+  };
+
+  const runOcr = async (rect?: { x: number; y: number; w: number; h: number }) => {
+    if (!ocrSource) return;
+    setOcrBusy(true);
+    setOcrError('');
+    try {
+      let scaledRect = rect;
+      if (rect) {
+        const element = document.querySelector('.ocr-image-wrap img') as HTMLImageElement | null;
+        if (element?.naturalWidth && element.clientWidth) {
+          const scaleX = element.naturalWidth / element.clientWidth;
+          const scaleY = element.naturalHeight / element.clientHeight;
+          scaledRect = {
+            x: Math.round(rect.x * scaleX),
+            y: Math.round(rect.y * scaleY),
+            w: Math.round(rect.w * scaleX),
+            h: Math.round(rect.h * scaleY),
+          };
+        }
+      }
+      const result = await post<{ text: string; confidence: number }>('/api/ocr', {
+        image: ocrSource,
+        rect: scaledRect ?? undefined,
+      });
+      setOcrText(result.text.trim());
+      if (!result.text.trim()) setOcrError('未识别到文字，可尝试框选更清晰的区域');
+    } catch (error) {
+      setOcrError((error as Error).message);
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
   return (
     <section className="editor-shell" ref={shellRef}>
       <div className="toolbar">
+        <div className="toolbar-row toolbar-format">
+          <ToolButton label="↶" title="撤销（Ctrl+Z）" disabled={!editor.can().undo()} onClick={run(() => editor.chain().focus().undo().run())} />
+          <ToolButton label="↷" title="重做（Ctrl+Shift+Z）" disabled={!editor.can().redo()} onClick={run(() => editor.chain().focus().redo().run())} />
+          <span className="tool-sep" />
+          <select
+            className="tool-select"
+            title="字体"
+            value={editor.getAttributes('textStyle').fontFamily ?? ''}
+            onChange={(event) => {
+              const value = event.target.value;
+              editor.chain().focus().setFontFamily(value).run();
+            }}
+          >
+            <option value="">默认字体</option>
+            <option value="仿宋_GB2312">仿宋</option>
+            <option value="宋体">宋体</option>
+            <option value="黑体">黑体</option>
+            <option value="楷体_GB2312">楷体</option>
+            <option value="Times New Roman">Times New Roman</option>
+          </select>
+          <select
+            className="tool-select tool-select-sm"
+            title="字号"
+            value={editor.getAttributes('textStyle').fontSize ?? ''}
+            onChange={(event) => setFontSize(editor, event.target.value || null)}
+          >
+            <option value="">默认</option>
+            <option value="12pt">小四</option>
+            <option value="14pt">四号</option>
+            <option value="16pt">三号</option>
+            <option value="18pt">小三</option>
+            <option value="22pt">二号</option>
+          </select>
+          <label className="tool-color" title="字体颜色">
+            <span>A</span>
+            <input
+              type="color"
+              value={editor.getAttributes('textStyle').color ?? '#000000'}
+              onChange={(event) => editor.chain().focus().setColor(event.target.value).run()}
+            />
+          </label>
+          <span className="tool-sep" />
+          <ToolButton label="X²" title="上标" active={editor.isActive('superscript')} onClick={run(() => editor.chain().focus().toggleSuperscript().run())} />
+          <ToolButton label="X₂" title="下标" active={editor.isActive('subscript')} onClick={run(() => editor.chain().focus().toggleSubscript().run())} />
+          <ToolButton label="S̶" title="删除线" active={editor.isActive('strike')} onClick={run(() => editor.chain().focus().toggleStrike().run())} />
+          <ToolButton label="清除格式" title="清除选中文字的所有格式" onClick={run(() => clearInlineFormat(editor))} />
+          <span className="tool-sep" />
+          <ToolButton label="⬅" title="左对齐" active={editor.isActive({ textAlign: 'left' })} onClick={run(() => editor.chain().focus().setTextAlign('left').run())} />
+          <ToolButton label="↔" title="居中" active={editor.isActive({ textAlign: 'center' })} onClick={run(() => editor.chain().focus().setTextAlign('center').run())} />
+          <ToolButton label="➡" title="右对齐" active={editor.isActive({ textAlign: 'right' })} onClick={run(() => editor.chain().focus().setTextAlign('right').run())} />
+          <ToolButton label="≡" title="两端对齐" active={editor.isActive({ textAlign: 'justify' })} onClick={run(() => editor.chain().focus().setTextAlign('justify').run())} />
+          <span className="tool-sep" />
+          <ToolButton label="−" title="分割线" onClick={run(() => editor.chain().focus().setHorizontalRule().run())} />
+          <ToolButton label="查找" title="查找与替换（Ctrl+F）" active={findOpen} onClick={() => setFindOpen(!findOpen)} />
+          <ToolButton label="🖼 图片" title="插入图片并识别图中文字" onClick={() => imageInputRef.current?.click()} />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void uploadImage(file);
+              event.target.value = '';
+            }}
+          />
+        </div>
         <div className="toolbar-row toolbar-primary">
           <ToolButton label="H1" title="一级标题" active={editor.isActive('heading', { level: 1 })} onClick={run(() => editor.chain().focus().toggleHeading({ level: 1 }).run())} />
           <ToolButton label="H2" title="二级标题" active={editor.isActive('heading', { level: 2 })} onClick={run(() => editor.chain().focus().toggleHeading({ level: 2 }).run())} />
+          <ToolButton label="H3" title="三级标题" active={editor.isActive('heading', { level: 3 })} onClick={run(() => editor.chain().focus().toggleHeading({ level: 3 }).run())} />
           <span className="tool-sep" />
           <ToolButton label="B" title="粗体" active={editor.isActive('bold')} onClick={run(() => editor.chain().focus().toggleBold().run())} />
           <ToolButton label="I" title="斜体" active={editor.isActive('italic')} onClick={run(() => editor.chain().focus().toggleItalic().run())} />
@@ -401,6 +609,9 @@ export function Editor({
           )}
           <ToolButton label="提问" title="带证据上下文提问" flow onClick={() => onAsk('')} disabled={busy} />
           <ToolButton label="引用" title="解析参考文献并插入引用" flow onClick={() => onReferences(editor.getText())} disabled={busy} />
+          <span className="tool-sep" />
+          <ToolButton label={revisionOn ? '● 修订中' : '○ 修订'} title="开启后记录所有增删改，可逐条接受或拒绝" active={revisionOn} onClick={toggleRevisionMode} />
+          <ToolButton label={`修订 ${revisions.length}`} title="查看修订列表" active={revisionsOpen} onClick={() => { setRevisionsOpen(!revisionsOpen); refreshRevisions(); }} />
         </div>
         <div className="toolbar-row toolbar-actions">
           <button type="button" className="action-btn subtle" disabled={busy} onClick={() => onVerifySelection(selection())}>
@@ -568,11 +779,146 @@ export function Editor({
         </div>
       )}
 
+      {findOpen && (
+        <div className="rich-popover find-popover" role="dialog" aria-label="查找与替换">
+          <div className="mention-head">
+            <span className="eyebrow">FIND & REPLACE</span>
+            <button type="button" className="popover-close" onClick={() => { setFindOpen(false); updateFind(''); }} aria-label="关闭">×</button>
+          </div>
+          <label className="field"><span>查找</span>
+            <input value={findText} onChange={(event) => updateFind(event.target.value)} placeholder="输入要查找的文字" />
+          </label>
+          <div className="find-nav">
+            <span>{findText ? `${matches.length ? findIndex + 1 : 0} / ${matches.length}` : '—'}</span>
+            <button type="button" onClick={() => gotoMatch(findIndex - 1)} disabled={!matches.length}>上一个</button>
+            <button type="button" onClick={() => gotoMatch(findIndex + 1)} disabled={!matches.length}>下一个</button>
+          </div>
+          <label className="field"><span>替换为</span>
+            <input value={replaceText} onChange={(event) => setReplaceText(event.target.value)} placeholder="留空则删除" />
+          </label>
+          <div className="popover-actions">
+            <button type="button" className="action-btn small" disabled={!matches.length} onClick={replaceCurrent}>替换</button>
+            <button type="button" className="action-btn small subtle" disabled={!matches.length} onClick={replaceAll}>全部替换</button>
+          </div>
+        </div>
+      )}
+
+      {revisionsOpen && (
+        <div className="rich-popover revision-popover" role="dialog" aria-label="修订列表">
+          <div className="mention-head">
+            <span className="eyebrow">TRACK CHANGES · {revisions.length} 处修订</span>
+            <button type="button" className="popover-close" onClick={() => setRevisionsOpen(false)} aria-label="关闭">×</button>
+          </div>
+          <div className="revision-author">
+            <label>署名</label>
+            <input value={revisionAuthor} onChange={(event) => {
+              setRevisionAuthorState(event.target.value);
+              setRevisionAuthor(event.target.value);
+            }} />
+          </div>
+          {revisions.length === 0 && <p className="muted">暂无修订。开启「修订」后再编辑即可记录。</p>}
+          <div className="revision-list">
+            {revisions.map((revision) => (
+              <div key={revision.id} className={`revision-item revision-${revision.type}`}>
+                <div className="revision-item-head">
+                  <span className="pill">{revision.type === 'insertion' ? '新增' : '删除'}</span>
+                  <span>{revision.author} · {new Date(revision.time).toLocaleString()}</span>
+                </div>
+                <div className="revision-item-text">{revision.text || '(空)'}</div>
+                <div className="revision-item-actions">
+                  <button type="button" onClick={() => { acceptRevision(editor, revision); refreshRevisions(); }}>接受</button>
+                  <button type="button" onClick={() => { rejectRevision(editor, revision); refreshRevisions(); }}>拒绝</button>
+                  <button type="button" onClick={() => {
+                    editor.chain().focus().setTextSelection({ from: revision.from, to: revision.to }).scrollIntoView().run();
+                  }}>定位</button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {revisions.length > 0 && (
+            <div className="popover-actions">
+              <button type="button" className="action-btn small" onClick={() => { acceptAllRevisions(editor); refreshRevisions(); }}>全部接受</button>
+              <button type="button" className="action-btn small subtle" onClick={() => { rejectAllRevisions(editor); refreshRevisions(); }}>全部拒绝</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {ocrOpen && (
+        <div className="modal-backdrop" onClick={() => setOcrOpen(false)}>
+          <div className="ocr-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="mention-head">
+              <span className="eyebrow">IMAGE OCR · 框选图中文字核查</span>
+              <button type="button" className="popover-close" onClick={() => setOcrOpen(false)} aria-label="关闭">×</button>
+            </div>
+            <p className="hint">点击图片查看 · 拖拽框选需要核查的区域，或直接识别整张图片</p>
+            <div
+              className="ocr-image-wrap"
+              onMouseDown={(event) => {
+                const wrap = event.currentTarget;
+                const rect = wrap.getBoundingClientRect();
+                const x = event.clientX - rect.left;
+                const y = event.clientY - rect.top;
+                const start = { x, y };
+                const move = (moveEvent: MouseEvent) => {
+                  const cx = Math.max(0, Math.min(moveEvent.clientX - rect.left, rect.width));
+                  const cy = Math.max(0, Math.min(moveEvent.clientY - rect.top, rect.height));
+                  setOcrRect({
+                    x: Math.min(start.x, cx),
+                    y: Math.min(start.y, cy),
+                    w: Math.abs(cx - start.x),
+                    h: Math.abs(cy - start.y),
+                  });
+                };
+                const up = () => {
+                  window.removeEventListener('mousemove', move);
+                  window.removeEventListener('mouseup', up);
+                };
+                window.addEventListener('mousemove', move);
+                window.addEventListener('mouseup', up);
+              }}
+            >
+              <img src={ocrSource} alt="待识别" draggable={false} />
+              {ocrRect && ocrRect.w > 4 && ocrRect.h > 4 && (
+                <div
+                  className="ocr-rect"
+                  style={{ left: ocrRect.x, top: ocrRect.y, width: ocrRect.w, height: ocrRect.h }}
+                />
+              )}
+            </div>
+            <div className="ocr-actions">
+              <button type="button" className="action-btn small" disabled={ocrBusy} onClick={() => void runOcr(ocrRect ?? undefined)}>
+                {ocrBusy ? '识别中…' : ocrRect ? '识别框选区域' : '识别整张图片'}
+              </button>
+              <button type="button" className="action-btn small subtle" disabled={!ocrRect} onClick={() => setOcrRect(null)}>清除框选</button>
+            </div>
+            {ocrError && <p className="notice err">{ocrError}</p>}
+            {ocrText && (
+              <div className="ocr-result">
+                <label>识别文字</label>
+                <textarea value={ocrText} onChange={(event) => setOcrText(event.target.value)} rows={3} />
+                <div className="ocr-actions">
+                  <button type="button" className="action-btn small" disabled={busy} onClick={() => {
+                    onVerifySelection(ocrText);
+                    setOcrOpen(false);
+                  }}>核查这段文字</button>
+                  <button type="button" className="action-btn small subtle" onClick={() => {
+                    editor.chain().focus().insertContent(`<p>${escapeHtmlText(ocrText)}</p>`).run();
+                    setOcrOpen(false);
+                  }}>插入正文</button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <EditorContent editor={editor} className="editor-content" />
       <div className="editor-footer">
         <span>{editor.getText().length} 字符</span>
         <span>输入 @ 插入参考文献 · 点击段首标记看核验对照 · 点击文中引用标记跳回原文 · 修改自动保存</span>
       </div>
+      {notice && <div className="editor-notice">{notice}</div>}
     </section>
   );
 }

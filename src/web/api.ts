@@ -16,6 +16,8 @@ import {
   type ImportOne, type ImportOneResult,
 } from '../importer.js';
 import { queryMcpSource } from '../mcp-bridge.js';
+import { recognizeImage, type OcrRect } from '../ocr.js';
+import { readImage, saveImage } from '../image-store.js';
 
 type AsyncHandler = (req: Request, res: Response) => Promise<void>;
 
@@ -612,6 +614,14 @@ export function createWebApp(
     const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
       includeEvidence: req.body?.includeEvidence !== false,
       title: typeof req.body?.title === 'string' ? req.body.title : draft.title,
+      imageResolver: (src: string) => {
+        const match = /^\/api\/image\/([A-Za-z0-9._-]+)$/.exec(src);
+        if (!match) return null;
+        const image = readImage(config, match[1]);
+        if (!image) return null;
+        const type = image.mime.replace('image/', '').replace('jpeg', 'jpg');
+        return { data: new Uint8Array(image.buffer), type };
+      },
     });
     const filename = encodeURIComponent(`${draft.title || 'draft'}.docx`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
@@ -719,6 +729,51 @@ export function createWebApp(
       return entry;
     });
     res.json({ ok: true, docId: doc.id, pageCount: extraction.pageCount, pages });
+  }));
+
+  app.post('/api/image/upload', wrap(async (req, res) => {
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+    if (!dataUrl) {
+      res.status(400).json({ ok: false, error: 'Missing dataUrl' });
+      return;
+    }
+    try {
+      const result = saveImage(config, dataUrl, typeof req.body?.name === 'string' ? req.body.name : undefined);
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: (error as Error).message });
+    }
+  }));
+
+  app.get('/api/image/:id', (req, res) => {
+    const image = readImage(config, String(req.params.id));
+    if (!image) {
+      res.status(404).json({ ok: false, error: 'Image not found' });
+      return;
+    }
+    res.setHeader('Content-Type', image.mime);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(image.buffer);
+  });
+
+  app.post('/api/ocr', wrap(async (req, res) => {
+    const image = typeof req.body?.image === 'string' ? req.body.image : '';
+    if (!image) {
+      res.status(400).json({ ok: false, error: 'Missing image' });
+      return;
+    }
+    const raw = req.body?.rect as Record<string, unknown> | undefined;
+    const rect: OcrRect | undefined = raw
+      && Number.isFinite(raw.x) && Number.isFinite(raw.y)
+      && Number.isFinite(raw.w) && Number.isFinite(raw.h)
+      ? { x: Number(raw.x), y: Number(raw.y), w: Number(raw.w), h: Number(raw.h) }
+      : undefined;
+    try {
+      const result = await recognizeImage(image, rect);
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: (error as Error).message });
+    }
   }));
 
   if (options.addinDir) {

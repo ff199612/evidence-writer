@@ -119,6 +119,7 @@ Flowing 在正文里选中文字后会弹出浮动菜单，直接触发 Ask / Po
 - [x] **P5-4** 证据卡片简短修改建议与一键采纳（本轮）
 - [x] **P5-5** 核验结果缓存与多库维度贯穿 verify / recall / cards（省 token、按库过滤）。`verification_cache` 以文本+证据指纹+模型指纹+草稿 ID+维度为键；命中跳过模型调用与 token 记账，卡片状态实时回读；写作台维度开关作用于检索/召回/核验/Ask，证据卡片显示项目/通用/SAG 来源；MCP 仍仅作比对。新增 4 个 P5-5 用例（92 passed），build / typecheck:web / build:web / smoke / 双 Agent 联调全通过；浏览器实测维度开关切换使通用命中 0→1，用量弹窗显示缓存统计与清空入口。
 - [x] **P5-7** 表格/链接编辑（补齐富文本工具栏）：Link + TableKit，链接弹窗与 Ctrl/Cmd+K，表格行列/表头/删除；`src/html-docx.ts` 把 Tiptap HTML 结构化转 DOCX，保留真实表格、超链接、加粗、列表与公式；新增 5 个用例（105 passed），浏览器实测插入表格与链接，导出的 DOCX 含 `<w:tbl>` 与 `<w:hyperlink>` 关系
-- [ ] **P5-8** 三视图同步与 Tectonic 实时 PDF（需评估磁盘与编译依赖，再做）
+- [x] **P5-8** 编辑能力强化 + Word 式修订 + 本地图片 OCR 核查：撤销重做、字体/字号/颜色、对齐、上下标、查找替换、分割线；修订留痕与逐条/全部接受拒绝；tesseract.js + 本地 chi_sim 语言包离线识别，框选图中文字走核查链；图片落盘存储并嵌入 DOCX。新增 8 个用例（113 passed）
+- [ ] **P5-9** 三视图同步与 Tectonic 实时 PDF（需评估磁盘与编译依赖，再做）
 
 每一步都沿用既有节奏：实现 → 测试 → build/tests/smoke/smoke:agents/doctor/audit → 浏览器实测 → 文档同步。

@@ -18,6 +18,10 @@ word-addin-dist/
 .demo-data/
 .tmp-*/
 .trash/
+# tesseract.js decompresses traineddata here at runtime
+*.traineddata
+chi_sim.traineddata
+.tmp-ocr-fixture.png
 
 # Secrets and local overrides
 .env
