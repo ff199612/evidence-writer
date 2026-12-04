@@ -1,0 +1,1120 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api, del, download, patch, post, put,
+  type AskMessage, type BatchResult, type BibliographyEntry, type CacheStats, type ConflictAction,
+  type ConflictDecision, type ConflictGroup,
+  type CardAdoptionRequest, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
+  type LibraryView, type McpSourceView, type ProjectView, type SearchHit, type Status,
+  type Suggestion, type TieredResult, type UsageData, type Verdict,
+} from './api';
+import {
+  AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel, ModelSettings,
+  ParagraphInspectPanel, PolishPanel, ReferencesPanel, SagPreview, UsagePanel,
+} from './panels';
+import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
+
+const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
+const PdfPreview = lazy(() => import('./PdfPreview'));
+const ImportPanel = lazy(() => import('./ImportPanel'));
+const SourcesPanel = lazy(() => import('./SourcesPanel'));
+const LibraryManager = lazy(() => import('./LibraryManager'));
+const ProjectManager = lazy(() => import('./ProjectManager'));
+
+const DEFAULT_HTML = '<h1>证据写作台</h1><p>检索左侧文献片段，选中一句话即可核验；或者生成一段自带出处的草稿。</p>';
+const EXAMPLE_TEXT = `证据锚定写作要求每个论断都能回溯到原始文献。本研究采用本地索引与逐字引文回验相结合的方法：先对参考文献建立带页码和字符偏移的索引，再由模型生成带有来源指针的段落，最后对每条引文做机器校验。校验不通过的引用会被直接丢弃，而不是标注后保留。`;
+
+type Preview =
+  | { kind: 'pdf'; docId: number; page: number; path: string; quote?: string; offsetStart?: number; offsetEnd?: number }
+  | { kind: 'sag'; path: string; text: string; startLine?: number; endLine?: number };
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[ch] ?? ch);
+}
+
+function plainToHtml(text: string, markerMap: Record<string, number>): string {
+  let html = escapeHtml(text);
+  for (const [marker, passageId] of Object.entries(markerMap)) {
+    const escapedMarker = escapeHtml(marker);
+    html = html.split(escapedMarker).join(
+      `<span data-evidence-ref="" class="evidence-ref" data-passage-id="${passageId}">${escapedMarker}</span>`
+    );
+  }
+  return html.split(/\n{2,}/).map((paragraph) => `<p>${paragraph.replace(/\n/g, '<br>')}</p>`).join('');
+}
+
+export default function App() {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [libraries, setLibraries] = useState<LibraryView[]>([]);
+  const [mcpSources, setMcpSources] = useState<McpSourceView[]>([]);
+  const [activeLibraryId, setActiveLibraryId] = useState<number | null>(null);
+  const [projectLibraryId, setProjectLibraryId] = useState<number | null>(null);
+  const [query, setQuery] = useState('');
+  const [tiered, setTiered] = useState<TieredResult | null>(null);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [draftId, setDraftId] = useState<number | null>(null);
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [draftTitle, setDraftTitle] = useState('未命名草稿');
+  const [initialHtml, setInitialHtml] = useState(DEFAULT_HTML);
+  const latestHtml = useRef(DEFAULT_HTML);
+  const [editorKey, setEditorKey] = useState(0);
+  const [cards, setCards] = useState<EvidenceCardView[]>([]);
+  const [filter, setFilter] = useState<Verdict | 'all'>('all');
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [savedAt, setSavedAt] = useState<Date | null>(null);
+  const [batch, setBatch] = useState<BatchResult | null>(null);
+  const [conflicts, setConflicts] = useState<ConflictGroup[]>([]);
+  const [decisions, setDecisions] = useState<ConflictDecision[]>([]);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [jumpTo, setJumpTo] = useState<number | null>(null);
+  const [askOpen, setAskOpen] = useState(false);
+  const [askMessages, setAskMessages] = useState<AskMessage[]>([]);
+  const [askSelection, setAskSelection] = useState('');
+  const [polishPreview, setPolishPreview] = useState<{
+    original: string; polished: string; note?: string; range: EditorRange;
+  } | null>(null);
+  const [referencesOpen, setReferencesOpen] = useState(false);
+  const [references, setReferences] = useState<BibliographyEntry[]>([]);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usage, setUsage] = useState<UsageData | null>(null);
+  const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
+  const [insertion, setInsertion] = useState<EditorInsertion | null>(null);
+  const [cardAdoption, setCardAdoption] = useState<CardAdoptionRequest | null>(null);
+  const [verifyMarks, setVerifyMarks] = useState<ParagraphMark[]>([]);
+  const [highlightKeywords, setHighlightKeywords] = useState<string[]>([]);
+  const [inspectParagraph, setInspectParagraph] = useState<number | null>(null);
+  const [page, setPage] = useState<'writer' | 'library' | 'projects'>('writer');
+  const [libraryTab, setLibraryTab] = useState<'project' | 'general' | 'mcp'>('general');
+  const [importOpen, setImportOpen] = useState(false);
+  const [importLockedLibrary, setImportLockedLibrary] = useState<number | null>(null);
+  const [importMode, setImportMode] = useState<'draft' | 'evidence'>('draft');
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [activeTiers, setActiveTiers] = useState<EvidenceTier[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers') ?? 'null') as EvidenceTier[] | null;
+      return saved?.length ? saved.filter((tier) => tier === 'project' || tier === 'general' || tier === 'sag') : ['project', 'general', 'sag'];
+    } catch { return ['project', 'general', 'sag']; }
+  });
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+  const saveTimer = useRef<number | null>(null);
+  const lastMentionLoad = useRef(0);
+
+  const refreshStatus = useCallback(() => {
+    api<Status>('/api/status').then(setStatus).catch((error) => setNotice(String(error)));
+  }, []);
+
+  const refreshLibraries = useCallback(() => api<{ libraries: LibraryView[]; mcpSources: McpSourceView[] }>('/api/libraries')
+    .then((result) => {
+      setLibraries(result.libraries);
+      setMcpSources(result.mcpSources ?? []);
+      setActiveLibraryId((current) => current ?? result.libraries[0]?.id ?? null);
+    })
+    .catch((error) => setNotice(String(error))), []);
+
+  const refreshProjects = useCallback(() => api<{ projects: ProjectView[] }>('/api/projects')
+    .then((result) => {
+      setProjects(result.projects);
+      setDrafts(result.projects.map(({ id, title, content, updated_at }) => ({ id, title, content, updated_at })));
+    })
+    .catch((error) => setNotice(String(error))), []);
+
+  const refreshProjectLibrary = useCallback((draftId: number | null) => {
+    if (!draftId) { setProjectLibraryId(null); return; }
+    api<{ library: LibraryView }>(`/api/libraries/project?draftId=${draftId}`)
+      .then((result) => {
+        setProjectLibraryId(result.library.id);
+        setLibraries((current) => current.some((lib) => lib.id === result.library.id)
+          ? current : [...current, result.library]);
+      })
+      .catch(() => setProjectLibraryId(null));
+  }, []);
+
+  const refreshCards = useCallback((id: number | null) => {
+    if (!id) return;
+    api<{ cards: EvidenceCardView[] }>(`/api/cards?draftId=${id}`)
+      .then((result) => setCards(result.cards))
+      .catch(() => { /* keep existing cards */ });
+  }, []);
+
+  const refreshConflicts = useCallback((id: number | null) => {
+    const path = id ? `/api/conflicts?draftId=${id}` : '/api/conflicts';
+    api<{ conflicts: ConflictGroup[]; decisions?: ConflictDecision[] }>(path)
+      .then((result) => {
+        setConflicts(result.conflicts);
+        setDecisions(result.decisions ?? []);
+      })
+      .catch(() => { setConflicts([]); setDecisions([]); });
+  }, []);
+
+  useEffect(() => {
+    refreshStatus();
+    refreshLibraries();
+    refreshProjects();
+    api<{ cache: CacheStats }>('/api/cache').then((result) => setCacheStats(result.cache)).catch(() => undefined);
+    api<{ drafts: Draft[] }>('/api/drafts')
+      .then(async (result) => {
+        setDrafts(result.drafts);
+        let draft = result.drafts[0];
+        if (!draft) {
+          const created = await post<{ draft: Draft }>('/api/drafts', { title: '未命名草稿' });
+          draft = created.draft;
+          setDrafts([draft]);
+        }
+        setDraftId(draft.id);
+        setDraftTitle(draft.title);
+        setInitialHtml(draft.content || '<p></p>');
+        refreshProjectLibrary(draft.id);
+        refreshCards(draft.id);
+        refreshConflicts(draft.id);
+        refreshProjects();
+      })
+      .catch((error) => setNotice(String(error)));
+  }, [refreshStatus, refreshLibraries, refreshProjects, refreshProjectLibrary, refreshCards, refreshConflicts]);
+
+  /** Switch the editor to a manuscript created by batch import without leaking a pending autosave. */
+  const openImportedDraft = (draft: Draft) => {
+    if (saveTimer.current) {
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    const html = draft.content || '<p></p>';
+    setDraftId(draft.id);
+    setDrafts((current) => current.some((item) => item.id === draft.id) ? current : [...current, draft]);
+    setDraftTitle(draft.title);
+    latestHtml.current = html;
+    setInitialHtml(html);
+    setEditorKey((key) => key + 1);
+    setPage('writer');
+    setCards([]);
+    setBatch(null);
+    setVerifyMarks([]);
+    setHighlightKeywords([]);
+    setConflicts([]);
+    setDecisions([]);
+    setInspectParagraph(null);
+    setJumpTo(null);
+    setSavedAt(null);
+    setNotice(`已打开稿件「${draft.title}」，可继续召回证据或核验`);
+    refreshProjectLibrary(draft.id);
+    refreshCards(draft.id);
+    refreshConflicts(draft.id);
+  };
+
+  const openProject = async (id: number) => {
+    try {
+      const result = await api<{ draft: Draft }>(`/api/drafts/${id}`);
+      openImportedDraft(result.draft);
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
+  const handleChange = (html: string) => {
+    latestHtml.current = html;
+    // Editing invalidates cached per-paragraph verdicts; re-run full verification.
+    setVerifyMarks((current) => (current.length ? [] : current));
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      if (!draftId) return;
+      put(`/api/drafts/${draftId}`, { content: html, title: draftTitle })
+        .then(() => setSavedAt(new Date()))
+        .catch((error) => setNotice(`保存失败：${error}`));
+    }, 800);
+  };
+
+  const runSearch = async () => {
+    if (!query.trim()) return;
+    setBusy(true);
+    try {
+      const params = new URLSearchParams({
+        q: query.trim(), limit: '8', tiers: activeTiers.join(','),
+      });
+      if (draftId) params.set('draftId', String(draftId));
+      const result = await api<TieredResult>(`/api/search/tiered?${params.toString()}`);
+      setTiered(result);
+      const auto = (['project', 'general', 'sag'] as const)
+        .flatMap((key) => result.tiers[key] ?? [])
+        .filter((hit) => typeof hit.passageId === 'number')
+        .slice(0, 8)
+        .map((hit) => hit.passageId!);
+      setSelected(new Set(auto));
+      const counts = result.counts;
+      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${counts.mcp} / SAG ${counts.sag}，已勾选 ${auto.length} 条可回验证据`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = (id: number) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleTier = (tier: EvidenceTier) => {
+    setActiveTiers((current) => {
+      const next = current.includes(tier)
+        ? (current.length === 1 ? current : current.filter((item) => item !== tier))
+        : [...current, tier];
+      localStorage.setItem('evidence-writer:tiers', JSON.stringify(next));
+      return next;
+    });
+    setNotice('比对维度已更新，请重新检索或召回');
+  };
+
+  const verifySelection = async (text: string) => {
+    if (!text) { setNotice('请先在编辑器中选中一句话'); return; }
+    if (selected.size === 0) { setNotice('请先检索并勾选证据片段'); return; }
+    setBusy(true);
+    setNotice('核验中…');
+    try {
+      const result = await post<{
+        verdict: Verdict;
+        reason: string;
+        evidenceCards: EvidenceCardView[];
+        rejected: unknown[];
+        cache?: { hit: boolean };
+      }>('/api/verify', {
+        claim: text, passageIds: [...selected], draftId: draftId ?? undefined,
+        tiers: activeTiers,
+      });
+      refreshCards(draftId);
+      refreshConflicts(draftId);
+      refreshUsage();
+      const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
+      setNotice(`${result.verdict} · 有效证据 ${result.evidenceCards.length} 条 · 丢弃 ${result.rejected?.length ?? 0} 条 · ${result.reason}${cacheTag}`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const verifyFull = async (text: string) => {
+    if (!text.trim()) { setNotice('正文为空，无法核验'); return; }
+    if (selected.size === 0) { setNotice('请先检索并勾选证据片段'); return; }
+    setBusy(true);
+    setNotice('全文逐段核验中，段落较多时需要一点时间…');
+    try {
+      const result = await post<BatchResult & { cache?: { hit: boolean } }>('/api/verify-document', {
+        text, passageIds: [...selected], maxParagraphs: 20, draftId: draftId ?? undefined,
+        tiers: activeTiers,
+      });
+      if (!result.ok) { setNotice(result.error ?? '核验失败'); return; }
+      setBatch(result);
+      setVerifyMarks(paragraphMarksFromBatch(result));
+      setConflicts(result.conflicts ?? []);
+      refreshCards(draftId);
+      refreshUsage();
+      const distribution = result.distribution ?? {};
+      const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
+      setNotice(`全文核验完成：支持 ${distribution.support ?? 0} · 矛盾 ${distribution.contradict ?? 0} · 限定 ${distribution.qualify ?? 0} · 不明 ${distribution.unclear ?? 0}；问题段落 ${result.problemParagraphs.length} 段${cacheTag}`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const generate = async (text: string) => {
+    if (!activeLibraryId) { setNotice('先选择一个证据库'); return; }
+    if (selected.size === 0) { setNotice('请先检索并勾选证据片段'); return; }
+    setBusy(true);
+    setNotice('生成中…');
+    try {
+      const result = await post<{
+        draftId: number;
+        content: string;
+        cards: EvidenceCardView[];
+        markerMap?: Record<string, number>;
+        dropped: unknown[];
+      }>('/api/draft', {
+        topic: text || query || '证据写作',
+        instruction: '中文学术写作，简洁严谨，不超出所给证据',
+        passageIds: [...selected],
+        draftId: draftId ?? undefined,
+      });
+      const html = plainToHtml(result.content, result.markerMap ?? {});
+      setDraftId(result.draftId);
+      latestHtml.current = html;
+      setInitialHtml(html);
+      setEditorKey((key) => key + 1);
+      setVerifyMarks([]);
+      setBatch(null);
+      setCards(result.cards);
+      refreshConflicts(result.draftId);
+      setNotice(`生成 ${result.cards.length} 条证据卡片，剔除 ${result.dropped?.length ?? 0} 个无出处段落`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refreshUsage = useCallback(() => {
+    api<UsageData>('/api/usage').then(setUsage).catch((error) => setNotice(String(error)));
+    api<{ cache: CacheStats }>('/api/cache').then((result) => setCacheStats(result.cache)).catch(() => undefined);
+  }, []);
+
+  /** Flat view of the four tiers, used when jumping from a citation card to its source. */
+  const hits = useMemo<SearchHit[]>(() => tiered ? Object.values(tiered.tiers).flat() : [], [tiered]);
+
+  const flushDraft = () => {
+    if (!saveTimer.current) return;
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    if (draftId) {
+      put(`/api/drafts/${draftId}`, { content: latestHtml.current, title: draftTitle })
+        .catch((error) => setNotice(`保存失败：${error}`));
+    }
+  };
+
+  const switchPage = (next: 'writer' | 'library' | 'projects') => {
+    if (next === page) return;
+    if (page === 'writer') {
+      flushDraft();
+      setInitialHtml(latestHtml.current);
+      setEditorKey((key) => key + 1);
+    }
+    if (next === 'projects') {
+      refreshProjects();
+      refreshLibraries();
+    }
+    setPage(next);
+  };
+
+  const recallFromDraft = async (text: string) => {
+    if (!text.trim()) { setNotice('正文为空，无法召回'); return; }
+    setBusy(true);
+    setNotice('正在从正文提取上下文并召回证据…');
+    try {
+      const result = await post<{
+        ok: boolean;
+        keywords: string[];
+        query: string;
+        suggestions: SearchHit[];
+        count: number;
+      }>('/api/recall', {
+        text, source: 'both', limit: 12,
+        tiers: activeTiers, draftId: draftId ?? undefined,
+      });
+      const suggestions = result.suggestions ?? [];
+      const tiers: TieredResult['tiers'] = { project: [], general: [], mcp: [], sag: [] };
+      for (const hit of suggestions) {
+        const tier = hit.tier ?? (hit.source === 'sag' ? 'sag' : hit.source === 'mcp' ? 'mcp' : 'general');
+        tiers[tier].push(hit);
+      }
+      setQuery(result.query);
+      setTiered({
+        query: result.query,
+        count: result.count ?? suggestions.length,
+        counts: {
+          project: tiers.project.length,
+          general: tiers.general.length,
+          mcp: tiers.mcp.length,
+          sag: tiers.sag.length,
+        },
+        tiers,
+        warnings: [],
+      });
+      setHighlightKeywords(result.keywords ?? []);
+      const auto = suggestions
+        .filter((hit) => hit.passageId)
+        .slice(0, 8)
+        .map((hit) => hit.passageId!);
+      setSelected(new Set(auto));
+      setNotice(`上下文召回：${result.keywords.join(' / ') || '无关键词'} · ${result.count} 条候选，已勾选 ${auto.length} 条`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const ask = async (question: string) => {
+    const prior = askMessages;
+    const shownQuestion = askSelection
+      ? `针对选段「${askSelection.slice(0, 120)}${askSelection.length > 120 ? '…' : ''}」：${question}`
+      : question;
+    setAskMessages((current) => [...current, { role: 'user', content: shownQuestion }]);
+    setBusy(true);
+    try {
+      const result = await post<{
+        answer: string;
+        evidenceCards: EvidenceCardView[];
+        warning?: string;
+        rejected?: unknown[];
+      }>('/api/ask', {
+        question,
+        messages: prior,
+        selectionText: askSelection || undefined,
+        passageIds: [...selected],
+        draftId: draftId ?? undefined,
+        tiers: activeTiers,
+      });
+      const count = result.evidenceCards?.length ?? 0;
+      const suffix = count ? `\n\n（可回验证据 ${count} 条${result.rejected?.length ? `，剔除 ${result.rejected.length} 条伪造引用` : ''}）` : '';
+      setAskMessages((current) => [...current, {
+        role: 'assistant',
+        content: `${result.answer}${result.warning ? `\n\n${result.warning}` : ''}${suffix}`,
+      }]);
+      setCards((current) => [...(result.evidenceCards ?? []), ...current]);
+      refreshConflicts(draftId);
+      refreshUsage();
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const polish = async (text: string, range: EditorRange) => {
+    if (!text.trim()) { setNotice('请先选中需要润色的段落'); return; }
+    if (selected.size === 0) { setNotice('请先召回并勾选证据片段'); return; }
+    setBusy(true);
+    setNotice('正在做证据润色…');
+    try {
+      const result = await post<{
+        applied: boolean;
+        polished: string;
+        note?: string;
+        warning?: string;
+        evidenceCards?: EvidenceCardView[];
+      }>('/api/polish', {
+        text,
+        passageIds: [...selected],
+        instruction: '保持术语与论断范围一致，改善论证衔接与主张校准',
+        draftId: draftId ?? undefined,
+      });
+      if (!result.applied) {
+        setNotice(result.warning ?? '润色未通过证据回验，原文未修改');
+        return;
+      }
+      setPolishPreview({ original: text, polished: result.polished, note: result.note, range });
+      setCards((current) => [...(result.evidenceCards ?? []), ...current]);
+      refreshUsage();
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const acceptPolish = () => {
+    if (!polishPreview) return;
+    setInsertion({
+      html: plainToHtml(polishPreview.polished, {}),
+      mode: 'replace',
+      from: polishPreview.range.from,
+      to: polishPreview.range.to,
+      token: Date.now(),
+    });
+    setPolishPreview(null);
+    refreshCards(draftId);
+    setNotice('已替换选中段落，证据卡片已写入');
+  };
+
+  const autocomplete = async (before: string, after: string, _range: EditorRange) => {
+    setSuggestion(null);
+    if (selected.size === 0) { setNotice('请先召回并勾选证据片段'); return; }
+    setBusy(true);
+    try {
+      const result = await post<{
+        suggestion: string;
+        evidenceBacked: boolean;
+        warning?: string;
+      }>('/api/autocomplete', {
+        prefix: before,
+        suffix: after,
+        passageIds: [...selected],
+      });
+      setSuggestion({
+        text: result.suggestion ?? '',
+        evidenceBacked: Boolean(result.evidenceBacked),
+        warning: result.warning,
+      });
+      refreshUsage();
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const acceptSuggestion = () => {
+    if (!suggestion?.text) return;
+    setInsertion({ html: escapeHtml(suggestion.text), mode: 'insert', token: Date.now() });
+    setSuggestion(null);
+    setNotice('补全已插入；可继续核验该段');
+  };
+
+  const adoptCardSuggestion = (card: EvidenceCardView) => {
+    if (!card.suggestion || !card.suggestionTarget) {
+      setNotice('该卡片没有可采纳的修改建议');
+      return;
+    }
+    setCardAdoption({
+      cardId: card.id,
+      target: card.suggestionTarget,
+      replacement: card.suggestion,
+      token: Date.now(),
+    });
+  };
+
+  /** Called by the editor once the exact manuscript substring has been replaced. */
+  const onCardAdopted = useCallback((cardId: number, applied: boolean) => {
+    setCardAdoption(null);
+    if (!applied) {
+      setNotice('正文该段已变化，建议未采纳；请重新核验该段');
+      return;
+    }
+    setCards((current) => current.map((card) => card.id === cardId
+      ? { ...card, suggestionStatus: 'accepted' }
+      : card));
+    post(`/api/cards/${cardId}/suggestion`, { status: 'accepted' })
+      .catch((error) => setNotice(`正文已替换，但采纳状态未保存：${String(error)}`));
+    setVerifyMarks([]);
+    setBatch(null);
+    setInspectParagraph(null);
+    refreshConflicts(draftId);
+    setNotice('已采纳建议并替换正文；引文标记保留，建议重新核验该段');
+  }, [draftId, refreshConflicts]);
+
+  const dismissCardSuggestion = (card: EvidenceCardView) => {
+    const next = card.suggestionStatus === 'dismissed' ? 'pending' : 'dismissed';
+    setCards((current) => current.map((item) => item.id === card.id
+      ? { ...item, suggestionStatus: next }
+      : item));
+    post(`/api/cards/${card.id}/suggestion`, { status: next })
+      .catch((error) => setNotice(`建议状态未保存：${String(error)}`));
+  };
+
+  const continueWriting = async (before: string, after: string, range: EditorRange) => {
+    if (selected.size === 0) { setNotice('请先召回并勾选证据片段'); return; }
+    setBusy(true);
+    setNotice('正在基于证据续写…');
+    try {
+      const result = await post<{
+        applied: boolean;
+        text: string;
+        markerMap?: Record<string, number>;
+        evidenceCards?: EvidenceCardView[];
+        warning?: string;
+      }>('/api/continue', {
+        contextBefore: before,
+        contextAfter: after,
+        passageIds: [...selected],
+        draftId: draftId ?? undefined,
+      });
+      if (!result.applied) { setNotice(result.warning ?? '续写未通过证据回验，未插入正文'); return; }
+      setInsertion({
+        html: plainToHtml(result.text, result.markerMap ?? {}),
+        mode: 'replace',
+        from: range.to,
+        to: range.to,
+        token: Date.now(),
+      });
+      setCards((current) => [...(result.evidenceCards ?? []), ...current]);
+      refreshConflicts(draftId);
+      refreshUsage();
+      setNotice('续写已插入，引用标记来自真实证据片段');
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadReferences = async (text: string) => {
+    setBusy(true);
+    try {
+      const result = await post<{ entries: BibliographyEntry[] }>('/api/references', { text });
+      setReferences(result.entries ?? []);
+      setReferencesOpen(true);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const insertReference = (entry: BibliographyEntry) => {
+    setInsertion({ html: `[${entry.label}]`, mode: 'insert', token: Date.now() });
+    setNotice(`已在光标处插入 [${entry.label}]`);
+  };
+
+  /** Lazy bibliography load when the writer types @; throttled so typing stays responsive. */
+  const loadReferencesForMention = (text: string) => {
+    if (Date.now() - lastMentionLoad.current < 1500) return;
+    lastMentionLoad.current = Date.now();
+    post<{ entries: BibliographyEntry[] }>('/api/references', { text })
+      .then((result) => setReferences(result.entries ?? []))
+      .catch(() => { /* the picker simply stays empty */ });
+  };
+
+  const insertMentionReference = (entry: BibliographyEntry, at: EditorRange) => {
+    setInsertion({
+      html: `[${entry.label}]`,
+      mode: 'replace',
+      from: at.from,
+      to: at.to,
+      token: Date.now(),
+    });
+    setNotice(`已插入文献引用 [${entry.label}]（来自本地参考文献表）`);
+  };
+
+  const resolveConflict = async (group: ConflictGroup, action: ConflictAction, note: string) => {
+    if (!draftId) { setNotice('请先创建草稿'); return; }
+    setBusy(true);
+    try {
+      const result = await post<{ ok: boolean; affectedCards: Array<{ id: number; status: string }> }>(
+        '/api/conflicts/resolve',
+        { draftId, key: group.key, action, note }
+      );
+      refreshConflicts(draftId);
+      refreshCards(draftId);
+      setNotice(`裁定已写入证据集：${result.affectedCards?.length ?? 0} 张卡片状态更新`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reopenConflict = async (key: string) => {
+    if (!draftId) { setNotice('请先创建草稿'); return; }
+    setBusy(true);
+    try {
+      await post('/api/conflicts/reopen', { draftId, key });
+      refreshConflicts(draftId);
+      refreshCards(draftId);
+      setNotice('冲突已重新打开，卡片恢复待复核状态');
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openCitation = (passageId: number) => {
+    const card = cards.find((item) => item.passageId === passageId);
+    if (card) {
+      if (card.sourceKind === 'sag' || card.documentId === null) {
+        const hit = hits.find((item) => item.passageId === passageId);
+        setPreview({
+          kind: 'sag', path: card.path, text: hit?.text ?? card.quote,
+          startLine: card.lineStart, endLine: card.lineEnd,
+        });
+      } else {
+        setPreview({
+          kind: 'pdf', docId: card.documentId, page: card.page || 1, path: card.path,
+          quote: card.quote, offsetStart: card.offsetStart, offsetEnd: card.offsetEnd,
+        });
+      }
+      return;
+    }
+    const hit = hits.find((item) => item.passageId === passageId);
+    if (hit) {
+      if (hit.source === 'sag' || hit.documentId === null) {
+        setPreview({ kind: 'sag', path: hit.path, text: hit.text, startLine: hit.startLine, endLine: hit.endLine });
+      } else {
+        setPreview({
+          kind: 'pdf', docId: hit.documentId!, page: hit.page || 1, path: hit.path,
+          quote: hit.text, offsetStart: hit.offsetStart, offsetEnd: hit.offsetEnd,
+        });
+      }
+      return;
+    }
+    setNotice(`引用 #${passageId} 的来源不在当前上下文中`);
+  };
+
+  const openCardSource = (card: EvidenceCardView) => {
+    if (card.sourceKind === 'sag' || card.documentId === null) {
+      const hit = hits.find((item) => item.path === card.path);
+      setPreview({
+        kind: 'sag', path: card.path, text: hit?.text ?? card.quote,
+        startLine: card.lineStart, endLine: card.lineEnd,
+      });
+    } else {
+      setPreview({
+        kind: 'pdf', docId: card.documentId, page: card.page || 1, path: card.path,
+        quote: card.quote, offsetStart: card.offsetStart, offsetEnd: card.offsetEnd,
+      });
+    }
+  };
+
+  const inspectedParagraph = useMemo(
+    () => batch?.paragraphs?.find((paragraph) => paragraph.index === inspectParagraph) ?? null,
+    [batch, inspectParagraph]
+  );
+
+  const summary = useMemo(() => {
+    const value: Record<Verdict, number> = { support: 0, contradict: 0, qualify: 0, unclear: 0 };
+    for (const card of cards) value[card.verdict] = (value[card.verdict] ?? 0) + 1;
+    return value;
+  }, [cards]);
+
+  const exportDocx = async () => {
+    if (!draftId) return;
+    try {
+      await download('/api/export/docx', { draftId, title: draftTitle, includeEvidence: true }, `${draftTitle || 'draft'}.docx`);
+      setNotice('DOCX 已导出（GB/T 9704 版式）');
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">EW</span>
+          <div>
+            <h1>evidence-writer</h1>
+            <span className="subtitle">证据写作台 · 本地优先</span>
+          </div>
+        </div>
+        <nav className="topbar-nav" aria-label="页面切换">
+          <button type="button" className={page === 'projects' ? 'active' : ''} onClick={() => switchPage('projects')}>项目库</button>
+          <button type="button" className={page === 'library' ? 'active' : ''} onClick={() => switchPage('library')}>证据库</button>
+          <button type="button" className={page === 'writer' ? 'active' : ''} onClick={() => switchPage('writer')}>写作台</button>
+        </nav>
+        <div className="topbar-right">
+          <span className={`status-chip ${status?.sag.available ? 'on' : ''}`}>SAG {status?.sag.available ? 'ON' : 'OFF'}</span>
+          <span className={`status-chip ${status?.pdf.available ? 'on' : ''}`}>PDF {status?.pdf.available ? 'ON' : 'OFF'}</span>
+          {page === 'writer' && (
+            <>
+              <button type="button" className="action-btn small subtle" onClick={() => setSourcesOpen(true)}>知识源</button>
+              <button type="button" className="action-btn small subtle" onClick={() => { setAskSelection(''); setAskMessages([]); setAskOpen(true); }}>Ask</button>
+              <button type="button" className="action-btn small subtle" onClick={() => window.print()}>导出 PDF</button>
+              <button type="button" className="action-btn small subtle" onClick={exportDocx}>导出 DOCX</button>
+            </>
+          )}
+          <button type="button" className="action-btn small subtle" onClick={() => { setImportLockedLibrary(null); setImportMode('draft'); setImportOpen(true); }}>批量导入</button>
+          <button type="button" className="action-btn small subtle" onClick={() => { setUsageOpen(true); refreshUsage(); }}>用量</button>
+          <ModelSettings
+            status={status}
+            onSave={async (patch) => {
+              await put('/api/model', patch);
+              refreshStatus();
+            }}
+          />
+        </div>
+      </header>
+
+      {notice && <div className="notice" onClick={() => setNotice('')}>{notice}<span>×</span></div>}
+
+      {page === 'writer' ? (
+      <main className="workspace">
+        <LibraryPanel
+          libraries={libraries}
+          mcpSources={mcpSources}
+          activeLibraryId={activeLibraryId}
+          projectLibraryId={projectLibraryId}
+          onSelect={setActiveLibraryId}
+          query={query}
+          onQuery={setQuery}
+          onSearch={runSearch}
+          tiered={tiered}
+          selected={selected}
+          onToggle={toggle}
+          busy={busy}
+          mode="recall"
+          onManageLibraries={() => switchPage('library')}
+          activeTiers={activeTiers}
+          onToggleTier={toggleTier}
+          onImportPdf={async (path) => {
+            if (!activeLibraryId) return;
+            setBusy(true);
+            try {
+              const result = await post<{ chunks: number; pageCount: number }>('/api/import/pdf', {
+                libraryId: activeLibraryId, path,
+              });
+              setNotice(`已导入 PDF：${result.pageCount} 页 / ${result.chunks} 块`);
+              refreshLibraries();
+            } catch (error) {
+              setNotice(String(error));
+            } finally {
+              setBusy(false);
+            }
+          }}
+          onImportText={async () => {
+            if (!activeLibraryId) return;
+            setBusy(true);
+            try {
+              await post('/api/import/text', {
+                libraryId: activeLibraryId,
+                title: '证据写作示例',
+                text: EXAMPLE_TEXT,
+                sourcePath: 'local://example.txt',
+              });
+              setQuery('证据 引用');
+              setNotice('示例文本已导入，已填入检索词');
+              refreshLibraries();
+            } catch (error) {
+              setNotice(String(error));
+            } finally {
+              setBusy(false);
+            }
+          }}
+          onUploadProject={() => {
+            if (!projectLibraryId) { setNotice('项目库尚未就绪'); return; }
+            setImportLockedLibrary(projectLibraryId);
+            setImportMode('evidence');
+            setImportOpen(true);
+          }}
+          onManageSources={() => setSourcesOpen(true)}
+        />
+
+        <section className="center-column">
+          <div className="draft-head">
+            <div>
+              <span className="eyebrow">YOUR DRAFT</span>
+              <input className="draft-title" value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} />
+            </div>
+            <div className="draft-meta">
+              {savedAt ? `已保存 ${savedAt.toLocaleTimeString()}` : '等待编辑'} · 草稿 #{draftId ?? '—'}
+            </div>
+          </div>
+          <Suspense fallback={<div className="editor-shell">正在载入写作台…</div>}>
+            <Editor
+              key={editorKey}
+              content={initialHtml}
+              onChange={handleChange}
+              onCitationClick={openCitation}
+              onVerifySelection={verifySelection}
+              onVerifyFull={verifyFull}
+              onGenerate={generate}
+              onRecall={recallFromDraft}
+              onAsk={(text) => {
+                setAskSelection(text ?? '');
+                setAskMessages([]);
+                setAskOpen(true);
+              }}
+              onReferences={loadReferences}
+              onMentionOpen={loadReferencesForMention}
+              onMentionInsert={insertMentionReference}
+              references={references}
+              onPolish={polish}
+              onContinue={continueWriting}
+              onAutocomplete={autocomplete}
+              onAcceptSuggestion={acceptSuggestion}
+              onDismissSuggestion={() => setSuggestion(null)}
+              suggestion={suggestion}
+              insertion={insertion}
+              onInserted={() => setInsertion(null)}
+              busy={busy}
+              jumpTo={jumpTo}
+              verifyMarks={verifyMarks}
+              highlightKeywords={highlightKeywords}
+              onVerifyGutterClick={setInspectParagraph}
+              onClearHighlights={() => setHighlightKeywords([])}
+              cardAdoption={cardAdoption}
+              onCardAdopted={onCardAdopted}
+            />
+          </Suspense>
+          <BatchPanel batch={batch} onJump={(index) => setJumpTo(index)} />
+        </section>
+
+        <EvidencePanel
+          cards={cards}
+          onOpenSource={openCardSource}
+          summary={summary}
+          filter={filter}
+          onFilter={setFilter}
+          conflicts={conflicts}
+          onConflictClick={() => setConflictOpen(true)}
+          onAdoptSuggestion={adoptCardSuggestion}
+          onDismissSuggestion={dismissCardSuggestion}
+        />
+      </main>
+      ) : page === 'projects' ? (
+        <Suspense fallback={<div className="manager-page">正在载入项目库…</div>}>
+          <ProjectManager
+            projects={projects}
+            activeDraftId={draftId}
+            onOpenProject={(id) => void openProject(id)}
+            onCreate={async (name) => {
+              await post('/api/projects', { title: name });
+              await refreshProjects();
+              setNotice(`项目「${name}」已创建`);
+            }}
+            onRename={async (id, name) => {
+              await patch(`/api/projects/${id}`, { title: name });
+              await Promise.all([refreshProjects(), refreshLibraries(), refreshProjectLibrary(id)]);
+            }}
+            onDelete={async (id) => {
+              const remaining = projects.filter((project) => project.id !== id);
+              await api(`/api/projects/${id}`, { method: 'DELETE' });
+              if (draftId === id) {
+                if (remaining[0]) await openProject(remaining[0].id);
+                else {
+                  const created = await post<{ project: { id: number } }>('/api/projects', { title: '未命名项目' });
+                  await openProject(created.project.id);
+                }
+                setPage('projects');
+              }
+              await Promise.all([refreshProjects(), refreshLibraries()]);
+            }}
+            onAddReference={(libraryId) => {
+              setImportLockedLibrary(libraryId);
+              setImportMode('evidence');
+              setImportOpen(true);
+            }}
+            onOpenEvidence={(libraryId) => {
+              setActiveLibraryId(libraryId);
+              setLibraryTab('project');
+              switchPage('library');
+            }}
+            onChanged={() => Promise.all([refreshProjects(), refreshLibraries()])}
+          />
+        </Suspense>
+      ) : (
+        <Suspense fallback={<div className="manager-page">正在载入证据库管理…</div>}>
+          <LibraryManager
+            key={`library-${libraryTab}`}
+            initialTab={libraryTab}
+            libraries={libraries}
+            mcpSources={mcpSources}
+            drafts={drafts}
+            activeLibraryId={activeLibraryId}
+            activeDraftId={draftId}
+            projectLibraryId={projectLibraryId}
+            sagAvailable={Boolean(status?.sag.available)}
+            onBack={() => switchPage('writer')}
+            onSelectLibrary={(id) => { setActiveLibraryId(id); setNotice('已切换当前证据库'); }}
+            onCreateLibrary={async (name, description) => {
+              const created = await post<{ id: number }>('/api/libraries', { name, description, scope: 'general' });
+              await refreshLibraries();
+              setActiveLibraryId(created.id);
+              setNotice(`通用知识库「${name}」已创建`);
+            }}
+            onRenameLibrary={async (id, name, description) => {
+              await patch(`/api/libraries/${id}`, { name, description });
+              await refreshLibraries();
+              setNotice('证据库信息已更新');
+            }}
+            onDeleteLibrary={async (id) => {
+              await api(`/api/libraries/${id}`, { method: 'DELETE' });
+              if (activeLibraryId === id) setActiveLibraryId(null);
+              await refreshLibraries();
+              setNotice('证据库已删除，相关索引已移除');
+            }}
+            onOpenImport={(id) => { setImportLockedLibrary(id); setImportMode('evidence'); setImportOpen(true); }}
+            onOpenProject={(id) => void openProject(id)}
+            onMcpAdd={async (body) => {
+              await post('/api/mcp-sources', body);
+              await refreshLibraries();
+              setNotice('MCP 知识源已添加');
+            }}
+            onMcpRemove={async (id) => {
+              await api(`/api/mcp-sources/${id}`, { method: 'DELETE' });
+              await refreshLibraries();
+              setNotice('MCP 知识源已删除');
+            }}
+            onMcpToggle={async (id, enabled) => {
+              await post(`/api/mcp-sources/${id}/toggle`, { enabled });
+              await refreshLibraries();
+            }}
+            onMcpTest={(body) => post<{ hits: SearchHit[] }>('/api/mcp-sources/test', body)}
+          />
+        </Suspense>
+      )}
+
+      {preview?.kind === 'pdf' && (
+        <Suspense fallback={<div className="modal-backdrop"><div className="pdf-overlay">正在载入 PDF 阅读器…</div></div>}>
+          <PdfPreview
+            docId={preview.docId}
+            page={preview.page}
+            path={preview.path}
+            quote={preview.quote}
+            offsetStart={preview.offsetStart}
+            offsetEnd={preview.offsetEnd}
+            onClose={() => setPreview(null)}
+          />
+        </Suspense>
+      )}
+      {preview?.kind === 'sag' && <SagPreview {...preview} onClose={() => setPreview(null)} />}
+      {inspectParagraph !== null && (
+        <ParagraphInspectPanel
+          paragraph={inspectedParagraph}
+          onOpenCard={openCardSource}
+          onJump={(index) => { setInspectParagraph(null); setJumpTo(index); }}
+          onClose={() => setInspectParagraph(null)}
+        />
+      )}
+      {conflictOpen && (
+        <ConflictPanel
+          conflicts={conflicts}
+          decisions={decisions}
+          busy={busy}
+          onResolve={resolveConflict}
+          onReopen={reopenConflict}
+          onClose={() => setConflictOpen(false)}
+        />
+      )}
+      {askOpen && (
+        <AskPanel
+          messages={askMessages}
+          busy={busy}
+          contextCount={selected.size}
+          selectionText={askSelection}
+          onAsk={ask}
+          onClearSelection={() => setAskSelection('')}
+          onClose={() => setAskOpen(false)}
+        />
+      )}
+      {polishPreview && <PolishPanel preview={polishPreview} onAccept={acceptPolish} onClose={() => setPolishPreview(null)} />}
+      {referencesOpen && <ReferencesPanel entries={references} onInsert={insertReference} onClose={() => setReferencesOpen(false)} />}
+      {usageOpen && (
+        <UsagePanel
+          data={usage}
+          cache={cacheStats}
+          onRefresh={refreshUsage}
+          onClearCache={async () => {
+            try {
+              const result = await del<{ cleared: number }>('/api/cache');
+              setNotice(`已清空 ${result.cleared} 条核验缓存`);
+              refreshUsage();
+            } catch (error) { setNotice(String(error)); }
+          }}
+          onClose={() => setUsageOpen(false)}
+        />
+      )}
+      {importOpen && (
+        <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入导入面板…</div></div>}>
+          <ImportPanel
+            key={`${importMode}-${importLockedLibrary ?? 'any'}`}
+            libraries={libraries}
+            activeLibraryId={activeLibraryId}
+            lockedLibraryId={importLockedLibrary}
+            initialMode={importMode}
+            onOpenDraft={openImportedDraft}
+            onImported={refreshLibraries}
+            onClose={() => setImportOpen(false)}
+          />
+        </Suspense>
+      )}
+      {sourcesOpen && (
+        <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入知识源…</div></div>}>
+          <SourcesPanel
+            sources={mcpSources}
+            onAdd={async (body) => { await post('/api/mcp-sources', body); refreshLibraries(); }}
+            onRemove={async (id) => { await api(`/api/mcp-sources/${id}`, { method: 'DELETE' }); refreshLibraries(); }}
+            onToggle={async (id, enabled) => { await post(`/api/mcp-sources/${id}/toggle`, { enabled }); refreshLibraries(); }}
+            onTest={(body) => post<{ hits: SearchHit[] }>('/api/mcp-sources/test', body)}
+            onClose={() => setSourcesOpen(false)}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}

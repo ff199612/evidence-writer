@@ -1,0 +1,403 @@
+export interface EvidencePointer {
+  passageId: number;
+  documentId: number;
+  path: string;
+  fileHash: string;
+  title: string;
+  heading: string;
+  page: number;
+  offsetStart: number;
+  offsetEnd: number;
+  lineStart: number;
+  lineEnd: number;
+  text: string;
+  sourceKind: 'local' | 'sag';
+}
+
+export interface RawCitation {
+  passageId: number;
+  quote?: string;
+}
+
+export interface ValidatedCitation {
+  passageId: number;
+  pointer: EvidencePointer;
+  quote: string;
+  quoteExact: boolean;
+}
+
+export interface RejectedCitation {
+  passageId: unknown;
+  quote: string;
+  reason: string;
+}
+
+export interface CitationValidation {
+  accepted: ValidatedCitation[];
+  rejected: RejectedCitation[];
+}
+
+export function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[.,;:!?，。；：！？、""''「」『』()（）\[\]【】—\-_]/g, '');
+}
+
+function quoteMatches(quote: string, passageText: string): boolean {
+  const normalizedQuote = normalizeText(quote);
+  const normalizedPassage = normalizeText(passageText);
+  if (!normalizedQuote) return false;
+  if (normalizedPassage.includes(normalizedQuote)) return true;
+  // Model sometimes quotes a slightly longer span; accept a substantial prefix.
+  const prefix = normalizedQuote.slice(0, 60);
+  return prefix.length >= 12 && normalizedPassage.includes(prefix);
+}
+
+/**
+ * Validate every model-produced citation against real stored passages.
+ * A citation that cannot be traced back to a real passage is dropped, never written.
+ */
+export function validateCitations(raw: unknown, pointers: EvidencePointer[]): CitationValidation {
+  const accepted: ValidatedCitation[] = [];
+  const rejected: RejectedCitation[] = [];
+  if (!Array.isArray(raw)) return { accepted, rejected: [{ passageId: null, quote: '', reason: 'citations is not an array' }] };
+
+  const byId = new Map(pointers.map((p) => [p.passageId, p]));
+  const seen = new Set<number>();
+
+  for (const item of raw) {
+    const candidate = (item ?? {}) as Partial<RawCitation>;
+    const id = candidate.passageId;
+    const quote = typeof candidate.quote === 'string' ? candidate.quote.trim() : '';
+    if (!Number.isInteger(id)) {
+      rejected.push({ passageId: id ?? null, quote, reason: 'passageId is not an integer' });
+      continue;
+    }
+    const pointer = byId.get(id as number);
+    if (!pointer) {
+      rejected.push({ passageId: id, quote, reason: 'passageId not in the supplied evidence set' });
+      continue;
+    }
+    if (seen.has(id as number)) {
+      rejected.push({ passageId: id, quote, reason: 'duplicate passageId' });
+      continue;
+    }
+    seen.add(id as number);
+
+    if (!quote) {
+      accepted.push({
+        passageId: id as number,
+        pointer,
+        quote: pointer.text.slice(0, 240),
+        quoteExact: false,
+      });
+      continue;
+    }
+    if (!quoteMatches(quote, pointer.text)) {
+      rejected.push({ passageId: id, quote, reason: 'quote does not appear in the source passage' });
+      continue;
+    }
+    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true });
+  }
+
+  return { accepted, rejected };
+}
+
+export interface RawParagraph {
+  text?: string;
+  evidence?: unknown;
+}
+
+export interface ValidatedParagraph {
+  label: string;
+  text: string;
+  citations: ValidatedCitation[];
+  markers: string;
+}
+
+export interface ParagraphValidation {
+  paragraphs: ValidatedParagraph[];
+  dropped: Array<{ text: string; reason: string }>;
+  rejected: RejectedCitation[];
+}
+
+/**
+ * Drop any paragraph without at least one verifiable citation.
+ * Citation markers are regenerated server-side so the model cannot invent labels.
+ */
+export function validateParagraphs(raw: unknown, pointers: EvidencePointer[]): ParagraphValidation {
+  const paragraphs: ValidatedParagraph[] = [];
+  const dropped: Array<{ text: string; reason: string }> = [];
+  const rejected: RejectedCitation[] = [];
+  if (!Array.isArray(raw)) return { paragraphs, dropped, rejected: [{ passageId: null, quote: '', reason: 'paragraphs is not an array' }] };
+
+  raw.forEach((item, index) => {
+    const paragraph = (item ?? {}) as RawParagraph;
+    const text = typeof paragraph.text === 'string' ? paragraph.text.trim() : '';
+    if (!text) {
+      dropped.push({ text: '', reason: `paragraph ${index + 1} is empty` });
+      return;
+    }
+    const validation = validateCitations(paragraph.evidence, pointers);
+    rejected.push(...validation.rejected);
+    if (validation.accepted.length === 0) {
+      dropped.push({ text, reason: `paragraph ${index + 1} has no verifiable evidence` });
+      return;
+    }
+    const label = `P${index + 1}`;
+    const labels = validation.accepted.map((_, j) => `[E${label}.${j + 1}]`).join('');
+    paragraphs.push({
+      label,
+      text,
+      citations: validation.accepted,
+      markers: labels,
+    });
+  });
+
+  return { paragraphs, dropped, rejected };
+}
+
+export interface CardSuggestion {
+  /** Short rewrite shown on the evidence card; never treated as verified fact. */
+  text: string;
+  source: 'model' | 'rule';
+  /** Exact manuscript substring the rewrite is meant to replace, markers removed. */
+  target: string;
+}
+
+const SUGGESTION_MAX = 180;
+
+function clip(value: string, max: number): string {
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max)}…`;
+}
+
+/** Remove citation markers and fences so a suggestion cannot smuggle fake pointers. */
+export function sanitizeSuggestion(value: unknown, claim: string): string {
+  if (typeof value !== 'string') return '';
+  let text = value.trim()
+    .replace(/^```(?:json|text)?\s*/i, '')
+    .replace(/```\s*$/, '')
+    .replace(/\[E[^\]]*\]|\[\d+\]/g, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^\s*(?:建议|修改建议|改写建议|suggestion)\s*[:：]\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || normalizeText(text) === normalizeText(claim)) return '';
+  if (text.length < 4) return '';
+  if (text.length > SUGGESTION_MAX) {
+    text = text.slice(0, SUGGESTION_MAX).replace(/[，,；;：:]$/, '');
+  }
+  return text;
+}
+
+function ruleSuggestion(claim: string, verdict: string, quote: string): string {
+  const subject = clip(claim, 56);
+  const evidence = quote ? `“${clip(quote, 72)}”` : '';
+  if (verdict === 'contradict') {
+    return evidence
+      ? `现有证据与「${subject}」不一致；建议改为：${evidence}`
+      : `现有证据与「${subject}」不一致；建议暂不作定论，补充可回验证据。`;
+  }
+  if (verdict === 'qualify') {
+    return evidence
+      ? `建议收窄表述范围：${subject}；限定条件见${evidence}。`
+      : `建议收窄表述范围，注明该论断仅在证据覆盖的条件下成立。`;
+  }
+  if (verdict === 'unclear') {
+    return `证据不足，建议将「${subject}」标为待证，暂不写成定论。`;
+  }
+  return evidence
+    ? `论断可保留；建议在「${subject}」后补注可回验证据${evidence}。`
+    : `论断可保留；建议补注可回验证据片段后再定稿。`;
+}
+
+/**
+ * Build a short rewrite for an evidence card. A model suggestion is preferred,
+ * but only after sanitising; otherwise a deterministic rule-based note is used.
+ * The card's claim is stripped of trailing citation markers to become the
+ * exact replacement target in the manuscript.
+ */
+export function buildCardSuggestion(input: {
+  claim: string;
+  verdict: string;
+  quote?: string;
+  modelSuggestion?: unknown;
+}): CardSuggestion {
+  const target = input.claim.replace(/\s*(?:\[E[^\]]+\]|\[\d+\])+\s*$/, '').trim();
+  const fromModel = sanitizeSuggestion(input.modelSuggestion, target);
+  const text = fromModel || ruleSuggestion(target, input.verdict, input.quote ?? '');
+  return { text: clip(text, SUGGESTION_MAX), source: fromModel ? 'model' : 'rule', target };
+}
+
+export function renderDraft(paragraphs: ValidatedParagraph[]): string {
+  const body = paragraphs.map((p) => `${p.text}${p.markers}`).join('\n\n');
+  if (!body) return '';
+  const legend = paragraphs.flatMap((p) =>
+    p.citations.map((c, j) => {
+      const label = `[E${p.label}.${j + 1}]`;
+      const location = c.pointer.sourceKind === 'sag'
+        ? `lines ${c.pointer.lineStart}-${c.pointer.lineEnd}`
+        : `${c.pointer.page > 1 ? `p.${c.pointer.page} · ` : ''}offset ${c.pointer.offsetStart}-${c.pointer.offsetEnd}`;
+      return `${label} ${c.pointer.path} | ${location} | ${c.quote}`;
+    })
+  );
+  return `${body}\n\n---\nEvidence Cards\n${legend.join('\n')}`;
+}
+
+export interface ConflictInput {
+  id: number;
+  claim: string;
+  verdict: string;
+  quote?: string;
+  path?: string;
+  page?: number;
+  lineStart?: number;
+  lineEnd?: number;
+  reviewStatus?: string;
+  decisionId?: number | null;
+}
+
+export interface ConflictGroup {
+  key: string;
+  claim: string;
+  verdicts: string[];
+  counts: Record<string, number>;
+  cards: ConflictInput[];
+  severity: 'high' | 'medium';
+  reason: string;
+}
+
+/**
+ * Group cards by normalized claim and surface groups whose verdicts disagree.
+ * A support/contradict split is high severity; any other disagreement is medium.
+ */
+export function detectConflicts(cards: ConflictInput[], resolvedKeys?: Set<string>): ConflictGroup[] {
+  const groups = new Map<string, ConflictInput[]>();
+  for (const card of cards) {
+    const key = normalizeText(card.claim).slice(0, 300);
+    if (!key) continue;
+    const group = groups.get(key) ?? [];
+    group.push(card);
+    groups.set(key, group);
+  }
+
+  const conflicts: ConflictGroup[] = [];
+  for (const [key, group] of groups) {
+    if (resolvedKeys?.has(key)) continue;
+    const counts: Record<string, number> = {};
+    for (const card of group) counts[card.verdict] = (counts[card.verdict] ?? 0) + 1;
+    const verdicts = Object.keys(counts);
+    if (verdicts.length < 2) continue;
+    const high = Boolean(counts.support && counts.contradict);
+    conflicts.push({
+      key,
+      claim: group[0].claim,
+      verdicts,
+      counts,
+      cards: group,
+      severity: high ? 'high' : 'medium',
+      reason: high
+        ? '同一论断同时获得支持与矛盾判定，需人工复核'
+        : '同一论断存在多种判定，建议复核证据范围',
+    });
+  }
+  return conflicts.sort((a, b) => (a.severity === b.severity ? b.cards.length - a.cards.length : a.severity === 'high' ? -1 : 1));
+}
+
+const KEYWORD_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'have', 'has', 'our', 'their',
+  '证据', '写作', '研究', '文献', '本文', '我们', '可以', '进行', '通过', '需要', '一个', '没有', '这些', '那些',
+]);
+
+/** Deterministic keyword extraction for context-aware recall; no model call and no network. */
+export function extractKeywords(text: string, max = 8): string[] {
+  const cleaned = text.replace(/[#*`>\[\]{}()（）"'"'「」『』]/g, ' ');
+  const counts = new Map<string, number>();
+  const add = (term: string, weight: number): void => {
+    const value = term.trim().toLowerCase();
+    if (!value || KEYWORD_STOPWORDS.has(value)) return;
+    counts.set(value, (counts.get(value) ?? 0) + weight);
+  };
+
+  for (const token of cleaned.match(/[A-Za-z][A-Za-z0-9-]{2,}/g) ?? []) add(token, 2);
+  for (const run of cleaned.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
+    if (run.length <= 8) {
+      add(run, 3);
+      continue;
+    }
+    for (const size of [4, 3, 2]) {
+      for (let index = 0; index + size <= run.length; index += 1) {
+        add(run.slice(index, index + size), size === 4 ? 2 : 1);
+      }
+    }
+  }
+
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+  const selected: string[] = [];
+  for (const [term] of ranked) {
+    if (selected.some((current) => current.includes(term) || term.includes(current))) continue;
+    selected.push(term);
+    if (selected.length >= max) break;
+  }
+  return selected;
+}
+
+export interface BibliographyEntry {
+  key: string;
+  label: string;
+  raw: string;
+  authors?: string;
+  year?: string;
+  title?: string;
+}
+
+/** Parse the first References/Bibliography/Works Cited block into sidebar cards. */
+export function parseBibliography(text: string): BibliographyEntry[] {
+  const lines = text.split(/\r?\n/);
+  const headingIndex = lines.findIndex((line) => /^(references|bibliography|works cited|参考文献|引用文献)\b\s*[:：]?\s*$/i.test(line.trim()));
+  const candidates = headingIndex >= 0 ? lines.slice(headingIndex + 1) : lines;
+  const entries: BibliographyEntry[] = [];
+
+  const push = (key: string, raw: string, authors?: string, year?: string): void => {
+    const cleaned = raw.trim().replace(/\s+/g, ' ');
+    if (!cleaned) return;
+    entries.push({
+      key,
+      label: String(entries.length + 1),
+      raw: cleaned,
+      authors: authors?.trim() || undefined,
+      year: year || cleaned.match(/(?:19|20)\d{2}[a-z]?/)?.[0] || undefined,
+      title: cleaned.slice(0, 180),
+    });
+  };
+
+  for (const sourceLine of candidates) {
+    const line = sourceLine.trim();
+    if (!line) continue;
+    if (headingIndex >= 0 && /^#{1,6}\s/.test(line)) break;
+
+    const bibitem = line.match(/^\\bibitem\{([^}]+)\}\s*(.*)$/i);
+    if (bibitem) {
+      push(bibitem[1], bibitem[2]);
+      continue;
+    }
+    const numbered = line.match(/^\[?(\d+)[\].)、]\s*(.+)$/);
+    if (numbered) {
+      push(numbered[1], numbered[2]);
+      continue;
+    }
+    const authorYear = line.match(/^(.+?)\s*\((\d{4}[a-z]?)\)\s*(.+)$/);
+    if (authorYear) {
+      push(`R${entries.length + 1}`, `${authorYear[1]} (${authorYear[2]}) ${authorYear[3]}`, authorYear[1], authorYear[2]);
+      continue;
+    }
+    if (headingIndex >= 0 && line.length >= 4) {
+      push(`R${entries.length + 1}`, line);
+    }
+  }
+
+  return entries;
+}
+

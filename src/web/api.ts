@@ -1,0 +1,694 @@
+import express, { type Request, type Response, type NextFunction } from 'express';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import type { Store, EvidenceCardStatus, McpSource } from '../db.js';
+import type { AppConfig } from '../config.js';
+import { runtimeModelPath, saveRuntimeModel } from '../config.js';
+import { findTool } from '../tools/registry.js';
+import { checkModelConfig, probeModels } from '../model.js';
+import { checkSagAvailable } from '../sag.js';
+import { checkPdfExtractor, extractPdf } from '../pdf.js';
+import { buildDocx } from '../export.js';
+import {
+  planImport, startImportJob, getImportJob, listImportJobs, parseDocument,
+  type ImportOne, type ImportOneResult,
+} from '../importer.js';
+import { queryMcpSource } from '../mcp-bridge.js';
+
+type AsyncHandler = (req: Request, res: Response) => Promise<void>;
+
+function wrap(handler: AsyncHandler) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    handler(req, res).catch(next);
+  };
+}
+
+/** Database rows are snake_case; the UI and MCP tools use camelCase. */
+function cardView(card: EvidenceCardStatus) {
+  return {
+    id: card.id,
+    draftId: card.draft_id,
+    documentId: card.source_document_id,
+    claim: card.claim,
+    verdict: card.verdict,
+    path: card.source_path,
+    fileHash: card.source_file_hash,
+    offsetStart: card.offset_start,
+    offsetEnd: card.offset_end,
+    page: card.page,
+    sourceKind: card.source_kind,
+    tier: card.tier,
+    libraryId: card.libraryId,
+    libraryName: card.libraryName,
+    lineStart: card.line_start,
+    lineEnd: card.line_end,
+    quote: card.quote,
+    quoteExact: true,
+    confidence: card.confidence,
+    stale: card.stale,
+    staleReason: card.staleReason,
+    reviewStatus: card.review_status,
+    decisionId: card.decision_id,
+    suggestion: card.suggestion,
+    suggestionSource: card.suggestion_source,
+    suggestionTarget: card.suggestion_target,
+    suggestionStatus: card.suggestion_status,
+  };
+}
+
+function mcpSourceView(source: McpSource) {
+  return {
+    id: source.id,
+    name: source.name,
+    transport: source.transport,
+    command: source.command,
+    args: (() => { try { return JSON.parse(source.args || '[]') as string[]; } catch { return []; } })(),
+    url: source.url,
+    headers: (() => { try { return JSON.parse(source.headers || '{}') as Record<string, string>; } catch { return {}; } })(),
+    toolName: source.tool_name,
+    enabled: Boolean(source.enabled),
+    description: source.description,
+  };
+}
+
+function parseMcpBody(body: Record<string, unknown>): Omit<McpSource, 'id' | 'created_at'> {
+  const name = String(body.name ?? '').trim();
+  if (!name) throw new Error('请填写 MCP 源名称');
+  const transport = body.transport === 'http' ? 'http' : 'stdio';
+  if (transport === 'stdio' && !String(body.command ?? '').trim()) {
+    throw new Error('stdio 模式需要填写启动命令');
+  }
+  if (transport === 'http' && !String(body.url ?? '').trim()) {
+    throw new Error('HTTP 模式需要填写 URL');
+  }
+  const rawArgs = body.args;
+  const args = Array.isArray(rawArgs)
+    ? rawArgs.map(String)
+    : String(rawArgs ?? '').trim().split(/\s+/).filter(Boolean);
+  const rawHeaders = body.headers;
+  const headers = rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)
+    ? rawHeaders as Record<string, string>
+    : {};
+  return {
+    name,
+    transport,
+    command: String(body.command ?? ''),
+    args: JSON.stringify(args),
+    url: String(body.url ?? ''),
+    headers: JSON.stringify(headers),
+    tool_name: String(body.toolName ?? body.tool_name ?? ''),
+    enabled: body.enabled === false ? 0 : 1,
+    description: String(body.description ?? ''),
+  };
+}
+
+export function createWebApp(
+  store: Store,
+  config: AppConfig,
+  options: { staticDir?: string } = {}
+) {
+  const app = express();
+  app.disable('x-powered-by');
+  // Base64 file uploads expand by ~33%; batch import needs more headroom than plain JSON.
+  app.use(express.json({ limit: '96mb' }));
+
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const tool = findTool(name);
+    if (!tool) throw new Error(`Unknown tool: ${name}`);
+    const parsed = tool.schema.parse(args);
+    return tool.handler(parsed, { store, config });
+  };
+
+  const importOne: ImportOne = async (libraryId, kind, path, title, text) => {
+    if (kind === 'pdf') {
+      return await call('import_pdf', { libraryId, path, title }) as ImportOneResult;
+    }
+    return await call('import_text', {
+      libraryId, title, text: text ?? '', sourcePath: path,
+    }) as ImportOneResult;
+  };
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'evidence-writer', version: '0.3.0' });
+  });
+
+  app.get('/api/status', wrap(async (_req, res) => {
+    const model = checkModelConfig(config);
+    const probe = model.available ? await probeModels(config) : null;
+    res.json({
+      ok: true,
+      dataDir: config.dataDir,
+      model: {
+        ...model,
+        apiKeySet: Boolean(config.model.apiKey),
+        configuredInUi: existsSync(runtimeModelPath(config)),
+      },
+      modelProbe: probe,
+      sag: checkSagAvailable(config),
+      pdf: checkPdfExtractor(config),
+    });
+  }));
+
+  app.get('/api/libraries', wrap(async (_req, res) => {
+    const result = await call('list_libraries', {}) as {
+      libraries: Array<Record<string, unknown> & { id: number }>;
+      [key: string]: unknown;
+    };
+    const stats = store.getLibraryStats();
+    res.json({
+      ...result,
+      libraries: result.libraries.map((library) => {
+        const { draft_id, ...rest } = library;
+        return {
+          ...rest,
+          draftId: draft_id ?? null,
+          documentCount: stats[library.id]?.documents ?? 0,
+          passageCount: stats[library.id]?.passages ?? 0,
+        };
+      }),
+    });
+  }));
+
+  app.post('/api/libraries', wrap(async (req, res) => {
+    res.json(await call('create_library', req.body ?? {}));
+  }));
+
+  app.patch('/api/libraries/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const name = String(req.body?.name ?? '').trim();
+    const description = String(req.body?.description ?? '').trim();
+    if (!name) {
+      res.status(400).json({ ok: false, error: '库名不能为空' });
+      return;
+    }
+    const library = store.updateLibrary(id, name, description);
+    if (!library) {
+      res.status(404).json({ ok: false, error: `Library ${id} not found` });
+      return;
+    }
+    res.json({ ok: true, library });
+  }));
+
+  app.delete('/api/libraries/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!store.deleteLibrary(id)) {
+      res.status(404).json({ ok: false, error: `Library ${id} not found` });
+      return;
+    }
+    res.json({ ok: true });
+  }));
+
+  /** Each draft gets exactly one project-scoped library, created lazily. */
+  app.get('/api/libraries/project', wrap(async (req, res) => {
+    const draftId = Number(req.query.draftId);
+    if (!Number.isInteger(draftId) || !store.getDraft(draftId)) {
+      res.status(400).json({ ok: false, error: '需要有效的 draftId' });
+      return;
+    }
+    res.json({ ok: true, library: store.ensureProjectLibrary(draftId) });
+  }));
+
+  app.get('/api/mcp-sources', wrap(async (_req, res) => {
+    res.json({ ok: true, sources: store.listMcpSources().map(mcpSourceView) });
+  }));
+
+  app.post('/api/mcp-sources', wrap(async (req, res) => {
+    const source = store.addMcpSource(parseMcpBody(req.body ?? {}));
+    res.json({ ok: true, source: mcpSourceView(source) });
+  }));
+
+  app.post('/api/mcp-sources/test', wrap(async (req, res) => {
+    const candidate = parseMcpBody(req.body ?? {});
+    const source: McpSource = { ...candidate, id: Number(req.body?.id ?? 0), created_at: '' };
+    const query = String(req.body?.query ?? 'evidence');
+    const hits = await queryMcpSource(source, query, Number(req.body?.limit ?? 3), 8000);
+    res.json({ ok: true, hits });
+  }));
+
+  app.post('/api/mcp-sources/:id/toggle', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!store.setMcpSourceEnabled(id, req.body?.enabled !== false)) {
+      res.status(404).json({ ok: false, error: `MCP source ${id} not found` });
+      return;
+    }
+    res.json({ ok: true, source: mcpSourceView(store.getMcpSource(id)!) });
+  }));
+
+  app.delete('/api/mcp-sources/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!store.removeMcpSource(id)) {
+      res.status(404).json({ ok: false, error: `MCP source ${id} not found` });
+      return;
+    }
+    res.json({ ok: true });
+  }));
+
+  app.post('/api/import/text', wrap(async (req, res) => {
+    res.json(await call('import_text', req.body ?? {}));
+  }));
+
+  app.post('/api/import/pdf', wrap(async (req, res) => {
+    const body = req.body ?? {};
+    if (typeof body.path === 'string' && !existsSync(body.path)) {
+      res.status(400).json({ ok: false, error: `File not found: ${body.path}` });
+      return;
+    }
+    res.json(await call('import_pdf', body));
+  }));
+
+  /** Browser-side file picker: uploaded copies are kept under dataDir/imports for repeat imports. */
+  const saveUploadedFiles = (rawFiles: unknown): { directory: string; paths: string[] } => {
+    const files = Array.isArray(rawFiles) ? rawFiles : [];
+    if (files.length === 0) throw new Error('没有上传文件');
+    if (files.length > 500) throw new Error('单次最多上传 500 个文件');
+    const directory = join(
+      config.dataDir, 'imports',
+      `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(4).toString('hex')}`
+    );
+    mkdirSync(directory, { recursive: true });
+    const paths: string[] = [];
+    let total = 0;
+    for (const file of files) {
+      const rawName = String((file as { name?: unknown } | null)?.name ?? '');
+      const name = basename(rawName).replace(/[^a-zA-Z0-9._\- \u4e00-\u9fa5]/g, '_');
+      if (!name || name === '.' || name === '..') continue;
+      const data = String((file as { dataBase64?: unknown } | null)?.dataBase64 ?? '');
+      const buffer = Buffer.from(data, 'base64');
+      if (buffer.length === 0 || buffer.length > 60 * 1024 * 1024) {
+        throw new Error(`文件 ${name} 为空或超过 60 MB`);
+      }
+      total += buffer.length;
+      if (total > 80 * 1024 * 1024) throw new Error('单次上传总量超过 80 MB');
+      const path = join(directory, name);
+      writeFileSync(path, buffer);
+      paths.push(path);
+    }
+    if (paths.length === 0) throw new Error('上传文件名均无效');
+    return { directory, paths };
+  };
+
+  app.post('/api/import/upload', wrap(async (req, res) => {
+    const saved = saveUploadedFiles(req.body?.files);
+    res.json({ ok: true, ...saved });
+  }));
+
+  app.post('/api/import/scan', wrap(async (req, res) => {
+    const raw = req.body?.paths;
+    const paths = (Array.isArray(raw) ? raw : String(raw ?? '').split(/[\r\n,]+/))
+      .map((path: unknown) => String(path).trim()).filter(Boolean);
+    const files = planImport(paths, req.body?.recursive !== false);
+    res.json({
+      ok: true,
+      files,
+      supported: files.filter((file) => file.type !== 'unsupported' && file.type !== 'missing' && !file.reason).length,
+    });
+  }));
+
+  app.post('/api/import/batch', wrap(async (req, res) => {
+    const body = req.body ?? {};
+    const mode: 'evidence' | 'draft' = body.mode === 'draft' ? 'draft' : 'evidence';
+    const raw = body.paths;
+    const paths = (Array.isArray(raw) ? raw : String(raw ?? '').split(/[\r\n,]+/))
+      .map((path: unknown) => String(path).trim()).filter(Boolean);
+    if (paths.length === 0) {
+      res.status(400).json({ ok: false, error: '请先选择文件或输入路径' });
+      return;
+    }
+    const libraries = store.listLibraries();
+    const libraryId = Number(body.libraryId ?? libraries[0]?.id ?? 0);
+    if ((mode === 'evidence' || body.alsoImport === true) && !store.getLibrary(libraryId)) {
+      res.status(400).json({ ok: false, error: '证据库不存在，请先创建证据库' });
+      return;
+    }
+    const job = startImportJob({
+      paths,
+      mode,
+      recursive: body.recursive !== false,
+      alsoImport: body.alsoImport === true,
+      libraryId: store.getLibrary(libraryId) ? libraryId : undefined,
+      store, config, importOne,
+    });
+    res.json({ ok: true, jobId: job.id, total: job.total });
+  }));
+
+  app.get('/api/import/jobs', wrap(async (_req, res) => {
+    res.json({ ok: true, jobs: listImportJobs() });
+  }));
+
+  app.get('/api/import/jobs/:id', wrap(async (req, res) => {
+    const job = getImportJob(String(req.params.id));
+    if (!job) {
+      res.status(404).json({ ok: false, error: `Import job ${req.params.id} not found` });
+      return;
+    }
+    res.json({ ok: true, job });
+  }));
+
+  app.get('/api/search', wrap(async (req, res) => {
+    const q = String(req.query.q ?? '');
+    const source = String(req.query.source ?? 'both');
+    const limit = Number(req.query.limit ?? 10);
+    res.json(await call('search_evidence', { query: q, source, limit }));
+  }));
+
+  app.get('/api/search/tiered', wrap(async (req, res) => {
+    const args: Record<string, unknown> = {
+      query: String(req.query.q ?? ''),
+      limit: Number(req.query.limit ?? 8),
+    };
+    if (req.query.draftId) args.draftId = Number(req.query.draftId);
+    if (req.query.includeSag !== undefined) args.includeSag = req.query.includeSag !== 'false';
+    if (req.query.tiers) {
+      const tiers = String(req.query.tiers).split(',').map((value) => value.trim())
+        .filter((value): value is 'project' | 'general' | 'mcp' | 'sag' =>
+          value === 'project' || value === 'general' || value === 'mcp' || value === 'sag');
+      if (tiers.length > 0) args.tiers = tiers;
+    }
+    res.json(await call('search_tiered', args));
+  }));
+
+  app.get('/api/passage/:id', wrap(async (req, res) => {
+    res.json(await call('read_passage', {
+      passageId: Number(req.params.id),
+      contextChars: Number(req.query.context ?? 800),
+    }));
+  }));
+
+  app.post('/api/verify', wrap(async (req, res) => {
+    res.json(await call('verify_claim', req.body ?? {}));
+  }));
+
+  app.post('/api/draft', wrap(async (req, res) => {
+    res.json(await call('draft_with_evidence', req.body ?? {}));
+  }));
+
+  app.post('/api/verify-document', wrap(async (req, res) => {
+    res.json(await call('verify_document', req.body ?? {}));
+  }));
+
+  app.get('/api/conflicts', wrap(async (req, res) => {
+    const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
+    res.json(await call('detect_conflicts', draftId ? { draftId } : {}));
+  }));
+
+  app.post('/api/conflicts/resolve', wrap(async (req, res) => {
+    res.json(await call('resolve_conflict', req.body ?? {}));
+  }));
+
+  app.post('/api/conflicts/reopen', wrap(async (req, res) => {
+    res.json(await call('reopen_conflict', req.body ?? {}));
+  }));
+
+  app.get('/api/citations', wrap(async (req, res) => {
+    const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
+    res.json(await call('check_citations', draftId ? { draftId } : {}));
+  }));
+
+  app.post('/api/recall', wrap(async (req, res) => {
+    res.json(await call('suggest_evidence', req.body ?? {}));
+  }));
+
+  app.post('/api/ask', wrap(async (req, res) => {
+    res.json(await call('ask_with_context', req.body ?? {}));
+  }));
+
+  app.post('/api/polish', wrap(async (req, res) => {
+    res.json(await call('polish_with_evidence', req.body ?? {}));
+  }));
+
+  app.post('/api/autocomplete', wrap(async (req, res) => {
+    res.json(await call('autocomplete', req.body ?? {}));
+  }));
+
+  app.post('/api/continue', wrap(async (req, res) => {
+    res.json(await call('continue_writing', req.body ?? {}));
+  }));
+
+  app.post('/api/references', wrap(async (req, res) => {
+    res.json(await call('parse_references', req.body ?? {}));
+  }));
+
+  app.get('/api/usage', wrap(async (req, res) => {
+    res.json(await call('get_usage', req.query.since ? { since: String(req.query.since) } : {}));
+  }));
+
+  app.get('/api/cache', wrap(async (_req, res) => {
+    res.json({ ok: true, cache: store.verificationCacheStats() });
+  }));
+
+  app.delete('/api/cache', wrap(async (req, res) => {
+    const tool = req.query.tool ? String(req.query.tool) : undefined;
+    res.json({ ok: true, cleared: store.clearVerificationCache(tool) });
+  }));
+
+  app.get('/api/drafts', wrap(async (_req, res) => {
+    res.json({ ok: true, drafts: store.listDrafts() });
+  }));
+
+  app.post('/api/drafts', wrap(async (req, res) => {
+    const draft = store.createDraft(
+      String(req.body?.title ?? '未命名草稿'),
+      String(req.body?.content ?? '')
+    );
+    res.json({ ok: true, draft });
+  }));
+
+  app.get('/api/drafts/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const draft = store.getDraft(id);
+    if (!draft) {
+      res.status(404).json({ ok: false, error: `Draft ${id} not found` });
+      return;
+    }
+    res.json({ ok: true, draft, cards: store.listEvidenceCardsWithStatus(id).map(cardView) });
+  }));
+
+  app.put('/api/drafts/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const draft = store.updateDraft(id, String(req.body.content ?? ''), req.body.title);
+    if (!draft) {
+      res.status(404).json({ ok: false, error: `Draft ${id} not found` });
+      return;
+    }
+    res.json({ ok: true, draft });
+  }));
+
+  /** Projects are editable drafts; each one owns exactly one project-scoped evidence library. */
+  app.get('/api/projects', wrap(async (_req, res) => {
+    res.json({ ok: true, projects: store.listProjects() });
+  }));
+
+  app.post('/api/projects', wrap(async (req, res) => {
+    const title = String(req.body?.title ?? '').trim() || '未命名项目';
+    const draft = store.createDraft(title, String(req.body?.content ?? ''));
+    const project = store.getProject(draft.id)!;
+    res.json({ ok: true, project });
+  }));
+
+  /** Uploaded documents become projects, with the source indexed into their bound library. */
+  app.post('/api/projects/import', wrap(async (req, res) => {
+    const saved = saveUploadedFiles(req.body?.files);
+    const indexSource = req.body?.indexSource !== false;
+    const items: Array<Record<string, unknown>> = [];
+    for (const path of saved.paths) {
+      try {
+        const parsed = await parseDocument(config, path);
+        const draft = store.createDraft(parsed.title, parsed.bodyHtml);
+        const library = store.ensureProjectLibrary(draft.id);
+        let indexed = false;
+        let warning = '';
+        if (indexSource) {
+          try {
+            await importOne(
+              library.id,
+              parsed.kind === 'pdf' ? 'pdf' : 'text',
+              parsed.path,
+              parsed.title,
+              parsed.text,
+            );
+            indexed = true;
+          } catch (error) {
+            warning = `已创建项目，但原文索引失败：${error instanceof Error ? error.message : String(error)}`;
+          }
+        }
+        items.push({ ok: true, project: store.getProject(draft.id)!, indexed, warning });
+      } catch (error) {
+        items.push({ ok: false, name: path.split(/[\\/]/).pop() ?? path, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    res.json({
+      ok: items.some((item) => item.ok),
+      directory: saved.directory,
+      items,
+      created: items.filter((item) => item.ok).length,
+    });
+  }));
+
+  app.get('/api/projects/:id', wrap(async (req, res) => {
+    const project = store.getProject(Number(req.params.id));
+    if (!project) {
+      res.status(404).json({ ok: false, error: `Project ${req.params.id} not found` });
+      return;
+    }
+    res.json({ ok: true, project });
+  }));
+
+  app.patch('/api/projects/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const title = String(req.body?.title ?? '').trim();
+    if (!title) {
+      res.status(400).json({ ok: false, error: '项目名不能为空' });
+      return;
+    }
+    const draft = store.getDraft(id);
+    if (!draft) {
+      res.status(404).json({ ok: false, error: `Project ${id} not found` });
+      return;
+    }
+    store.updateDraft(id, draft.content, title);
+    res.json({ ok: true, project: store.getProject(id)! });
+  }));
+
+  app.delete('/api/projects/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!store.deleteDraft(id)) {
+      res.status(404).json({ ok: false, error: `Project ${id} not found` });
+      return;
+    }
+    res.json({ ok: true });
+  }));
+
+  app.get('/api/cards', wrap(async (req, res) => {
+    const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
+    res.json({ ok: true, cards: store.listEvidenceCardsWithStatus(draftId).map(cardView) });
+  }));
+
+  app.post('/api/cards/:id/suggestion', wrap(async (req, res) => {
+    const cardId = Number(req.params.id);
+    const status = String(req.body?.status ?? '');
+    const card = store.getEvidenceCard(cardId);
+    if (!card) {
+      res.status(404).json({ ok: false, error: `Evidence card ${req.params.id} not found` });
+      return;
+    }
+    if (status !== 'accepted' && status !== 'dismissed' && status !== 'pending') {
+      res.status(400).json({ ok: false, error: 'status must be accepted, dismissed or pending' });
+      return;
+    }
+    const updated = store.setSuggestionStatus(cardId, status);
+    const withStatus = updated
+      ? store.listEvidenceCardsWithStatus().find((item) => item.id === cardId)
+      : undefined;
+    res.json({ ok: true, card: withStatus ? cardView(withStatus) : null });
+  }));
+
+  app.post('/api/export/docx', wrap(async (req, res) => {
+    const draftId = Number(req.body?.draftId);
+    const draft = Number.isInteger(draftId) ? store.getDraft(draftId) : undefined;
+    if (!draft) {
+      res.status(404).json({ ok: false, error: `Draft ${req.body?.draftId ?? ''} not found` });
+      return;
+    }
+    const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
+      includeEvidence: req.body?.includeEvidence !== false,
+      title: typeof req.body?.title === 'string' ? req.body.title : draft.title,
+    });
+    const filename = encodeURIComponent(`${draft.title || 'draft'}.docx`);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${filename}`);
+    res.send(buffer);
+  }));
+
+  app.get('/api/model', wrap(async (_req, res) => {
+    const status = checkModelConfig(config);
+    const probe = status.available ? await probeModels(config) : null;
+    res.json({
+      ok: true,
+      baseUrl: status.endpoint,
+      model: status.model,
+      apiKeySet: Boolean(config.model.apiKey),
+      configuredInUi: existsSync(runtimeModelPath(config)),
+      probe,
+    });
+  }));
+
+  app.put('/api/model', wrap(async (req, res) => {
+    const patch: Partial<AppConfig['model']> = {};
+    for (const key of ['baseUrl', 'apiKey', 'model', 'timeoutMs', 'maxRetries'] as const) {
+      if (req.body?.[key] !== undefined) {
+        (patch as Record<string, unknown>)[key] = req.body[key];
+      }
+    }
+    const model = saveRuntimeModel(config, patch);
+    res.json({
+      ok: true,
+      baseUrl: model.baseUrl,
+      model: model.model,
+      apiKeySet: Boolean(model.apiKey),
+      message: 'Saved. Restart is not required.',
+    });
+  }));
+
+  app.get('/api/pdf/:docId', wrap(async (req, res) => {
+    const doc = store.getDocument(Number(req.params.docId));
+    if (!doc) {
+      res.status(404).json({ ok: false, error: 'Document not found' });
+      return;
+    }
+    if (!existsSync(doc.path)) {
+      res.status(404).json({ ok: false, error: `PDF no longer exists: ${doc.path}` });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(doc.title)}.pdf"`);
+    res.sendFile(doc.path);
+  }));
+
+  app.get('/api/pdf-map/:docId', wrap(async (req, res) => {
+    const doc = store.getDocument(Number(req.params.docId));
+    if (!doc) {
+      res.status(404).json({ ok: false, error: 'Document not found' });
+      return;
+    }
+    if (!existsSync(doc.path)) {
+      res.status(404).json({ ok: false, error: `PDF no longer exists: ${doc.path}` });
+      return;
+    }
+    const extraction = await extractPdf(config, doc.path);
+    if (!extraction.ok) {
+      res.status(400).json({ ok: false, error: extraction.error ?? 'PDF extraction failed' });
+      return;
+    }
+    let running = 0;
+    const pages = extraction.pages.map((page) => {
+      const entry = {
+        page: page.page,
+        offsetStart: running,
+        offsetEnd: running + page.text.length,
+        text: page.text,
+        blocks: page.blocks ?? [],
+      };
+      running += page.text.length + 1;
+      return entry;
+    });
+    res.json({ ok: true, docId: doc.id, pageCount: extraction.pageCount, pages });
+  }));
+
+  if (options.staticDir) {
+    app.use(express.static(options.staticDir));
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.includes('.')) {
+        res.sendFile(join(options.staticDir!, 'index.html'));
+        return;
+      }
+      next();
+    });
+  }
+
+  app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
+    res.status(400).json({ ok: false, error: error.message });
+  });
+
+  return app;
+}

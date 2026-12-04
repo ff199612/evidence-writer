@@ -1,0 +1,64 @@
+/**
+ * Minimal OpenAI-compatible mock for local UI development.
+ * Run: npx tsx scripts/mock-model-server.ts [port]
+ * It echoes a real passageId and quote from the supplied evidence block so
+ * server-side citation validation passes without any network model.
+ */
+import { createServer } from 'node:http';
+
+const port = Number(process.argv[2] ?? 5199);
+
+function firstMatch(content: string, pattern: RegExp): string {
+  return content.match(pattern)?.[1] ?? '';
+}
+
+const server = createServer((req, res) => {
+  let raw = '';
+  req.on('data', (chunk) => { raw += String(chunk); });
+  req.on('end', () => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url?.endsWith('/models')) {
+      res.end(JSON.stringify({ data: [{ id: 'mock-model' }] }));
+      return;
+    }
+    let body: Record<string, any> = {};
+    try { body = raw ? JSON.parse(raw) : {}; } catch { /* ignore */ }
+    const messages = (body.messages ?? []) as Array<{ role: string; content: string }>;
+    const system = messages.find((message) => message.role === 'system')?.content ?? '';
+    const user = messages.find((message) => message.role === 'user')?.content ?? '';
+    const passageId = Number(firstMatch(user, /passageId:\s*(\d+)/) || 1);
+    const quote = firstMatch(user, /text:\n([^\n]+)/).slice(0, 24);
+    const isVerifier = system.includes('evidence verifier');
+    const payload = isVerifier
+      ? {
+          model: 'mock-model',
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                verdict: 'support',
+                reason: 'mock：原文支持该论断',
+                confidence: 0.82,
+                evidence: [{ passageId, quote }],
+              }),
+            },
+          }],
+        }
+      : {
+          model: 'mock-model',
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                paragraphs: [{ text: '证据写作应当可回溯到原文。', evidence: [{ passageId, quote }] }],
+              }),
+            },
+          }],
+        };
+    res.end(JSON.stringify(payload));
+  });
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(`mock model ready: http://127.0.0.1:${port}/v1`);
+});

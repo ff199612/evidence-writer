@@ -1,0 +1,959 @@
+import Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import type { AppConfig } from './config.js';
+import type { EvidencePointer } from './evidence.js';
+
+/** Project libraries are scoped to one draft; general libraries are visible everywhere. */
+export type LibraryScope = 'project' | 'general' | 'mcp';
+
+export interface Library {
+  id: number;
+  name: string;
+  description: string;
+  scope: LibraryScope;
+  draft_id: number | null;
+  created_at: string;
+}
+
+export interface LibraryStats {
+  documents: number;
+  passages: number;
+}
+
+/** An external MCP knowledge base, queried live rather than copied into the local FTS index. */
+export interface McpSource {
+  id: number;
+  name: string;
+  transport: 'stdio' | 'http';
+  command: string;
+  args: string;
+  url: string;
+  headers: string;
+  tool_name: string;
+  enabled: number;
+  description: string;
+  created_at: string;
+}
+
+export interface Document {
+  id: number;
+  library_id: number;
+  path: string;
+  title: string;
+  file_hash: string;
+  char_count: number;
+  indexed_at: string;
+}
+
+export interface Passage {
+  id: number;
+  document_id: number;
+  chunk_index: number;
+  offset_start: number;
+  offset_end: number;
+  text: string;
+  heading: string;
+  page: number;
+}
+
+export interface Draft {
+  id: number;
+  title: string;
+  content: string;
+  updated_at: string;
+}
+
+/** A project is an editable draft plus exactly one bound project-scoped library. */
+export interface ProjectView extends Draft {
+  libraryId: number;
+  libraryName: string;
+  documentCount: number;
+  passageCount: number;
+}
+
+export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
+
+/** SAG snippets live in their own table; their public passage IDs start here so they never collide with local passages. */
+export const SAG_ID_BASE = 1_000_000_000;
+
+export interface SagSnippet {
+  id: number;
+  source_path: string;
+  heading: string;
+  start_line: number;
+  end_line: number;
+  text: string;
+  file_hash: string;
+  created_at: string;
+}
+
+export interface EvidenceCard {
+  id: number;
+  draft_id: number | null;
+  claim: string;
+  verdict: Verdict;
+  source_document_id: number | null;
+  source_path: string;
+  source_file_hash: string;
+  offset_start: number;
+  offset_end: number;
+  page: number;
+  line_start: number;
+  line_end: number;
+  quote: string;
+  confidence: number;
+  created_at: string;
+  source_kind: 'local' | 'sag';
+  review_status: ReviewStatus;
+  decision_id: number | null;
+  suggestion: string;
+  suggestion_source: SuggestionSource;
+  suggestion_target: string;
+  suggestion_status: SuggestionStatus;
+}
+
+export type SuggestionSource = '' | 'model' | 'rule';
+export type SuggestionStatus = 'pending' | 'accepted' | 'dismissed';
+
+export interface EvidenceCardStatus extends EvidenceCard {
+  stale: boolean;
+  staleReason: string;
+  tier: 'project' | 'general' | 'sag';
+  libraryId: number | null;
+  libraryName: string;
+}
+
+/** Review state written back by manual conflict decisions. */
+export type ReviewStatus = 'pending' | 'accepted' | 'superseded' | 'reviewed';
+
+export type ConflictAction = 'accept_support' | 'accept_contradict' | 'accept_qualify' | 'keep_both' | 'dismiss';
+
+export interface ConflictDecision {
+  id: number;
+  draft_id: number;
+  claim_key: string;
+  claim: string;
+  action: ConflictAction;
+  note: string;
+  card_ids: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UsageEvent {
+  id: number;
+  draft_id: number | null;
+  tool: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  created_at: string;
+}
+
+export interface UsageBucket {
+  name: string;
+  calls: number;
+  totalTokens: number;
+}
+
+export interface UsageSummary {
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  byTool: UsageBucket[];
+  byModel: UsageBucket[];
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS libraries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT 'general' CHECK(scope IN ('project','general','mcp')),
+  draft_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  file_hash TEXT NOT NULL,
+  char_count INTEGER NOT NULL DEFAULT 0,
+  indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(library_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS passages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL,
+  offset_start INTEGER NOT NULL,
+  offset_end INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  heading TEXT NOT NULL DEFAULT '',
+  page INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(document_id, chunk_index)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
+  text,
+  heading,
+  content='passages',
+  content_rowid='id',
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS passages_ai AFTER INSERT ON passages BEGIN
+  INSERT INTO passages_fts(rowid, text, heading) VALUES (new.id, new.text, new.heading);
+END;
+CREATE TRIGGER IF NOT EXISTS passages_ad AFTER DELETE ON passages BEGIN
+  INSERT INTO passages_fts(passages_fts, rowid, text, heading) VALUES('delete', old.id, old.text, old.heading);
+END;
+CREATE TRIGGER IF NOT EXISTS passages_au AFTER UPDATE ON passages BEGIN
+  INSERT INTO passages_fts(passages_fts, rowid, text, heading) VALUES('delete', old.id, old.text, old.heading);
+  INSERT INTO passages_fts(rowid, text, heading) VALUES (new.id, new.text, new.heading);
+END;
+
+CREATE TABLE IF NOT EXISTS sag_snippets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_path TEXT NOT NULL,
+  heading TEXT NOT NULL DEFAULT '',
+  start_line INTEGER NOT NULL DEFAULT 1,
+  end_line INTEGER NOT NULL DEFAULT 1,
+  text TEXT NOT NULL,
+  file_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(source_path, start_line, end_line, file_hash)
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL DEFAULT 'Untitled',
+  content TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS evidence_cards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  draft_id INTEGER REFERENCES drafts(id) ON DELETE CASCADE,
+  claim TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK(verdict IN ('support','contradict','qualify','unclear')),
+  source_document_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+  source_path TEXT NOT NULL,
+  source_file_hash TEXT NOT NULL,
+  offset_start INTEGER NOT NULL,
+  offset_end INTEGER NOT NULL,
+  page INTEGER NOT NULL DEFAULT 1,
+  line_start INTEGER NOT NULL DEFAULT 0,
+  line_end INTEGER NOT NULL DEFAULT 0,
+  quote TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 0,
+  source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag')),
+  review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
+  decision_id INTEGER,
+  suggestion TEXT NOT NULL DEFAULT '',
+  suggestion_source TEXT NOT NULL DEFAULT '' CHECK(suggestion_source IN ('','model','rule')),
+  suggestion_target TEXT NOT NULL DEFAULT '',
+  suggestion_status TEXT NOT NULL DEFAULT 'pending' CHECK(suggestion_status IN ('pending','accepted','dismissed')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS conflict_decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+  claim_key TEXT NOT NULL,
+  claim TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(action IN ('accept_support','accept_contradict','accept_qualify','keep_both','dismiss')),
+  note TEXT NOT NULL DEFAULT '',
+  card_ids TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(draft_id, claim_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_draft ON conflict_decisions(draft_id);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  draft_id INTEGER REFERENCES drafts(id) ON DELETE SET NULL,
+  tool TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS mcp_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  transport TEXT NOT NULL DEFAULT 'stdio' CHECK(transport IN ('stdio','http')),
+  command TEXT NOT NULL DEFAULT '',
+  args TEXT NOT NULL DEFAULT '[]',
+  url TEXT NOT NULL DEFAULT '',
+  headers TEXT NOT NULL DEFAULT '{}',
+  tool_name TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+/** Persistent verification cache. Key includes text + passage fingerprints + model fingerprint. */
+CREATE TABLE IF NOT EXISTS verification_cache (
+  cache_key TEXT PRIMARY KEY,
+  tool TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_used_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_documents_library ON documents(library_id);
+CREATE INDEX IF NOT EXISTS idx_passages_document ON passages(document_id);
+CREATE INDEX IF NOT EXISTS idx_cards_draft ON evidence_cards(draft_id);
+CREATE INDEX IF NOT EXISTS idx_usage_created_at ON usage_events(created_at);
+`;
+
+export function fileHash(content: string | Buffer): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+export class Store {
+  readonly db: Database.Database;
+
+  constructor(config: AppConfig) {
+    this.db = new Database(config.dbPath);
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('foreign_keys = ON');
+    this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  private migrate(): void {
+    const libraryColumns = this.db.prepare('PRAGMA table_info(libraries)').all() as Array<{ name: string }>;
+    if (!libraryColumns.some((c) => c.name === 'scope')) {
+      this.db.exec("ALTER TABLE libraries ADD COLUMN scope TEXT NOT NULL DEFAULT 'general'");
+    }
+    if (!libraryColumns.some((c) => c.name === 'draft_id')) {
+      this.db.exec('ALTER TABLE libraries ADD COLUMN draft_id INTEGER');
+    }
+    const columns = this.db.prepare('PRAGMA table_info(passages)').all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === 'page')) {
+      this.db.exec('ALTER TABLE passages ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
+    }
+    const cardColumns = this.db.prepare('PRAGMA table_info(evidence_cards)').all() as Array<{ name: string }>;
+    if (!cardColumns.some((c) => c.name === 'page')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!cardColumns.some((c) => c.name === 'line_start')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN line_start INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cardColumns.some((c) => c.name === 'line_end')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN line_end INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cardColumns.some((c) => c.name === 'review_status')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending'");
+    }
+    if (!cardColumns.some((c) => c.name === 'decision_id')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN decision_id INTEGER');
+    }
+    if (!cardColumns.some((c) => c.name === 'suggestion')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN suggestion TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cardColumns.some((c) => c.name === 'suggestion_source')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN suggestion_source TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cardColumns.some((c) => c.name === 'suggestion_target')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN suggestion_target TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cardColumns.some((c) => c.name === 'suggestion_status')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN suggestion_status TEXT NOT NULL DEFAULT 'pending'");
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  createLibrary(
+    name: string,
+    description = '',
+    scope: LibraryScope = 'general',
+    draftId: number | null = null,
+  ): Library {
+    const info = this.db
+      .prepare('INSERT INTO libraries (name, description, scope, draft_id) VALUES (?,?,?,?)')
+      .run(name, description, scope, draftId);
+    return this.getLibrary(Number(info.lastInsertRowid))!;
+  }
+
+  getLibrary(id: number): Library | undefined {
+    return this.db.prepare('SELECT * FROM libraries WHERE id = ?').get(id) as Library | undefined;
+  }
+
+  listLibraries(scope?: LibraryScope): Library[] {
+    return (scope
+      ? this.db.prepare('SELECT * FROM libraries WHERE scope = ? ORDER BY id').all(scope)
+      : this.db.prepare('SELECT * FROM libraries ORDER BY id').all()) as Library[];
+  }
+
+  /** Cheap counts for the library manager; avoids loading passage bodies into the UI. */
+  getLibraryStats(): Record<number, LibraryStats> {
+    const stats: Record<number, LibraryStats> = {};
+    for (const library of this.listLibraries()) stats[library.id] = { documents: 0, passages: 0 };
+    const documents = this.db
+      .prepare('SELECT library_id, COUNT(*) AS n FROM documents GROUP BY library_id')
+      .all() as Array<{ library_id: number; n: number }>;
+    for (const row of documents) {
+      if (stats[row.library_id]) stats[row.library_id].documents = row.n;
+    }
+    const passages = this.db
+      .prepare(`SELECT d.library_id, COUNT(*) AS n FROM passages p
+                JOIN documents d ON d.id = p.document_id GROUP BY d.library_id`)
+      .all() as Array<{ library_id: number; n: number }>;
+    for (const row of passages) {
+      if (stats[row.library_id]) stats[row.library_id].passages = row.n;
+    }
+    return stats;
+  }
+
+  updateLibrary(id: number, name: string, description: string): Library | undefined {
+    const info = this.db
+      .prepare('UPDATE libraries SET name = ?, description = ? WHERE id = ?')
+      .run(name, description, id);
+    return info.changes > 0 ? this.getLibrary(id) : undefined;
+  }
+
+  /** Cascading foreign keys remove documents, passages and FTS rows with the library. */
+  deleteLibrary(id: number): boolean {
+    return this.db.prepare('DELETE FROM libraries WHERE id = ?').run(id).changes > 0;
+  }
+
+  private projectLibraryName(draftId: number, title: string): string {
+    const base = `项目库 #${draftId}${title ? ` · ${title.slice(0, 40)}` : ''}`;
+    let name = base;
+    let suffix = 2;
+    while (this.db.prepare(
+      'SELECT 1 FROM libraries WHERE name = ? AND (draft_id IS NULL OR draft_id <> ?)'
+    ).get(name, draftId)) {
+      name = `${base} (${suffix++})`;
+    }
+    return name;
+  }
+
+  /** One library per draft, created on first use so older drafts work without migration. */
+  ensureProjectLibrary(draftId: number): Library {
+    const existing = this.db.prepare(
+      "SELECT * FROM libraries WHERE scope = 'project' AND draft_id = ?"
+    ).get(draftId) as Library | undefined;
+    if (existing) return existing;
+    const draft = this.getDraft(draftId);
+    return this.createLibrary(
+      this.projectLibraryName(draftId, draft?.title ?? ''),
+      '仅对当前项目可见的项目级参考文件',
+      'project',
+      draftId,
+    );
+  }
+
+  /** Keep the bound library label in sync when a project is renamed. */
+  syncProjectLibraryName(draftId: number, title: string): void {
+    const library = this.getProjectLibrary(draftId);
+    if (!library) return;
+    const name = this.projectLibraryName(draftId, title);
+    if (name !== library.name) {
+      this.db.prepare('UPDATE libraries SET name = ? WHERE id = ?').run(name, library.id);
+    }
+  }
+
+  getProjectLibrary(draftId: number): Library | undefined {
+    return this.db.prepare(
+      "SELECT * FROM libraries WHERE scope = 'project' AND draft_id = ?"
+    ).get(draftId) as Library | undefined;
+  }
+
+  listMcpSources(enabledOnly = false): McpSource[] {
+    return (enabledOnly
+      ? this.db.prepare('SELECT * FROM mcp_sources WHERE enabled = 1 ORDER BY id').all()
+      : this.db.prepare('SELECT * FROM mcp_sources ORDER BY id').all()) as McpSource[];
+  }
+
+  getMcpSource(id: number): McpSource | undefined {
+    return this.db.prepare('SELECT * FROM mcp_sources WHERE id = ?').get(id) as McpSource | undefined;
+  }
+
+  addMcpSource(source: Omit<McpSource, 'id' | 'created_at' | 'enabled'> & { enabled?: number }): McpSource {
+    const info = this.db.prepare(`
+      INSERT INTO mcp_sources (name, transport, command, args, url, headers, tool_name, enabled, description)
+      VALUES (?,?,?,?,?,?,?,?,?)
+    `).run(
+      source.name, source.transport, source.command, source.args, source.url,
+      source.headers, source.tool_name, source.enabled ?? 1, source.description
+    );
+    return this.getMcpSource(Number(info.lastInsertRowid))!;
+  }
+
+  removeMcpSource(id: number): boolean {
+    return this.db.prepare('DELETE FROM mcp_sources WHERE id = ?').run(id).changes > 0;
+  }
+
+  setMcpSourceEnabled(id: number, enabled: boolean): boolean {
+    return this.db.prepare('UPDATE mcp_sources SET enabled = ? WHERE id = ?')
+      .run(enabled ? 1 : 0, id).changes > 0;
+  }
+
+  upsertDocument(libraryId: number, path: string, title: string, content: string): Document {
+    const hash = fileHash(content);
+    const existing = this.db
+      .prepare('SELECT * FROM documents WHERE library_id = ? AND path = ?')
+      .get(libraryId, path) as Document | undefined;
+
+    if (existing && existing.file_hash === hash) return existing;
+
+    const tx = this.db.transaction(() => {
+      if (existing) {
+        this.db.prepare('DELETE FROM passages WHERE document_id = ?').run(existing.id);
+        this.db
+          .prepare('UPDATE documents SET title=?, file_hash=?, char_count=?, indexed_at=datetime(\'now\') WHERE id=?')
+          .run(title, hash, content.length, existing.id);
+        return existing.id;
+      }
+      const info = this.db
+        .prepare('INSERT INTO documents (library_id, path, title, file_hash, char_count) VALUES (?,?,?,?,?)')
+        .run(libraryId, path, title, hash, content.length);
+      return Number(info.lastInsertRowid);
+    });
+
+    const docId = tx();
+    return this.getDocument(docId)!;
+  }
+
+  getDocument(id: number): Document | undefined {
+    return this.db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as Document | undefined;
+  }
+
+  insertPassages(documentId: number, passages: Array<Omit<Passage, 'id' | 'document_id'> & { page?: number }>): void {
+    const stmt = this.db.prepare(
+      'INSERT OR REPLACE INTO passages (document_id, chunk_index, offset_start, offset_end, text, heading, page) VALUES (?,?,?,?,?,?,?)'
+    );
+    this.db.transaction(() => {
+      for (const p of passages) {
+        stmt.run(documentId, p.chunk_index, p.offset_start, p.offset_end, p.text, p.heading, p.page ?? 1);
+      }
+    })();
+  }
+
+  searchPassages(
+    query: string,
+    limit = 10,
+    options: { libraryId?: number; excludeLibraryId?: number; libraryIds?: number[] } = {},
+  ): Array<Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string }> {
+    type SearchRow = Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string };
+    const filters: string[] = [];
+    const filterParams: Array<string | number> = [];
+    if (options.libraryId) {
+      filters.push('d.library_id = ?');
+      filterParams.push(options.libraryId);
+    }
+    if (options.libraryIds && options.libraryIds.length > 0) {
+      const ids = [...new Set(options.libraryIds)].filter((id) => Number.isInteger(id) && id > 0);
+      if (ids.length === 0) return [];
+      filters.push(`d.library_id IN (${ids.map(() => '?').join(',')})`);
+      filterParams.push(...ids);
+    }
+    if (options.excludeLibraryId) {
+      filters.push('d.library_id != ?');
+      filterParams.push(options.excludeLibraryId);
+    }
+    const filterSql = filters.length ? ` AND ${filters.join(' AND ')}` : '';
+
+    const rows = this.db.prepare(`
+      SELECT p.*, d.path AS document_path, d.file_hash, d.title,
+             d.library_id, l.name AS library_name, l.scope AS library_scope,
+             bm25(passages_fts) AS rank
+      FROM passages_fts
+      JOIN passages p ON p.id = passages_fts.rowid
+      JOIN documents d ON d.id = p.document_id
+      JOIN libraries l ON l.id = d.library_id
+      WHERE passages_fts MATCH ?${filterSql}
+      ORDER BY rank
+      LIMIT ?
+    `).all(query, ...filterParams, limit) as SearchRow[];
+
+    // FTS5 unicode61 treats a run of CJK characters as one token, so "证据锚定" cannot
+    // match inside "项目专属证据锚定材料". Add substring fallback for Chinese queries.
+    if (!/[\u3400-\u9fff]/.test(query)) return rows;
+    const terms = query.replace(/["*():]/g, ' ')
+      .split(/\s+/).map((term) => term.trim()).filter((term) => term && !/^OR$/i.test(term));
+    if (terms.length === 0) return rows;
+    const likeClauses = terms.map(() => '(p.text LIKE ? OR p.heading LIKE ?)').join(' OR ');
+    const likeParams = terms.flatMap((term) => [`%${term}%`, `%${term}%`]);
+    const likeRows = this.db.prepare(`
+      SELECT p.*, d.path AS document_path, d.file_hash, d.title,
+             d.library_id, l.name AS library_name, l.scope AS library_scope,
+             100.0 AS rank
+      FROM passages p
+      JOIN documents d ON d.id = p.document_id
+      JOIN libraries l ON l.id = d.library_id
+      WHERE ${likeClauses}${filterSql}
+      ORDER BY p.id
+      LIMIT ?
+    `).all(...likeParams, ...filterParams, limit) as SearchRow[];
+    const seen = new Set(rows.map((row) => row.id));
+    return [...rows, ...likeRows.filter((row) => !seen.has(row.id))].slice(0, limit);
+  }
+
+  readPassage(passageId: number): Passage | undefined {
+    return this.db.prepare('SELECT * FROM passages WHERE id = ?').get(passageId) as Passage | undefined;
+  }
+
+  addEvidenceCard(card: Omit<EvidenceCard,
+    'id' | 'created_at' | 'line_start' | 'line_end' | 'review_status' | 'decision_id'
+    | 'suggestion' | 'suggestion_source' | 'suggestion_target' | 'suggestion_status'
+  > & {
+    line_start?: number;
+    line_end?: number;
+    suggestion?: string;
+    suggestion_source?: SuggestionSource;
+    suggestion_target?: string;
+  }): EvidenceCard {
+    const info = this.db.prepare(`
+      INSERT INTO evidence_cards
+        (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
+         offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
+         suggestion, suggestion_source, suggestion_target)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      card.draft_id, card.claim, card.verdict, card.source_document_id, card.source_path,
+      card.source_file_hash, card.offset_start, card.offset_end, card.page,
+      card.line_start ?? 0, card.line_end ?? 0, card.quote,
+      card.confidence, card.source_kind,
+      card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? ''
+    );
+    return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(Number(info.lastInsertRowid)) as EvidenceCard;
+  }
+
+  /** Persist the human decision to adopt or ignore a card's revision suggestion. */
+  setSuggestionStatus(cardId: number, status: SuggestionStatus): EvidenceCard | undefined {
+    if (status !== 'pending' && status !== 'accepted' && status !== 'dismissed') return undefined;
+    const result = this.db.prepare(
+      'UPDATE evidence_cards SET suggestion_status = ? WHERE id = ?'
+    ).run(status, cardId);
+    if (!result.changes) return undefined;
+    return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(cardId) as EvidenceCard;
+  }
+
+  getEvidenceCard(id: number): EvidenceCard | undefined {
+    return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(id) as EvidenceCard | undefined;
+  }
+
+  listEvidenceCards(draftId?: number): EvidenceCard[] {
+    if (draftId === undefined) {
+      return this.db.prepare('SELECT * FROM evidence_cards ORDER BY id DESC LIMIT 100').all() as EvidenceCard[];
+    }
+    return this.db.prepare('SELECT * FROM evidence_cards WHERE draft_id = ? ORDER BY id').all(draftId) as EvidenceCard[];
+  }
+
+  /** Persist a manual conflict decision and write its outcome back onto the evidence cards. */
+  resolveConflict(decision: {
+    draftId: number;
+    key: string;
+    claim: string;
+    action: ConflictAction;
+    note: string;
+    cardIds: number[];
+    statuses: Record<number, ReviewStatus>;
+  }): ConflictDecision {
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO conflict_decisions (draft_id, claim_key, claim, action, note, card_ids)
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(draft_id, claim_key) DO UPDATE SET
+          claim=excluded.claim, action=excluded.action, note=excluded.note,
+          card_ids=excluded.card_ids, updated_at=datetime('now')
+      `).run(
+        decision.draftId, decision.key, decision.claim, decision.action,
+        decision.note, JSON.stringify(decision.cardIds)
+      );
+      const saved = this.db.prepare(
+        'SELECT * FROM conflict_decisions WHERE draft_id = ? AND claim_key = ?'
+      ).get(decision.draftId, decision.key) as ConflictDecision;
+
+      this.db.prepare('UPDATE evidence_cards SET review_status = ?, decision_id = ? WHERE decision_id = ?')
+        .run('pending', null, saved.id);
+      const update = this.db.prepare(
+        'UPDATE evidence_cards SET review_status = ?, decision_id = ? WHERE id = ? AND draft_id = ?'
+      );
+      for (const cardId of decision.cardIds) {
+        update.run(decision.statuses[cardId] ?? 'reviewed', saved.id, cardId, decision.draftId);
+      }
+      return saved;
+    });
+    return tx();
+  }
+
+  listConflictDecisions(draftId?: number): ConflictDecision[] {
+    if (draftId === undefined) {
+      return this.db.prepare('SELECT * FROM conflict_decisions ORDER BY updated_at DESC LIMIT 100').all() as ConflictDecision[];
+    }
+    return this.db.prepare(
+      'SELECT * FROM conflict_decisions WHERE draft_id = ? ORDER BY updated_at DESC'
+    ).all(draftId) as ConflictDecision[];
+  }
+
+  /** Undo a decision: cards return to pending and the conflict surfaces again. */
+  reopenConflict(draftId: number, key: string): boolean {
+    const decision = this.db.prepare(
+      'SELECT * FROM conflict_decisions WHERE draft_id = ? AND claim_key = ?'
+    ).get(draftId, key) as ConflictDecision | undefined;
+    if (!decision) return false;
+    const tx = this.db.transaction(() => {
+      this.db.prepare('UPDATE evidence_cards SET review_status = ?, decision_id = NULL WHERE decision_id = ?')
+        .run('pending', decision.id);
+      this.db.prepare('DELETE FROM conflict_decisions WHERE id = ?').run(decision.id);
+    });
+    tx();
+    return true;
+  }
+
+  createDraft(title: string, content = ''): Draft {
+    const info = this.db.prepare('INSERT INTO drafts (title, content) VALUES (?, ?)').run(title, content);
+    return this.getDraft(Number(info.lastInsertRowid))!;
+  }
+
+  getDraft(id: number): Draft | undefined {
+    return this.db.prepare('SELECT * FROM drafts WHERE id = ?').get(id) as Draft | undefined;
+  }
+
+  updateDraft(id: number, content: string, title?: string): Draft | undefined {
+    const existing = this.getDraft(id);
+    if (!existing) return undefined;
+    const nextTitle = title ?? existing.title;
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`
+        UPDATE drafts SET content = ?, title = ?, updated_at = datetime('now') WHERE id = ?
+      `).run(content, nextTitle, id);
+      if (nextTitle !== existing.title) this.syncProjectLibraryName(id, nextTitle);
+    });
+    tx();
+    return this.getDraft(id);
+  }
+
+  listDrafts(limit = 50): Draft[] {
+    return this.db.prepare('SELECT * FROM drafts ORDER BY updated_at DESC LIMIT ?').all(limit) as Draft[];
+  }
+
+  /** Project page view: one editable draft and its bound project library. */
+  getProject(id: number): ProjectView | undefined {
+    const draft = this.getDraft(id);
+    if (!draft) return undefined;
+    const library = this.ensureProjectLibrary(id);
+    const stats = this.getLibraryStats()[library.id] ?? { documents: 0, passages: 0 };
+    return {
+      ...draft,
+      libraryId: library.id,
+      libraryName: library.name,
+      documentCount: stats.documents,
+      passageCount: stats.passages,
+    };
+  }
+
+  listProjects(limit = 100): ProjectView[] {
+    const stats = this.getLibraryStats();
+    return this.listDrafts(limit).map((draft) => {
+      const library = this.ensureProjectLibrary(draft.id);
+      const counter = stats[library.id] ?? { documents: 0, passages: 0 };
+      return {
+        ...draft,
+        libraryId: library.id,
+        libraryName: library.name,
+        documentCount: counter.documents,
+        passageCount: counter.passages,
+      };
+    });
+  }
+
+  /** Deleting a project removes its bound library; evidence cards and decisions cascade. */
+  deleteDraft(id: number): boolean {
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM libraries WHERE scope = 'project' AND draft_id = ?").run(id);
+      return this.db.prepare('DELETE FROM drafts WHERE id = ?').run(id).changes > 0;
+    });
+    return tx();
+  }
+
+  addSagSnippet(hit: { path: string; heading?: string; startLine?: number; endLine?: number; content: string }): SagSnippet {
+    const startLine = Math.max(1, Math.floor(hit.startLine ?? 1));
+    const endLine = Math.max(startLine, Math.floor(hit.endLine ?? startLine));
+    const hash = fileHash(`${hit.path}:${startLine}:${endLine}:${hit.content}`);
+    this.db.prepare(`
+      INSERT OR IGNORE INTO sag_snippets (source_path, heading, start_line, end_line, text, file_hash)
+      VALUES (?,?,?,?,?,?)
+    `).run(hit.path, hit.heading ?? '', startLine, endLine, hit.content, hash);
+    return this.db.prepare(`
+      SELECT * FROM sag_snippets
+      WHERE source_path = ? AND start_line = ? AND end_line = ? AND file_hash = ?
+    `).get(hit.path, startLine, endLine, hash) as SagSnippet;
+  }
+
+  getSagSnippet(id: number): SagSnippet | undefined {
+    return this.db.prepare('SELECT * FROM sag_snippets WHERE id = ?').get(id) as SagSnippet | undefined;
+  }
+
+  getEvidencePointers(passageIds: number[]): EvidencePointer[] {
+    const ids = [...new Set(passageIds)].filter((id) => Number.isInteger(id) && id > 0);
+    const localIds = ids.filter((id) => id < SAG_ID_BASE);
+    const sagIds = ids.filter((id) => id >= SAG_ID_BASE).map((id) => id - SAG_ID_BASE);
+    const pointers: EvidencePointer[] = [];
+
+    if (localIds.length) {
+      const placeholders = localIds.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT p.id AS passageId, p.document_id AS documentId, d.path, d.file_hash AS fileHash,
+               d.title, p.heading, p.page, p.offset_start AS offsetStart,
+               p.offset_end AS offsetEnd, p.text
+        FROM passages p JOIN documents d ON d.id = p.document_id
+        WHERE p.id IN (${placeholders})
+      `).all(...localIds) as Array<Omit<EvidencePointer, 'sourceKind' | 'lineStart' | 'lineEnd'>>;
+      pointers.push(...rows.map((row) => ({ ...row, lineStart: 0, lineEnd: 0, sourceKind: 'local' as const })));
+    }
+
+    if (sagIds.length) {
+      const placeholders = sagIds.map(() => '?').join(',');
+      const rows = this.db.prepare(`SELECT * FROM sag_snippets WHERE id IN (${placeholders})`).all(...sagIds) as SagSnippet[];
+      pointers.push(...rows.map((row) => ({
+        passageId: SAG_ID_BASE + row.id,
+        documentId: -1,
+        path: row.source_path,
+        fileHash: row.file_hash,
+        title: row.source_path.split(/[\\/]/).pop() ?? row.source_path,
+        heading: row.heading,
+        page: 1,
+        offsetStart: 0,
+        offsetEnd: row.text.length,
+        lineStart: row.start_line,
+        lineEnd: row.end_line,
+        text: row.text,
+        sourceKind: 'sag' as const,
+      })));
+    }
+
+    const order = new Map(ids.map((id, index) => [id, index]));
+    return pointers.sort((a, b) => (order.get(a.passageId) ?? 0) - (order.get(b.passageId) ?? 0));
+  }
+
+  recordUsage(event: {
+    tool: string;
+    model: string;
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+    draftId?: number | null;
+  }): UsageEvent {
+    const prompt = Math.max(0, Math.floor(event.promptTokens ?? 0));
+    const completion = Math.max(0, Math.floor(event.completionTokens ?? 0));
+    const total = Math.max(0, Math.floor(event.totalTokens ?? prompt + completion));
+    const info = this.db.prepare(`
+      INSERT INTO usage_events (draft_id, tool, model, prompt_tokens, completion_tokens, total_tokens)
+      VALUES (?,?,?,?,?,?)
+    `).run(event.draftId ?? null, event.tool, event.model, prompt, completion, total);
+    return this.db.prepare('SELECT * FROM usage_events WHERE id = ?').get(Number(info.lastInsertRowid)) as UsageEvent;
+  }
+
+  usageSummary(since?: string): UsageSummary {
+    const rows = (since
+      ? this.db.prepare('SELECT * FROM usage_events WHERE created_at >= ? ORDER BY id').all(since)
+      : this.db.prepare('SELECT * FROM usage_events ORDER BY id').all()) as UsageEvent[];
+    const byTool = new Map<string, UsageBucket>();
+    const byModel = new Map<string, UsageBucket>();
+    const summary: UsageSummary = {
+      calls: rows.length,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      byTool: [],
+      byModel: [],
+    };
+    for (const row of rows) {
+      summary.promptTokens += row.prompt_tokens;
+      summary.completionTokens += row.completion_tokens;
+      summary.totalTokens += row.total_tokens;
+      for (const [bucket, name] of [[byTool, row.tool], [byModel, row.model || '(unknown)']] as const) {
+        const entry = bucket.get(name) ?? { name, calls: 0, totalTokens: 0 };
+        entry.calls += 1;
+        entry.totalTokens += row.total_tokens;
+        bucket.set(name, entry);
+      }
+    }
+    summary.byTool = [...byTool.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+    summary.byModel = [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+    return summary;
+  }
+
+  /** Cards whose source document changed, vanished on disk, or was deleted from the library. */
+  listEvidenceCardsWithStatus(draftId?: number): EvidenceCardStatus[] {
+    const cards = this.listEvidenceCards(draftId);
+    return cards.map((card) => {
+      if (card.source_kind === 'sag') {
+        return {
+          ...card, stale: false, staleReason: '',
+          tier: 'sag' as const, libraryId: null, libraryName: 'SAG WIKI',
+        };
+      }
+      const doc = card.source_document_id ? this.getDocument(card.source_document_id) : undefined;
+      const library = doc ? this.getLibrary(doc.library_id) : undefined;
+      const origin = {
+        tier: (library?.scope === 'project' ? 'project' : 'general') as 'project' | 'general',
+        libraryId: library?.id ?? null,
+        libraryName: library?.name ?? '未知知识库',
+      };
+      if (!doc) return { ...card, ...origin, stale: true, staleReason: '来源文档已被删除' };
+      if (doc.file_hash !== card.source_file_hash) {
+        return { ...card, ...origin, stale: true, staleReason: '来源文件已更新，引文偏移可能失效' };
+      }
+      if (!existsSync(doc.path)) {
+        return { ...card, ...origin, stale: true, staleReason: '来源文件在磁盘上不存在' };
+      }
+      return { ...card, ...origin, stale: false, staleReason: '' };
+    });
+  }
+
+  getVerificationCache(key: string): string | null {
+    const row = this.db.prepare('SELECT payload FROM verification_cache WHERE cache_key = ?').get(key) as
+      | { payload: string } | undefined;
+    if (!row) return null;
+    this.db.prepare(`UPDATE verification_cache SET hit_count = hit_count + 1, last_used_at = datetime('now') WHERE cache_key = ?`).run(key);
+    return row.payload;
+  }
+
+  setVerificationCache(key: string, tool: string, payload: string): void {
+    this.db.prepare(`
+      INSERT INTO verification_cache (cache_key, tool, payload) VALUES (?,?,?)
+      ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, last_used_at = datetime('now')
+    `).run(key, tool, payload);
+  }
+
+  verificationCacheStats(): { entries: number; hits: number; byTool: Array<{ tool: string; entries: number; hits: number }> } {
+    const rows = this.db.prepare(`
+      SELECT tool, COUNT(*) AS entries, SUM(hit_count) AS hits
+      FROM verification_cache GROUP BY tool ORDER BY entries DESC
+    `).all() as Array<{ tool: string; entries: number; hits: number }>;
+    return {
+      entries: rows.reduce((sum, row) => sum + row.entries, 0),
+      hits: rows.reduce((sum, row) => sum + row.hits, 0),
+      byTool: rows,
+    };
+  }
+
+  clearVerificationCache(tool?: string): number {
+    const result = tool
+      ? this.db.prepare('DELETE FROM verification_cache WHERE tool = ?').run(tool)
+      : this.db.prepare('DELETE FROM verification_cache').run();
+    return result.changes;
+  }
+}

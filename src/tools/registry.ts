@@ -1,0 +1,1683 @@
+import { z } from 'zod';
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+import type { Store } from '../db.js';
+import { sagSearch, checkSagAvailable } from '../sag.js';
+import { extractPdf, checkPdfExtractor } from '../pdf.js';
+import { chunkPdfPages } from '../chunk.js';
+import { fileHash } from '../db.js';
+import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus } from '../db.js';
+import { SAG_ID_BASE } from '../db.js';
+import { chatJson, checkModelConfig, type ChatResult } from '../model.js';
+import {
+  validateCitations,
+  validateParagraphs,
+  renderDraft,
+  detectConflicts,
+  extractKeywords,
+  parseBibliography,
+  buildCardSuggestion,
+  type EvidencePointer,
+  type ValidatedCitation,
+} from '../evidence.js';
+import type { AppConfig } from '../config.js';
+import { queryMcpSource } from '../mcp-bridge.js';
+
+function parseJsonArray(raw: string): string[] {
+  try { const value = JSON.parse(raw || '[]') as unknown; return Array.isArray(value) ? value.map(String) : []; }
+  catch { return []; }
+}
+
+function parseJsonObject(raw: string): Record<string, string> {
+  try { const value = JSON.parse(raw || '{}') as unknown; return value && typeof value === 'object' ? value as Record<string, string> : {}; }
+  catch { return {}; }
+}
+
+function localHit(row: { library_scope: string; library_id: number; library_name: string }, source: 'local') {
+  return { ...row, source, tier: row.library_scope === 'project' ? 'project' : 'general' };
+}
+
+export interface ToolContext {
+  store: Store;
+  config: AppConfig;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  schema: z.ZodObject<z.ZodRawShape>;
+  handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
+}
+
+const listLibrariesSchema = z.object({});
+
+const createLibrarySchema = z.object({
+  name: z.string().min(1).max(200).describe('Unique library name'),
+  description: z.string().default(''),
+  scope: z.enum(['project', 'general', 'mcp']).default('general')
+    .describe('project = one draft only, general = shared across drafts'),
+  draftId: z.number().int().positive().optional()
+    .describe('Required when scope is project: the draft this library belongs to'),
+});
+
+/** Shared tier filter. MCP is comparison-only and never becomes a citable local passage. */
+const evidenceScopeShape = {
+  tiers: z.array(z.enum(['project', 'general', 'sag'])).max(3).optional()
+    .describe('Evidence tiers to search/verify. MCP is comparison-only and cannot be cited.'),
+  libraryIds: z.array(z.number().int().positive()).max(50).optional()
+    .describe('Exact local library IDs to search; takes precedence over tiers'),
+  includeSag: z.boolean().optional().describe('Include SAG tier when tiers is not supplied'),
+};
+
+const searchTieredSchema = z.object({
+  query: z.string().min(1).max(2000).describe('Natural-language query or keywords'),
+  draftId: z.number().int().positive().optional()
+    .describe('Scope project tier to this draft; project tier is empty when omitted'),
+  limit: z.number().int().min(1).max(20).default(8),
+  includeSag: z.boolean().default(true),
+  tiers: z.array(z.enum(['project', 'general', 'mcp', 'sag'])).max(4).optional()
+    .describe('Return only these tiers; MCP is comparison-only'),
+});
+
+const searchEvidenceSchema = z.object({
+  query: z.string().min(1).max(2000).describe('Natural-language query or keywords'),
+  limit: z.number().int().min(1).max(100).default(10),
+  source: z.enum(['local', 'sag', 'both']).default('both')
+    .describe('Which evidence source to search'),
+  libraryId: z.number().int().positive().optional(),
+});
+
+const readPassageSchema = z.object({
+  passageId: z.number().int().positive().describe('ID returned by search_evidence'),
+  contextChars: z.number().int().min(0).max(4000).default(800),
+});
+
+const importTextSchema = z.object({
+  libraryId: z.number().int().positive(),
+  title: z.string().min(1),
+  text: z.string().min(1),
+  sourcePath: z.string().min(1).describe('Original file path for citation'),
+  chunkSize: z.number().int().min(200).max(8000).default(1600),
+});
+
+const importPdfSchema = z.object({
+  libraryId: z.number().int().positive(),
+  path: z.string().min(1).describe('Absolute path to the PDF file'),
+  title: z.string().optional().describe('Override title (default: filename)'),
+  targetChunkSize: z.number().int().min(400).max(6000).default(1600),
+});
+
+const verifyClaimSchema = z.object({
+  ...evidenceScopeShape,
+  claim: z.string().min(1).max(4000).describe('The claim to verify against evidence'),
+  query: z.string().min(1).max(2000).optional().describe('Search query used when passageIds are not supplied'),
+  passageIds: z.array(z.number().int().positive()).max(12).optional()
+    .describe('Explicit passage IDs from search_evidence; takes precedence over query'),
+  limit: z.number().int().min(1).max(12).default(6).describe('How many passages to retrieve when querying'),
+  draftId: z.number().int().positive().optional().describe('Attach generated evidence cards to an existing draft'),
+});
+
+const draftWithEvidenceSchema = z.object({
+  topic: z.string().min(1).max(4000).describe('What to write about'),
+  instruction: z.string().max(4000).optional().describe('Style/length/audience guidance, e.g. "公文风格，300字"'),
+  query: z.string().min(1).max(2000).optional().describe('Search query (default: topic)'),
+  passageIds: z.array(z.number().int().positive()).max(12).optional()
+    .describe('Explicit passage IDs from search_evidence'),
+  limit: z.number().int().min(1).max(12).default(8),
+  draftId: z.number().int().positive().optional().describe('Update an existing draft instead of creating one'),
+  title: z.string().max(200).optional(),
+  temperature: z.number().min(0).max(1).default(0.2),
+});
+
+const verifyDocumentSchema = z.object({
+  ...evidenceScopeShape,
+  text: z.string().min(1).max(200_000).describe('Full manuscript text; blank-line separated paragraphs are verified individually'),
+  maxParagraphs: z.number().int().min(1).max(40).default(20),
+  passageIds: z.array(z.number().int().positive()).max(12).optional()
+    .describe('Optional shared evidence set; when omitted each paragraph retrieves its own passages'),
+  draftId: z.number().int().positive().optional().describe('Attach all generated evidence cards to this draft'),
+});
+
+const detectConflictsSchema = z.object({
+  draftId: z.number().int().positive().optional().describe('Scope to one draft; omit to scan all cards'),
+  includeResolved: z.boolean().default(false).describe('Include conflicts that already have a manual decision'),
+});
+
+const resolveConflictSchema = z.object({
+  draftId: z.number().int().positive().describe('Draft that owns the conflicting evidence cards'),
+  key: z.string().min(1).describe('Conflict group key returned by detect_conflicts'),
+  action: z.enum(['accept_support', 'accept_contradict', 'accept_qualify', 'keep_both', 'dismiss'])
+    .describe('Manual ruling; accepted/superseded/reviewed status is written back to evidence cards'),
+  note: z.string().max(2000).default('').describe('Optional rationale kept with the decision'),
+});
+
+const reopenConflictSchema = z.object({
+  draftId: z.number().int().positive(),
+  key: z.string().min(1).describe('Conflict group key to reopen'),
+});
+
+const checkCitationsSchema = z.object({
+  draftId: z.number().int().positive().optional().describe('Scope to one draft; omit to check all cards'),
+});
+
+const suggestEvidenceSchema = z.object({
+  ...evidenceScopeShape,
+  text: z.string().min(1).max(20_000).describe('Current manuscript context used to recall relevant passages'),
+  maxKeywords: z.number().int().min(1).max(12).default(8),
+  limit: z.number().int().min(1).max(20).default(12),
+  source: z.enum(['local', 'sag', 'both']).default('both'),
+  draftId: z.number().int().positive().optional().describe('Include this draft\'s project library in recall'),
+});
+
+const askWithContextSchema = z.object({
+  question: z.string().min(1).max(4000).describe('Question about the current draft'),
+  messages: z.array(z.object({
+    role: z.enum(['user', 'assistant']),
+    content: z.string().min(1).max(12_000),
+  })).max(20).optional().describe('Optional prior turns for a continuing conversation'),
+  query: z.string().min(1).max(2000).optional(),
+  selectionText: z.string().max(6000).optional().describe('Text selected in the editor; context only, never citable as evidence'),
+  passageIds: z.array(z.number().int().positive()).max(12).optional(),
+  limit: z.number().int().min(1).max(12).default(6),
+  draftId: z.number().int().positive().optional(),
+});
+
+const polishWithEvidenceSchema = z.object({
+  text: z.string().min(1).max(12_000).describe('Paragraph to polish; the original is never overwritten automatically'),
+  instruction: z.string().max(2000).optional().describe('Tone, discourse function, or claim-calibration guidance'),
+  query: z.string().min(1).max(2000).optional(),
+  passageIds: z.array(z.number().int().positive()).max(12).optional(),
+  limit: z.number().int().min(1).max(12).default(8),
+  draftId: z.number().int().positive().optional(),
+});
+
+const autocompleteSchema = z.object({
+  prefix: z.string().min(1).max(8000).describe('Text immediately before the caret'),
+  suffix: z.string().max(4000).optional().describe('Text immediately after the caret, if any'),
+  query: z.string().min(1).max(2000).optional(),
+  passageIds: z.array(z.number().int().positive()).max(12).optional(),
+  limit: z.number().int().min(1).max(12).default(6),
+  maxTokens: z.number().int().min(32).max(400).default(180),
+});
+
+const continueWritingSchema = z.object({
+  contextBefore: z.string().min(1).max(12_000),
+  contextAfter: z.string().max(4000).optional(),
+  instruction: z.string().max(2000).optional(),
+  query: z.string().min(1).max(2000).optional(),
+  passageIds: z.array(z.number().int().positive()).max(12).optional(),
+  limit: z.number().int().min(1).max(12).default(8),
+  draftId: z.number().int().positive().optional(),
+  maxTokens: z.number().int().min(80).max(1200).default(600),
+});
+
+const parseReferencesSchema = z.object({
+  text: z.string().min(1).max(200_000).describe('Manuscript text containing a References / Bibliography / Works Cited block'),
+  query: z.string().max(200).optional().describe('Optional @-picker filter over key, label, authors, year and raw text'),
+});
+
+const getUsageSchema = z.object({
+  since: z.string().optional().describe('SQLite datetime lower bound; defaults to the current UTC month start'),
+});
+
+function chunkText(text: string, size: number): Array<{ offset: number; text: string }> {
+  const chunks: Array<{ offset: number; text: string }> = [];
+  for (let offset = 0; offset < text.length; offset += size) {
+    chunks.push({ offset, text: text.slice(offset, offset + size) });
+  }
+  return chunks;
+}
+
+function escapeFtsQuery(query: string): string {
+  const tokens = query.trim().split(/\s+/).filter(Boolean)
+    .map((token) => token.replace(/["*():]/g, ' ').trim())
+    .filter(Boolean);
+  return tokens.map((token) => `"${token}"`).join(' OR ') || '""';
+}
+
+type EvidenceTier = 'project' | 'general' | 'sag';
+
+interface EvidenceScopeInput {
+  passageIds?: number[];
+  query?: string;
+  limit: number;
+  draftId?: number;
+  tiers?: EvidenceTier[];
+  libraryIds?: number[];
+  includeSag?: boolean;
+  source?: 'local' | 'sag' | 'both';
+}
+
+function defaultTiers(input: EvidenceScopeInput): EvidenceTier[] {
+  if (input.tiers && input.tiers.length > 0) return input.tiers;
+  if (input.source === 'local') return ['project', 'general'];
+  if (input.source === 'sag') return ['sag'];
+  return ['project', 'general', 'sag'];
+}
+
+function resolveLocalLibraryIds(input: EvidenceScopeInput, ctx: ToolContext, tiers: EvidenceTier[]): number[] {
+  if (input.libraryIds && input.libraryIds.length > 0) {
+    return input.libraryIds.filter((id) => Boolean(ctx.store.getLibrary(id)));
+  }
+  const ids: number[] = [];
+  if (tiers.includes('project') && input.draftId) {
+    const library = ctx.store.listLibraries('project').find((item) => item.draft_id === input.draftId);
+    if (library) ids.push(library.id);
+  }
+  if (tiers.includes('general')) {
+    ids.push(...ctx.store.listLibraries('general').map((library) => library.id));
+  }
+  return ids;
+}
+
+async function collectEvidence(input: EvidenceScopeInput, ctx: ToolContext): Promise<EvidencePointer[]> {
+  let ids = input.passageIds ?? [];
+  if (ids.length === 0) {
+    const query = input.query?.trim();
+    if (!query) return [];
+    const tiers = defaultTiers(input);
+    const localIds = resolveLocalLibraryIds(input, ctx, tiers);
+    if (localIds.length > 0) {
+      ids.push(...ctx.store.searchPassages(escapeFtsQuery(query), input.limit, { libraryIds: localIds }).map((row) => row.id));
+    }
+    if (tiers.includes('sag') && input.includeSag !== false) {
+      const sag = await sagSearch(ctx.config, query, Math.min(input.limit, 8));
+      for (const hit of sag.hits) {
+        const snippet = hit.content.trim()
+          ? ctx.store.addSagSnippet({
+              path: hit.path, heading: hit.heading, startLine: hit.startLine,
+              endLine: hit.endLine, content: hit.content,
+            })
+          : undefined;
+        if (snippet) ids.push(SAG_ID_BASE + snippet.id);
+      }
+    }
+  }
+  return ctx.store.getEvidencePointers(ids).slice(0, 12);
+}
+
+function verificationCacheKey(
+  tool: 'verify_claim' | 'verify_document',
+  input: Record<string, unknown>,
+  pointers: EvidencePointer[],
+  ctx: ToolContext
+): string {
+  const modelFingerprint = fileHash(JSON.stringify({
+    baseUrl: ctx.config.model.baseUrl,
+    model: ctx.config.model.model,
+    apiKey: ctx.config.model.apiKey,
+  }));
+  const passageFingerprint = pointers.map((pointer) => ({
+    passageId: pointer.passageId,
+    fileHash: pointer.fileHash,
+    offsetStart: pointer.offsetStart,
+    offsetEnd: pointer.offsetEnd,
+    page: pointer.page,
+    lineStart: pointer.lineStart,
+    lineEnd: pointer.lineEnd,
+    textHash: fileHash(pointer.text),
+  }));
+  return fileHash(JSON.stringify({
+    tool,
+    target: tool === 'verify_document' ? input.text : input.claim,
+    scope: {
+      draftId: input.draftId ?? null,
+      tiers: input.tiers ?? null,
+      libraryIds: input.libraryIds ?? null,
+      includeSag: input.includeSag ?? null,
+      maxParagraphs: input.maxParagraphs ?? null,
+    },
+    passages: passageFingerprint,
+    modelFingerprint,
+  }));
+}
+
+function readVerificationCache<T extends Record<string, unknown>>(ctx: ToolContext, key: string): T | null {
+  const raw = ctx.store.getVerificationCache(key);
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as T;
+    const record = value as Record<string, unknown>;
+    const refresh = (card: Record<string, unknown>) => {
+      const current = typeof card.id === 'number' ? ctx.store.getEvidenceCard(card.id) : undefined;
+      if (!current) return card;
+      return {
+        ...card,
+        reviewStatus: current.review_status,
+        decisionId: current.decision_id,
+        suggestionStatus: current.suggestion_status,
+      };
+    };
+    if (Array.isArray(record.evidenceCards)) {
+      record.evidenceCards = (record.evidenceCards as Array<Record<string, unknown>>).map(refresh);
+    }
+    if (Array.isArray(record.paragraphs)) {
+      record.paragraphs = (record.paragraphs as Array<Record<string, unknown>>).map((paragraph) => ({
+        ...paragraph,
+        evidenceCards: Array.isArray(paragraph.evidenceCards)
+          ? (paragraph.evidenceCards as Array<Record<string, unknown>>).map(refresh)
+          : paragraph.evidenceCards,
+      }));
+    }
+    return { ...record, cache: { hit: true } } as unknown as T;
+  } catch {
+    return null;
+  }
+}
+
+function saveVerificationCache(ctx: ToolContext, key: string, tool: string, value: Record<string, unknown>): void {
+  try {
+    ctx.store.setVerificationCache(key, tool, JSON.stringify(value));
+  } catch {
+    // Cache is an optimization; a full cache must never fail verification.
+  }
+}
+
+function evidenceBlock(pointers: EvidencePointer[]): string {
+  return pointers.map((p, i) => {
+    const page = p.page > 1 ? `, page ${p.page}` : '';
+    const truncated = p.text.length > 3500 ? `${p.text.slice(0, 3500)}…[truncated]` : p.text;
+    return `--- passage ${i + 1} ---\npassageId: ${p.passageId}\nsource: ${p.path}${page}\noffset: ${p.offsetStart}-${p.offsetEnd}\nheading: ${p.heading || '(none)'}\ntext:\n${truncated}`;
+  }).join('\n\n');
+}
+
+function emptyDistribution(): Record<Verdict, number> {
+  return { support: 0, contradict: 0, qualify: 0, unclear: 0 };
+}
+
+function preview(text: string, max = 160): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function modelMeta(result: ChatResult): Record<string, unknown> {
+  return {
+    model: result.model,
+    usage: result.usage,
+    jsonModeFallback: result.jsonModeFallback,
+  };
+}
+
+function monthStartUtc(): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+    .toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function assertQuota(ctx: ToolContext, tool: string): void {
+  const quota = ctx.config.usage?.monthlyTokenQuota ?? 0;
+  if (!quota || quota <= 0) return;
+  const used = ctx.store.usageSummary(monthStartUtc()).totalTokens;
+  if (used >= quota) {
+    throw new Error(`本月本地 AI 额度已用尽（${used}/${quota} tokens）。可更换模型端点、调高 EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA，或改用检索/核验等离线功能。`);
+  }
+}
+
+function recordModelUsage(ctx: ToolContext, tool: string, result: ChatResult, draftId?: number): void {
+  try {
+    ctx.store.recordUsage({
+      tool,
+      model: result.model,
+      promptTokens: result.usage?.promptTokens,
+      completionTokens: result.usage?.completionTokens,
+      totalTokens: result.usage?.totalTokens,
+      draftId,
+    });
+  } catch {
+    // Usage accounting must never break a writing operation.
+  }
+}
+
+function cardsFromCitations(
+  citations: ValidatedCitation[],
+  ctx: ToolContext,
+  options: { claim: string; verdict: 'support' | 'qualify'; draftId?: number; confidence?: number; modelSuggestion?: unknown }
+): Array<Record<string, unknown>> {
+  return citations.map((citation) => {
+    const suggestion = buildCardSuggestion({
+      claim: options.claim,
+      verdict: options.verdict,
+      quote: citation.quote,
+      modelSuggestion: options.modelSuggestion,
+    });
+    const card = ctx.store.addEvidenceCard({
+      draft_id: options.draftId ?? null,
+      claim: options.claim.slice(0, 500),
+      verdict: options.verdict,
+      source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
+      source_path: citation.pointer.path,
+      source_file_hash: citation.pointer.fileHash,
+      offset_start: citation.pointer.offsetStart,
+      offset_end: citation.pointer.offsetEnd,
+      page: citation.pointer.page,
+      quote: citation.quote,
+      confidence: options.confidence ?? (citation.quoteExact ? 1 : 0.6),
+      source_kind: citation.pointer.sourceKind,
+      line_start: citation.pointer.lineStart,
+      line_end: citation.pointer.lineEnd,
+      suggestion: suggestion.text,
+      suggestion_source: suggestion.source,
+      suggestion_target: suggestion.target,
+    });
+    return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
+  });
+}
+
+function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unknown> {
+  return {
+    id: card.id,
+    draftId: card.draft_id,
+    documentId: card.source_document_id,
+    claim: card.claim,
+    verdict: card.verdict,
+    path: card.source_path,
+    fileHash: card.source_file_hash,
+    offsetStart: card.offset_start,
+    offsetEnd: card.offset_end,
+    page: card.page,
+    sourceKind: card.source_kind,
+    lineStart: card.line_start,
+    lineEnd: card.line_end,
+    quote: card.quote,
+    quoteExact,
+    confidence: card.confidence,
+    reviewStatus: card.review_status,
+    decisionId: card.decision_id,
+    suggestion: card.suggestion,
+    suggestionSource: card.suggestion_source,
+    suggestionTarget: card.suggestion_target,
+    suggestionStatus: card.suggestion_status,
+  };
+}
+
+const VERIFY_SYSTEM = `You are a strict evidence verifier. Judge the claim ONLY against the numbered evidence passages supplied by the user.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"one short Chinese rewrite of the claim (<=120 chars)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
+Rules:
+- suggestion must be a concrete but cautious rewrite grounded ONLY in the supplied passages; no new facts, numbers, URLs or citation markers. It is a draft for human review, not a verified claim.
+- If the claim is fully supported, the suggestion may say to keep the wording and add the source pointer.
+- passageId MUST be one of the IDs listed in the evidence block. Never invent or guess an ID.
+- quote MUST be copied verbatim from that passage. Do not paraphrase.
+- support = the passage directly confirms the claim; contradict = the passage states the opposite;
+  qualify = the passage confirms only part of it or adds an important limitation; unclear = insufficient evidence.
+- If evidence is insufficient, return verdict "unclear" and an empty evidence array.
+- Do not use outside knowledge. Output in Chinese for reason.`;
+
+const DRAFT_SYSTEM = `You are an academic writer. Write a coherent Chinese draft using ONLY the numbered evidence passages supplied by the user.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"paragraphs":[{"text":"paragraph text","evidence":[{"passageId":123,"quote":"verbatim excerpt"}]}],"notes":"optional note"}
+Rules:
+- Each paragraph MUST cite at least one passageId from the evidence block. Uncited paragraphs are rejected.
+- passageId and quote MUST come from the supplied passages. Never invent either.
+- Do NOT put citation markers inside text; the server inserts them automatically.
+- Do not make factual claims that the supplied passages do not support.
+- Keep the writing style required by the user's instruction. Output text in Chinese.`;
+
+const ASK_SYSTEM = `You are a research assistant answering questions about a manuscript. Use ONLY the numbered evidence passages supplied by the user.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"answer":"Chinese answer","evidence":[{"passageId":123,"quote":"verbatim excerpt"}]}
+Rules:
+- passageId and quote MUST come from the supplied passages; never invent either.
+- If the passages do not answer the question, say so plainly and return an empty evidence array.
+- Keep the answer concise and directly useful for academic writing.`;
+
+const POLISH_SYSTEM = `You are an academic writing editor. Polish the supplied paragraph WITHOUT changing its factual commitments beyond the supplied evidence.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"polished":"polished paragraph","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"note":"short note"}
+Rules:
+- Improve clarity, discourse function and claim calibration, not merely wording.
+- passageId and quote MUST come from the supplied passages; never invent either.
+- Do NOT add citation markers to the polished text; the server inserts them.
+- Preserve the paragraph's language and technical terms. Output in Chinese.`;
+
+const AUTOCOMPLETE_SYSTEM = `You are an inline academic autocomplete engine. Suggest the NEXT SHORT CONTINUATION after the caret, grounded in the supplied evidence.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"suggestion":"one short sentence or clause","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"note":"optional"}
+Rules:
+- Do not repeat the prefix. Do not write a survey or a new paragraph.
+- passageId and quote MUST come from the supplied passages; never invent either.
+- Do NOT put citation markers in the suggestion text.
+- Output only the suggestion itself in Chinese, not explanations.`;
+
+const CONTINUE_SYSTEM = `You are an academic co-writer. Continue the current paragraph with representative evidence and tight synthesis, matching its section and line of argument.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"text":"new continuation text","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"note":"optional"}
+Rules:
+- Continue from the supplied context; do not repeat it and do not drift into a mini literature survey.
+- passageId and quote MUST come from the supplied passages; never invent either.
+- Do NOT put citation markers in the text; the server inserts them.
+- Output in Chinese and keep terminology consistent with the context.`;
+
+export const tools: ToolDefinition[] = [
+  {
+    name: 'create_library',
+    description: 'Create a named evidence library to hold imported documents.',
+    schema: createLibrarySchema,
+    handler: async (args, ctx) => {
+      const parsed = createLibrarySchema.parse(args);
+      if (parsed.scope === 'project' && !parsed.draftId) {
+        throw new Error('scope=project requires draftId');
+      }
+      return ctx.store.createLibrary(parsed.name, parsed.description, parsed.scope, parsed.draftId ?? null);
+    },
+  },
+  {
+    name: 'list_libraries',
+    description: 'List all local evidence libraries and SAG connectivity status.',
+    schema: listLibrariesSchema,
+    handler: async (_args, ctx) => {
+      const sag = checkSagAvailable(ctx.config);
+      const stats = ctx.store.getLibraryStats();
+      return {
+        libraries: ctx.store.listLibraries().map((library) => ({
+          ...library,
+          documentCount: stats[library.id]?.documents ?? 0,
+          passageCount: stats[library.id]?.passages ?? 0,
+        })),
+        mcpSources: ctx.store.listMcpSources().map((source) => ({
+          ...source,
+          enabled: Boolean(source.enabled),
+          args: parseJsonArray(source.args),
+          headers: parseJsonObject(source.headers),
+        })),
+        sag: { available: sag.available, message: sag.message },
+        note: 'Use search_tiered to compare project / general / MCP / SAG evidence side by side.',
+      };
+    },
+  },
+  {
+    name: 'import_text',
+    description: 'Import plain text into a local library and build an FTS5 index. Every chunk keeps its original character offset for citation.',
+    schema: importTextSchema,
+    handler: async (args, ctx) => {
+      const parsed = importTextSchema.parse(args);
+      const library = ctx.store.getLibrary(parsed.libraryId);
+      if (!library) throw new Error(`Library ${parsed.libraryId} not found`);
+      const doc = ctx.store.upsertDocument(parsed.libraryId, parsed.sourcePath, parsed.title, parsed.text);
+      const chunks = chunkText(parsed.text, parsed.chunkSize).map((c, i) => ({
+        chunk_index: i,
+        offset_start: c.offset,
+        offset_end: c.offset + c.text.length,
+        text: c.text,
+        heading: parsed.title,
+        page: 1,
+      }));
+      ctx.store.insertPassages(doc.id, chunks);
+      return { documentId: doc.id, libraryId: library.id, chunks: chunks.length, fileHash: doc.file_hash };
+    },
+  },
+  {
+    name: 'import_pdf',
+    description: 'Import a PDF into a library. Extracts text with PyMuPDF, detects chapter headings, indexes chunks with page numbers and stable character offsets for citation.',
+    schema: importPdfSchema,
+    handler: async (args, ctx) => {
+      const parsed = importPdfSchema.parse(args);
+      const library = ctx.store.getLibrary(parsed.libraryId);
+      if (!library) throw new Error(`Library ${parsed.libraryId} not found`);
+
+      const extractor = checkPdfExtractor(ctx.config);
+      if (!extractor.available) throw new Error(extractor.message);
+
+      const extraction = await extractPdf(ctx.config, parsed.path);
+      if (!extraction.ok) throw new Error(extraction.error ?? 'PDF extraction failed');
+
+      const chunks = chunkPdfPages(extraction.pages, { targetSize: parsed.targetChunkSize });
+      const searchableText = extraction.text;
+      const title = parsed.title ?? basename(parsed.path);
+      const doc = ctx.store.upsertDocument(parsed.libraryId, parsed.path, title, searchableText);
+      ctx.store.insertPassages(doc.id, chunks);
+
+      const pages = [...new Set(chunks.map((c) => c.page))].sort((a, b) => a - b);
+      return {
+        documentId: doc.id,
+        libraryId: library.id,
+        title,
+        pageCount: extraction.pageCount,
+        charCount: extraction.charCount,
+        chunks: chunks.length,
+        pageRange: pages.length ? [pages[0], pages[pages.length - 1]] : [],
+        fileHash: fileHash(readFileSync(parsed.path)),
+        headings: [...new Set(chunks.map((c) => c.heading).filter(Boolean))].slice(0, 50),
+      };
+    },
+  },
+  {
+    name: 'search_evidence',
+    description: 'Search evidence with verifiable source pointers. Local library uses FTS5; SAG uses the local sag CLI. Results always include path, offset, and file hash.',
+    schema: searchEvidenceSchema,
+    handler: async (args, ctx) => {
+      const parsed = searchEvidenceSchema.parse(args);
+      const results: Array<Record<string, unknown>> = [];
+
+      if (parsed.source === 'local' || parsed.source === 'both') {
+        const ftsQuery = escapeFtsQuery(parsed.query);
+        let rows: ReturnType<Store['searchPassages']> = [];
+        try {
+          rows = ctx.store.searchPassages(ftsQuery, parsed.limit, parsed.libraryId ? { libraryId: parsed.libraryId } : {});
+        } catch (error) {
+          results.push({
+            source: 'local',
+            error: `FTS query failed: ${(error as Error).message}`,
+          });
+        }
+        for (const row of rows) {
+          results.push({
+            ...localHit(row, 'local'),
+            libraryId: row.library_id,
+            libraryName: row.library_name,
+            passageId: row.id,
+            documentId: row.document_id,
+            title: row.title,
+            path: row.document_path,
+            fileHash: row.file_hash,
+            offsetStart: row.offset_start,
+            offsetEnd: row.offset_end,
+            heading: row.heading,
+            page: row.page,
+            text: row.text,
+            rank: row.rank,
+          });
+        }
+      }
+
+      if (parsed.source === 'sag' || parsed.source === 'both') {
+        const sagResult = await sagSearch(ctx.config, parsed.query, parsed.limit);
+        if (sagResult.warning) {
+          results.push({ source: 'sag', warning: sagResult.warning });
+        }
+        for (const hit of sagResult.hits) {
+          const snippet = hit.content.trim()
+            ? ctx.store.addSagSnippet({
+                path: hit.path,
+                heading: hit.heading,
+                startLine: hit.startLine,
+                endLine: hit.endLine,
+                content: hit.content,
+              })
+            : undefined;
+          results.push({
+            source: 'sag',
+            passageId: snippet ? SAG_ID_BASE + snippet.id : undefined,
+            documentId: null,
+            path: hit.path,
+            heading: hit.heading,
+            startLine: hit.startLine,
+            endLine: hit.endLine,
+            lineStart: hit.startLine,
+            lineEnd: hit.endLine,
+            text: hit.content,
+          });
+        }
+      }
+
+      return {
+        query: parsed.query,
+        count: results.length,
+        results,
+        citationNote: 'Every local result carries path + fileHash + offsets. SAG results carry path + line range. Cite these in your writing.',
+      };
+    },
+  },
+  {
+    name: 'search_tiered',
+    description: 'Compare evidence across four tiers in one call: the current draft\'s project library, shared general libraries, external MCP knowledge bases (live query), and SAG Wiki. MCP hits are comparison-only and cannot be cited.',
+    schema: searchTieredSchema,
+    handler: async (args, ctx) => {
+      const parsed = searchTieredSchema.parse(args);
+      const tiers: Record<'project' | 'general' | 'mcp' | 'sag', Array<Record<string, unknown>>> = {
+        project: [], general: [], mcp: [], sag: [],
+      };
+      const warnings: string[] = [];
+      const ftsQuery = escapeFtsQuery(parsed.query);
+
+      const selectedTiers = parsed.tiers && parsed.tiers.length > 0 ? new Set(parsed.tiers) : null;
+      const projectLibrary = parsed.draftId ? ctx.store.getProjectLibrary(parsed.draftId) : undefined;
+      const localSources = [
+        ...(projectLibrary && (!selectedTiers || selectedTiers.has('project'))
+          ? [{ library: projectLibrary, tier: 'project' as const }] : []),
+        ...(selectedTiers && !selectedTiers.has('general')
+          ? [] : ctx.store.listLibraries('general').map((library) => ({ library, tier: 'general' as const }))),
+      ];
+      for (const { library, tier } of localSources) {
+        try {
+          const rows = ctx.store.searchPassages(ftsQuery, parsed.limit, { libraryId: library.id });
+          for (const row of rows) {
+            tiers[tier].push({
+              source: 'local',
+              tier,
+              libraryId: library.id,
+              libraryName: library.name,
+              passageId: row.id,
+              documentId: row.document_id,
+              title: row.title,
+              path: row.document_path,
+              fileHash: row.file_hash,
+              offsetStart: row.offset_start,
+              offsetEnd: row.offset_end,
+              heading: row.heading,
+              page: row.page,
+              text: row.text,
+              rank: row.rank,
+            });
+          }
+        } catch (error) {
+          warnings.push(`本地库「${library.name}」检索失败：${(error as Error).message}`);
+        }
+      }
+
+      if (!selectedTiers || selectedTiers.has('mcp')) {
+        for (const source of ctx.store.listMcpSources(true)) {
+          try {
+            for (const hit of await queryMcpSource(source, parsed.query, parsed.limit)) {
+              tiers.mcp.push({ ...hit });
+            }
+          } catch (error) {
+            warnings.push((error as Error).message);
+          }
+        }
+      }
+
+      if (parsed.includeSag && (!selectedTiers || selectedTiers.has('sag'))) {
+        const sagResult = await sagSearch(ctx.config, parsed.query, parsed.limit);
+        if (sagResult.warning) warnings.push(sagResult.warning);
+        for (const hit of sagResult.hits) {
+          const snippet = hit.content.trim()
+            ? ctx.store.addSagSnippet({
+                path: hit.path, heading: hit.heading, startLine: hit.startLine,
+                endLine: hit.endLine, content: hit.content,
+              })
+            : undefined;
+          tiers.sag.push({
+            source: 'sag',
+            tier: 'sag',
+            passageId: snippet ? SAG_ID_BASE + snippet.id : undefined,
+            path: hit.path,
+            heading: hit.heading,
+            lineStart: hit.startLine,
+            lineEnd: hit.endLine,
+            text: hit.content,
+          });
+        }
+      }
+
+      for (const key of ['project', 'general', 'mcp', 'sag'] as const) {
+        tiers[key] = tiers[key].slice(0, parsed.limit);
+      }
+      const counts = Object.fromEntries(
+        (['project', 'general', 'mcp', 'sag'] as const).map((key) => [key, tiers[key].length]),
+      );
+      return {
+        query: parsed.query,
+        count: Object.values(counts).reduce((sum, value) => sum + value, 0),
+        counts,
+        tiers,
+        warnings,
+        citationNote: 'Project/general/SAG hits are verifiable. MCP hits are external and comparison-only: they carry no local offsets and must not be cited.',
+      };
+    },
+  },
+  {
+    name: 'read_passage',
+    description: 'Read a local passage with surrounding context, using stable source pointers.',
+    schema: readPassageSchema,
+    handler: async (args, ctx) => {
+      const parsed = readPassageSchema.parse(args);
+      const passage = ctx.store.readPassage(parsed.passageId);
+      if (!passage) throw new Error(`Passage ${parsed.passageId} not found`);
+      const doc = ctx.store.getDocument(passage.document_id);
+      if (!doc) throw new Error(`Document for passage ${parsed.passageId} not found`);
+      const start = Math.max(0, passage.offset_start - parsed.contextChars);
+      const end = Math.min(doc.char_count, passage.offset_end + parsed.contextChars);
+      return {
+        passageId: passage.id,
+        documentId: doc.id,
+        path: doc.path,
+        title: doc.title,
+        fileHash: doc.file_hash,
+        passageOffsetStart: passage.offset_start,
+        passageOffsetEnd: passage.offset_end,
+        page: passage.page,
+        contextStart: start,
+        contextEnd: end,
+        passageText: passage.text,
+      };
+    },
+  },
+  {
+    name: 'verify_claim',
+    description: 'Verify a claim against real evidence passages. Returns support/contradict/qualify/unclear with evidence cards that carry verifiable source pointers. Citations that cannot be traced to real passages are discarded.',
+    schema: verifyClaimSchema,
+    handler: async (args, ctx) => {
+      const parsed = verifyClaimSchema.parse(args);
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) {
+        return { ok: false, error: modelStatus.message, hint: 'Set OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY. Local OpenAI-compatible servers (Ollama, vLLM, LM Studio) work too.' };
+      }
+
+      const pointers = await collectEvidence(parsed, ctx);
+      if (pointers.length === 0) {
+        return {
+          ok: true,
+          claim: parsed.claim,
+          verdict: 'unclear',
+          reason: 'No local evidence passages were found. Import a document or supply passageIds from search_evidence.',
+          evidenceCards: [],
+          rejected: [],
+          model: { model: modelStatus.model, skipped: true },
+        };
+      }
+
+      const cacheKey = verificationCacheKey('verify_claim', parsed, pointers, ctx);
+      const cached = readVerificationCache<Record<string, unknown>>(ctx, cacheKey);
+      if (cached) return cached;
+
+      assertQuota(ctx, 'verify_claim');
+      const userContent = `CLAIM:\n${parsed.claim}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`;
+      const { data, result } = await chatJson<{
+        verdict?: string;
+        reason?: string;
+        confidence?: number;
+        suggestion?: unknown;
+        evidence?: unknown;
+      }>(ctx.config, [
+        { role: 'system', content: VERIFY_SYSTEM },
+        { role: 'user', content: userContent },
+      ], { temperature: 0 });
+      recordModelUsage(ctx, 'verify_claim', result, parsed.draftId);
+
+      const allowed: Verdict[] = ['support', 'contradict', 'qualify', 'unclear'];
+      let verdict: Verdict = allowed.includes(data.verdict as Verdict) ? data.verdict as Verdict : 'unclear';
+      const validation = validateCitations(data.evidence, pointers);
+      if (validation.accepted.length === 0) verdict = 'unclear';
+
+      const confidence = typeof data.confidence === 'number'
+        ? Math.max(0, Math.min(1, data.confidence))
+        : 0;
+      const suggestion = buildCardSuggestion({
+        claim: parsed.claim,
+        verdict,
+        quote: validation.accepted[0]?.quote ?? '',
+        modelSuggestion: data.suggestion,
+      });
+      const cards = validation.accepted.map((citation) => {
+        const card = ctx.store.addEvidenceCard({
+          draft_id: parsed.draftId ?? null,
+          claim: parsed.claim,
+          verdict,
+          source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
+          source_path: citation.pointer.path,
+          source_file_hash: citation.pointer.fileHash,
+          offset_start: citation.pointer.offsetStart,
+          offset_end: citation.pointer.offsetEnd,
+          page: citation.pointer.page,
+          quote: citation.quote,
+          confidence: validation.accepted.length ? confidence : 0,
+          source_kind: citation.pointer.sourceKind,
+          line_start: citation.pointer.lineStart,
+          line_end: citation.pointer.lineEnd,
+          suggestion: suggestion.text,
+          suggestion_source: suggestion.source,
+          suggestion_target: suggestion.target,
+        });
+        return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
+      });
+
+      const value = {
+        ok: true,
+        claim: parsed.claim,
+        verdict,
+        reason: typeof data.reason === 'string' ? data.reason : '',
+        confidence,
+        suggestion,
+        evidenceCards: cards,
+        rejected: validation.rejected,
+        passagesConsidered: pointers.map((p) => ({
+          passageId: p.passageId,
+          path: p.path,
+          sourceKind: p.sourceKind,
+          page: p.page,
+          lineStart: p.lineStart,
+          lineEnd: p.lineEnd,
+          offsetStart: p.offsetStart,
+          offsetEnd: p.offsetEnd,
+        })),
+        model: modelMeta(result),
+        cache: { hit: false },
+      };
+      saveVerificationCache(ctx, cacheKey, 'verify_claim', value);
+      return value;
+    },
+  },
+  {
+    name: 'draft_with_evidence',
+    description: 'Generate a draft paragraph by paragraph with mandatory verifiable citations. Paragraphs without a traceable source pointer are discarded server-side. Draft and evidence cards are saved locally.',
+    schema: draftWithEvidenceSchema,
+    handler: async (args, ctx) => {
+      const parsed = draftWithEvidenceSchema.parse(args);
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) {
+        return { ok: false, error: modelStatus.message, hint: 'Set OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY. Local OpenAI-compatible servers work too.' };
+      }
+
+      const pointers = await collectEvidence(
+        { passageIds: parsed.passageIds, query: parsed.query ?? parsed.topic, limit: parsed.limit },
+        ctx
+      );
+      if (pointers.length === 0) {
+        return {
+          ok: false,
+          error: 'No evidence passages found. Import a document or supply passageIds from search_evidence.',
+        };
+      }
+
+      assertQuota(ctx, 'draft_with_evidence');
+      const userContent = [
+        `TOPIC:\n${parsed.topic}`,
+        parsed.instruction ? `INSTRUCTION:\n${parsed.instruction}` : '',
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+      ].filter(Boolean).join('\n\n');
+
+      const { data, result } = await chatJson<{
+        paragraphs?: unknown;
+        notes?: string;
+      }>(ctx.config, [
+        { role: 'system', content: DRAFT_SYSTEM },
+        { role: 'user', content: userContent },
+      ], { temperature: parsed.temperature });
+      recordModelUsage(ctx, 'draft_with_evidence', result, parsed.draftId);
+
+      const validation = validateParagraphs(data.paragraphs, pointers);
+      if (validation.paragraphs.length === 0) {
+        return {
+          ok: true,
+          draftId: null,
+          content: '',
+          paragraphCount: 0,
+          cards: [],
+          dropped: validation.dropped,
+          rejected: validation.rejected,
+          warning: 'Every generated paragraph lacked a verifiable citation; nothing was saved.',
+          model: modelMeta(result),
+        };
+      }
+
+      const content = renderDraft(validation.paragraphs);
+      const existing = parsed.draftId !== undefined ? ctx.store.getDraft(parsed.draftId) : undefined;
+      if (parsed.draftId !== undefined && !existing) {
+        throw new Error(`Draft ${parsed.draftId} not found`);
+      }
+      const draft = existing
+        ? ctx.store.updateDraft(existing.id, content, parsed.title)!
+        : ctx.store.createDraft(parsed.title ?? parsed.topic.slice(0, 80), content);
+
+      const cards = validation.paragraphs.flatMap((paragraph) =>
+        paragraph.citations.map((citation: ValidatedCitation) => {
+          const suggestion = buildCardSuggestion({
+            claim: paragraph.text,
+            verdict: 'support',
+            quote: citation.quote,
+          });
+          const card = ctx.store.addEvidenceCard({
+            draft_id: draft.id,
+            claim: paragraph.text.slice(0, 500),
+            verdict: 'support',
+            source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
+            source_path: citation.pointer.path,
+            source_file_hash: citation.pointer.fileHash,
+            offset_start: citation.pointer.offsetStart,
+            offset_end: citation.pointer.offsetEnd,
+            page: citation.pointer.page,
+            quote: citation.quote,
+            confidence: citation.quoteExact ? 1 : 0.6,
+            source_kind: citation.pointer.sourceKind,
+            line_start: citation.pointer.lineStart,
+            line_end: citation.pointer.lineEnd,
+            suggestion: suggestion.text,
+            suggestion_source: suggestion.source,
+            suggestion_target: suggestion.target,
+          });
+          return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
+        })
+      );
+
+      const markerMap: Record<string, number> = {};
+      for (const paragraph of validation.paragraphs) {
+        paragraph.citations.forEach((citation, j) => {
+          markerMap[`[E${paragraph.label}.${j + 1}]`] = citation.passageId;
+        });
+      }
+
+      return {
+        ok: true,
+        draftId: draft.id,
+        title: draft.title,
+        content,
+        markerMap,
+        paragraphCount: validation.paragraphs.length,
+        evidenceCount: cards.length,
+        cards,
+        dropped: validation.dropped,
+        rejected: validation.rejected,
+        notes: data.notes ?? '',
+        model: modelMeta(result),
+      };
+    },
+  },
+  {
+    name: 'verify_document',
+    description: 'Verify a full manuscript paragraph by paragraph. Returns red/green/yellow distribution, a problem-paragraph list, and evidence cards for every verified paragraph. Paragraphs with no traceable evidence are reported, not silently accepted.',
+    schema: verifyDocumentSchema,
+    handler: async (args, ctx) => {
+      const parsed = verifyDocumentSchema.parse(args);
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) {
+        return { ok: false, error: modelStatus.message };
+      }
+
+      const paragraphs = parsed.text.split(/\n\s*\n/)
+        .map((p) => p.trim())
+        .filter((p) => p.length >= 4)
+        .slice(0, parsed.maxParagraphs);
+      if (paragraphs.length === 0) {
+        return { ok: true, total: 0, distribution: emptyDistribution(), paragraphs: [], problemParagraphs: [], conflicts: [] };
+      }
+
+      const paragraphPointers = await Promise.all(paragraphs.map((text) => collectEvidence({
+        passageIds: parsed.passageIds,
+        query: text.slice(0, 400),
+        limit: 4,
+        draftId: parsed.draftId,
+        tiers: parsed.tiers,
+        libraryIds: parsed.libraryIds,
+        includeSag: parsed.includeSag,
+      }, ctx)));
+      const cacheKey = verificationCacheKey('verify_document', parsed, paragraphPointers.flat(), ctx);
+      const cached = readVerificationCache<Record<string, unknown>>(ctx, cacheKey);
+      if (cached) return cached;
+
+      assertQuota(ctx, 'verify_document');
+      const distribution = emptyDistribution();
+      const results: Array<Record<string, unknown>> = [];
+      const problems: Array<Record<string, unknown>> = [];
+      let lastModel: Record<string, unknown> = {};
+
+      for (let index = 0; index < paragraphs.length; index += 1) {
+        const text = paragraphs[index];
+        const pointers = paragraphPointers[index].slice(0, 8);
+
+        if (pointers.length === 0) {
+          const entry = {
+            index: index + 1,
+            text,
+            verdict: 'unclear',
+            reason: '未找到相关证据片段',
+            evidenceCards: [],
+            rejected: [],
+            skipped: true,
+          };
+          distribution.unclear += 1;
+          results.push(entry);
+          problems.push({ index: index + 1, text: preview(text), verdict: 'unclear', reason: entry.reason });
+          continue;
+        }
+
+        try {
+          const { data, result } = await chatJson<{
+            verdict?: string;
+            reason?: string;
+            confidence?: number;
+            suggestion?: unknown;
+            evidence?: unknown;
+          }>(ctx.config, [
+            { role: 'system', content: VERIFY_SYSTEM },
+            { role: 'user', content: `CLAIM:\n${text.slice(0, 2000)}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers)}` },
+          ], { temperature: 0 });
+          lastModel = modelMeta(result);
+          recordModelUsage(ctx, 'verify_document', result, parsed.draftId);
+
+          const allowed: Verdict[] = ['support', 'contradict', 'qualify', 'unclear'];
+          let verdict: Verdict = allowed.includes(data.verdict as Verdict) ? data.verdict as Verdict : 'unclear';
+          const validation = validateCitations(data.evidence, pointers);
+          if (validation.accepted.length === 0) verdict = 'unclear';
+          const confidence = typeof data.confidence === 'number' ? Math.max(0, Math.min(1, data.confidence)) : 0;
+          const suggestion = buildCardSuggestion({
+            claim: text,
+            verdict,
+            quote: validation.accepted[0]?.quote ?? '',
+            modelSuggestion: data.suggestion,
+          });
+
+          const cards = validation.accepted.map((citation) => {
+            const card = ctx.store.addEvidenceCard({
+              draft_id: parsed.draftId ?? null,
+              claim: text.slice(0, 500),
+              verdict,
+              source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
+              source_path: citation.pointer.path,
+              source_file_hash: citation.pointer.fileHash,
+              offset_start: citation.pointer.offsetStart,
+              offset_end: citation.pointer.offsetEnd,
+              page: citation.pointer.page,
+              source_kind: citation.pointer.sourceKind,
+              line_start: citation.pointer.lineStart,
+              line_end: citation.pointer.lineEnd,
+              quote: citation.quote,
+              confidence,
+              suggestion: suggestion.text,
+              suggestion_source: suggestion.source,
+              suggestion_target: suggestion.target,
+            });
+            return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
+          });
+
+          const reason = typeof data.reason === 'string' ? data.reason : '';
+          distribution[verdict] += 1;
+          const entry = {
+            index: index + 1,
+            text,
+            verdict,
+            reason,
+            confidence,
+            suggestion,
+            evidenceCards: cards,
+            rejected: validation.rejected,
+            passagesConsidered: pointers.length,
+            skipped: false,
+          };
+          results.push(entry);
+          if (verdict !== 'support' || validation.rejected.length > 0) {
+            problems.push({
+              index: index + 1,
+              text: preview(text),
+              verdict,
+              reason: reason || (validation.rejected.length ? `${validation.rejected.length} 条引用被剔除` : '需要人工复核'),
+            });
+          }
+        } catch (error) {
+          distribution.unclear += 1;
+          const reason = `模型核验失败：${(error as Error).message}`;
+          results.push({ index: index + 1, text, verdict: 'unclear', reason, evidenceCards: [], rejected: [], skipped: true });
+          problems.push({ index: index + 1, text: preview(text), verdict: 'unclear', reason });
+        }
+      }
+
+      const allCards = results.flatMap((r) => (r.evidenceCards ?? []) as Array<Parameters<typeof detectConflicts>[0][number]>);
+      const value = {
+        ok: true,
+        total: paragraphs.length,
+        distribution,
+        paragraphs: results,
+        problemParagraphs: problems,
+        conflicts: detectConflicts(allCards),
+        model: lastModel,
+        cache: { hit: false },
+      };
+      saveVerificationCache(ctx, cacheKey, 'verify_document', value);
+      return value;
+    },
+  },
+  {
+    name: 'detect_conflicts',
+    description: 'Find claims whose evidence cards disagree (e.g. one support and one contradict). Returns grouped conflicts, severity, and prior manual decisions.',
+    schema: detectConflictsSchema,
+    handler: async (args, ctx) => {
+      const parsed = detectConflictsSchema.parse(args);
+      const cards = ctx.store.listEvidenceCards(parsed.draftId).map((card) => ({
+        id: card.id,
+        claim: card.claim,
+        verdict: card.verdict,
+        quote: card.quote,
+        path: card.source_path,
+        page: card.page,
+        lineStart: card.line_start,
+        lineEnd: card.line_end,
+        reviewStatus: card.review_status,
+        decisionId: card.decision_id,
+      }));
+      const decisions = ctx.store.listConflictDecisions(parsed.draftId);
+      const resolvedKeys = parsed.includeResolved ? undefined : new Set(decisions.map((d) => d.claim_key));
+      const conflicts = detectConflicts(cards, resolvedKeys);
+      return {
+        ok: true,
+        scanned: cards.length,
+        conflictCount: conflicts.length,
+        resolvedCount: decisions.length,
+        conflicts,
+        decisions,
+      };
+    },
+  },
+  {
+    name: 'resolve_conflict',
+    description: 'Record a manual ruling on a conflict group and write accepted/superseded/reviewed status back to the underlying evidence cards. Decisions are local and reversible.',
+    schema: resolveConflictSchema,
+    handler: async (args, ctx) => {
+      const parsed = resolveConflictSchema.parse(args);
+      if (!ctx.store.getDraft(parsed.draftId)) throw new Error(`Draft ${parsed.draftId} not found`);
+      const cards = ctx.store.listEvidenceCards(parsed.draftId);
+      const conflicts = detectConflicts(cards.map((card) => ({
+        id: card.id, verdict: card.verdict, claim: card.claim,
+      })));
+      const group = conflicts.find((item) => item.key === parsed.key);
+      if (!group) throw new Error(`Conflict ${parsed.key} not found in draft ${parsed.draftId}`);
+
+      const acceptedVerdict: Partial<Record<ConflictAction, string>> = {
+        accept_support: 'support',
+        accept_contradict: 'contradict',
+        accept_qualify: 'qualify',
+      };
+      const target = acceptedVerdict[parsed.action];
+      if (target && !group.cards.some((card) => card.verdict === target)) {
+        throw new Error(`Conflict group has no ${target} card to accept`);
+      }
+
+      const statuses: Record<number, ReviewStatus> = {};
+      for (const card of group.cards) {
+        statuses[card.id] = target
+          ? (card.verdict === target ? 'accepted' : 'superseded')
+          : 'reviewed';
+      }
+      const decision = ctx.store.resolveConflict({
+        draftId: parsed.draftId,
+        key: parsed.key,
+        claim: group.claim,
+        action: parsed.action,
+        note: parsed.note,
+        cardIds: group.cards.map((card) => card.id),
+        statuses,
+      });
+      return {
+        ok: true,
+        decision,
+        affectedCards: Object.entries(statuses).map(([id, status]) => ({ id: Number(id), status })),
+        remainingConflicts: ctx.store.listConflictDecisions(parsed.draftId).length,
+      };
+    },
+  },
+  {
+    name: 'reopen_conflict',
+    description: 'Undo a conflict decision: reset the affected evidence cards to pending and surface the conflict again.',
+    schema: reopenConflictSchema,
+    handler: async (args, ctx) => {
+      const parsed = reopenConflictSchema.parse(args);
+      const reopened = ctx.store.reopenConflict(parsed.draftId, parsed.key);
+      if (!reopened) throw new Error(`Decision for conflict ${parsed.key} not found in draft ${parsed.draftId}`);
+      return { ok: true, reopened: true, key: parsed.key };
+    },
+  },
+  {
+    name: 'check_citations',
+    description: 'Find evidence cards whose source file changed, was deleted, or no longer exists on disk. Stale cards must be re-verified.',
+    schema: checkCitationsSchema,
+    handler: async (args, ctx) => {
+      const parsed = checkCitationsSchema.parse(args);
+      const cards = ctx.store.listEvidenceCardsWithStatus(parsed.draftId);
+      const stale = cards.filter((card) => card.stale).map((card) => ({
+        id: card.id,
+        claim: card.claim,
+        path: card.source_path,
+        reason: card.staleReason,
+      }));
+      return {
+        ok: true,
+        scanned: cards.length,
+        staleCount: stale.length,
+        stale,
+      };
+    },
+  },
+  {
+    name: 'suggest_evidence',
+    description: 'Context-aware recall: extract keywords from the current manuscript and return local/SAG passages ranked as candidate evidence. Offline, no model call.',
+    schema: suggestEvidenceSchema,
+    handler: async (args, ctx) => {
+      const parsed = suggestEvidenceSchema.parse(args);
+      const keywords = extractKeywords(parsed.text, parsed.maxKeywords);
+      if (keywords.length === 0) {
+        return { ok: true, keywords: [], query: '', suggestions: [], count: 0 };
+      }
+      const query = keywords.join(' ');
+      const byId = new Map<number, Record<string, unknown>>();
+      const tiers = defaultTiers(parsed);
+
+      if (tiers.includes('project') || tiers.includes('general')) {
+        const libraryIds = resolveLocalLibraryIds(parsed, ctx, tiers);
+        if (libraryIds.length > 0) {
+          for (const row of ctx.store.searchPassages(escapeFtsQuery(query), parsed.limit, { libraryIds })) {
+            byId.set(row.id, {
+              source: 'local',
+              tier: row.library_scope === 'project' ? 'project' : 'general',
+              libraryId: row.library_id,
+              libraryName: row.library_name,
+              passageId: row.id,
+              documentId: row.document_id,
+              title: row.title,
+              path: row.document_path,
+              fileHash: row.file_hash,
+              heading: row.heading,
+              page: row.page,
+              offsetStart: row.offset_start,
+              offsetEnd: row.offset_end,
+              text: row.text,
+              reason: keywords.find((term) => row.text.toLowerCase().includes(term.toLowerCase())) ?? keywords[0],
+            });
+          }
+        }
+      }
+
+      if (tiers.includes('sag') && parsed.includeSag !== false) {
+        const sag = await sagSearch(ctx.config, query, Math.min(parsed.limit, 8));
+        for (const hit of sag.hits) {
+          const snippet = hit.content.trim()
+            ? ctx.store.addSagSnippet({
+                path: hit.path,
+                heading: hit.heading,
+                startLine: hit.startLine,
+                endLine: hit.endLine,
+                content: hit.content,
+              })
+            : undefined;
+          if (!snippet) continue;
+          const passageId = SAG_ID_BASE + snippet.id;
+          byId.set(passageId, {
+            source: 'sag',
+            tier: 'sag',
+            passageId,
+            path: hit.path,
+            heading: hit.heading,
+            lineStart: hit.startLine,
+            lineEnd: hit.endLine,
+            text: hit.content,
+            reason: keywords.find((term) => hit.content.toLowerCase().includes(term.toLowerCase())) ?? keywords[0],
+          });
+        }
+      }
+
+      return {
+        ok: true,
+        keywords,
+        query,
+        suggestions: [...byId.values()].slice(0, parsed.limit),
+        count: byId.size,
+        note: 'Recall is deterministic and offline; select suggestions before asking, polishing, or continuing.',
+      };
+    },
+  },
+  {
+    name: 'ask_with_context',
+    description: 'Ask a question about the manuscript using selected evidence passages. The answer must carry verifiable citations; unsupported answers are marked as insufficient evidence.',
+    schema: askWithContextSchema,
+    handler: async (args, ctx) => {
+      const parsed = askWithContextSchema.parse(args);
+      const selection = parsed.selectionText?.trim();
+      // When the writer asks about a selected passage without ticking evidence,
+      // recall automatically from that selection instead of answering from thin air.
+      const recallQuery = parsed.passageIds?.length ? parsed.query : (parsed.query ?? selection);
+      const pointers = await collectEvidence({ ...parsed, query: recallQuery }, ctx);
+      if (pointers.length === 0) {
+        return { ok: true, answer: '证据不足：当前没有可引用的证据片段。', evidenceCards: [], rejected: [], model: { skipped: true } };
+      }
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+      assertQuota(ctx, 'ask_with_context');
+
+      const selectionBlock = selection
+        ? `SELECTED TEXT (context only — never cite this as an evidence passage):\n${selection.slice(0, 6000)}\n\n`
+        : '';
+      const userContent = `${selectionBlock}QUESTION:\n${parsed.question}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`;
+      const { data, result } = await chatJson<{
+        answer?: string;
+        evidence?: unknown;
+      }>(ctx.config, [
+        { role: 'system', content: ASK_SYSTEM },
+        ...(parsed.messages ?? []),
+        { role: 'user', content: userContent },
+      ], { temperature: 0.1 });
+      recordModelUsage(ctx, 'ask_with_context', result, parsed.draftId);
+
+      const validation = validateCitations(data.evidence, pointers);
+      const warning = validation.accepted.length === 0
+        ? '模型未给出可回验引用，回答已降级为“证据不足”。'
+        : undefined;
+      return {
+        ok: true,
+        question: parsed.question,
+        answer: warning ? '证据不足：模型给出的引用未通过回验。' : (data.answer ?? ''),
+        evidenceCards: cardsFromCitations(validation.accepted, ctx, {
+          claim: parsed.question,
+          verdict: 'support',
+          draftId: parsed.draftId,
+        }),
+        rejected: validation.rejected,
+        warning,
+        model: modelMeta(result),
+      };
+    },
+  },
+  {
+    name: 'polish_with_evidence',
+    description: 'Evidence-backed academic polish. Improves clarity and claim calibration while keeping every factual commitment traceable; never overwrites the original automatically.',
+    schema: polishWithEvidenceSchema,
+    handler: async (args, ctx) => {
+      const parsed = polishWithEvidenceSchema.parse(args);
+      const pointers = await collectEvidence(
+        { passageIds: parsed.passageIds, query: parsed.query ?? parsed.text.slice(0, 200), limit: parsed.limit },
+        ctx
+      );
+      if (pointers.length === 0) {
+        return { ok: true, applied: false, polished: parsed.text, warning: '未找到相关证据片段，原文未修改。', evidenceCards: [] };
+      }
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+      assertQuota(ctx, 'polish_with_evidence');
+
+      const userContent = [
+        `ORIGINAL PARAGRAPH:\n${parsed.text}`,
+        parsed.instruction ? `INSTRUCTION:\n${parsed.instruction}` : '',
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+      ].filter(Boolean).join('\n\n');
+      const { data, result } = await chatJson<{
+        polished?: string;
+        evidence?: unknown;
+        note?: string;
+      }>(ctx.config, [
+        { role: 'system', content: POLISH_SYSTEM },
+        { role: 'user', content: userContent },
+      ], { temperature: 0.2 });
+      recordModelUsage(ctx, 'polish_with_evidence', result, parsed.draftId);
+
+      const validation = validateCitations(data.evidence, pointers);
+      if (validation.accepted.length === 0 || typeof data.polished !== 'string' || !data.polished.trim()) {
+        return {
+          ok: true,
+          applied: false,
+          polished: parsed.text,
+          warning: '润色结果未通过证据回验，原文未修改。',
+          rejected: validation.rejected,
+          evidenceCards: [],
+          model: modelMeta(result),
+        };
+      }
+      return {
+        ok: true,
+        applied: true,
+        polished: data.polished.trim(),
+        note: data.note ?? '',
+        evidenceCards: cardsFromCitations(validation.accepted, ctx, {
+          claim: parsed.text, verdict: 'support', draftId: parsed.draftId,
+        }),
+        rejected: validation.rejected,
+        model: modelMeta(result),
+      };
+    },
+  },
+  {
+    name: 'autocomplete',
+    description: 'Preview the next short sentence at the caret using the manuscript context and selected evidence. The suggestion is returned for review; it is not inserted automatically.',
+    schema: autocompleteSchema,
+    handler: async (args, ctx) => {
+      const parsed = autocompleteSchema.parse(args);
+      const pointers = await collectEvidence(
+        { passageIds: parsed.passageIds, query: parsed.query ?? parsed.prefix.slice(-300), limit: parsed.limit },
+        ctx
+      );
+      if (pointers.length === 0) {
+        return { ok: true, suggestion: '', evidenceBacked: false, warning: '未找到相关证据片段，未生成补全。' };
+      }
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+      assertQuota(ctx, 'autocomplete');
+
+      const userContent = [
+        `PREFIX:\n${parsed.prefix.slice(-4000)}`,
+        parsed.suffix ? `SUFFIX:\n${parsed.suffix.slice(0, 1000)}` : '',
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+      ].filter(Boolean).join('\n\n');
+      const { data, result } = await chatJson<{
+        suggestion?: string;
+        evidence?: unknown;
+        note?: string;
+      }>(ctx.config, [
+        { role: 'system', content: AUTOCOMPLETE_SYSTEM },
+        { role: 'user', content: userContent },
+      ], { temperature: 0.3, maxTokens: parsed.maxTokens });
+      recordModelUsage(ctx, 'autocomplete', result);
+
+      const validation = validateCitations(data.evidence, pointers);
+      const suggestion = typeof data.suggestion === 'string' ? data.suggestion.trim() : '';
+      if (!suggestion || validation.accepted.length === 0) {
+        return {
+          ok: true,
+          suggestion: '',
+          evidenceBacked: false,
+          warning: '补全建议未通过证据回验，未返回内容。',
+          rejected: validation.rejected,
+          model: modelMeta(result),
+        };
+      }
+      return {
+        ok: true,
+        suggestion,
+        evidenceBacked: true,
+        evidence: validation.accepted.map((citation) => ({
+          passageId: citation.pointer.passageId,
+          quote: citation.quote,
+          path: citation.pointer.path,
+          page: citation.pointer.page,
+          lineStart: citation.pointer.lineStart,
+          lineEnd: citation.pointer.lineEnd,
+        })),
+        rejected: validation.rejected,
+        note: data.note ?? '',
+        model: modelMeta(result),
+      };
+    },
+  },
+  {
+    name: 'continue_writing',
+    description: 'Continue the current paragraph with representative evidence and a focused synthesis. Returned markers are generated server-side after citation verification.',
+    schema: continueWritingSchema,
+    handler: async (args, ctx) => {
+      const parsed = continueWritingSchema.parse(args);
+      const pointers = await collectEvidence(
+        { passageIds: parsed.passageIds, query: parsed.query ?? parsed.contextBefore.slice(-400), limit: parsed.limit },
+        ctx
+      );
+      if (pointers.length === 0) {
+        return { ok: false, error: 'No evidence passages found. Recall or select passages first.' };
+      }
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+      assertQuota(ctx, 'continue_writing');
+
+      const userContent = [
+        `CONTEXT BEFORE:\n${parsed.contextBefore.slice(-6000)}`,
+        parsed.contextAfter ? `CONTEXT AFTER:\n${parsed.contextAfter.slice(0, 2000)}` : '',
+        parsed.instruction ? `INSTRUCTION:\n${parsed.instruction}` : '',
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+      ].filter(Boolean).join('\n\n');
+      const { data, result } = await chatJson<{
+        text?: string;
+        evidence?: unknown;
+        note?: string;
+      }>(ctx.config, [
+        { role: 'system', content: CONTINUE_SYSTEM },
+        { role: 'user', content: userContent },
+      ], { temperature: 0.25, maxTokens: parsed.maxTokens });
+      recordModelUsage(ctx, 'continue_writing', result, parsed.draftId);
+
+      const validation = validateCitations(data.evidence, pointers);
+      const body = typeof data.text === 'string' ? data.text.trim() : '';
+      if (!body || validation.accepted.length === 0) {
+        return {
+          ok: true,
+          applied: false,
+          text: '',
+          warning: '续写内容未通过证据回验，未插入正文。',
+          rejected: validation.rejected,
+          evidenceCards: [],
+          model: modelMeta(result),
+        };
+      }
+      const markerMap: Record<string, number> = {};
+      validation.accepted.forEach((citation, index) => {
+        markerMap[`[E${index + 1}]`] = citation.pointer.passageId;
+      });
+      const markers = Object.keys(markerMap).join('');
+      return {
+        ok: true,
+        applied: true,
+        text: `${body}${markers ? `\n${markers}` : ''}`,
+        markerMap,
+        evidenceCards: cardsFromCitations(validation.accepted, ctx, {
+          claim: body, verdict: 'support', draftId: parsed.draftId,
+        }),
+        rejected: validation.rejected,
+        note: data.note ?? '',
+        model: modelMeta(result),
+      };
+    },
+  },
+  {
+    name: 'parse_references',
+    description: 'Parse the first References / Bibliography / Works Cited block into structured entries for a references sidebar.',
+    schema: parseReferencesSchema,
+    handler: async (args) => {
+      const parsed = parseReferencesSchema.parse(args);
+      const all = parseBibliography(parsed.text);
+      const query = parsed.query?.trim().toLowerCase();
+      const entries = query
+        ? all.filter((entry) => [entry.key, entry.label, entry.authors, entry.year, entry.raw]
+            .some((value) => value?.toLowerCase().includes(query)))
+        : all;
+      return { ok: true, count: entries.length, total: all.length, entries };
+    },
+  },
+  {
+    name: 'get_usage',
+    description: 'Report local AI usage from the built-in accounting ledger, with a self-hosted quota shell instead of paid memberships.',
+    schema: getUsageSchema,
+    handler: async (args, ctx) => {
+      const parsed = getUsageSchema.parse(args);
+      const since = parsed.since ?? monthStartUtc();
+      const summary = ctx.store.usageSummary(since);
+      const quota = ctx.config.usage?.monthlyTokenQuota ?? 0;
+      return {
+        ok: true,
+        account: {
+          mode: 'local',
+          plan: 'self-hosted',
+          deviceBound: false,
+          billing: 'none',
+          quota,
+          since,
+          remaining: quota > 0 ? Math.max(0, quota - summary.totalTokens) : null,
+        },
+        summary,
+      };
+    },
+  },
+];
+
+export function findTool(name: string): ToolDefinition | undefined {
+  return tools.find((tool) => tool.name === name);
+}

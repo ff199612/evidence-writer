@@ -1,0 +1,306 @@
+export type LibraryScope = 'project' | 'general' | 'mcp';
+
+export interface LibraryView {
+  id: number;
+  name: string;
+  description?: string;
+  scope: LibraryScope;
+  draftId: number | null;
+  documentCount?: number;
+  passageCount?: number;
+}
+
+export interface McpSourceView {
+  id: number;
+  name: string;
+  transport: 'stdio' | 'http';
+  command: string;
+  args: string[];
+  url: string;
+  headers: Record<string, string>;
+  toolName: string;
+  enabled: boolean;
+  description: string;
+}
+
+export type TierKey = 'project' | 'general' | 'mcp' | 'sag';
+
+/** Tiers that can produce verifiable evidence. MCP is comparison-only. */
+export type EvidenceTier = 'project' | 'general' | 'sag';
+
+export interface TieredResult {
+  query: string;
+  count: number;
+  counts: Record<TierKey, number>;
+  tiers: Record<TierKey, SearchHit[]>;
+  warnings: string[];
+  citationNote?: string;
+}
+
+export interface SearchHit {
+  source: 'local' | 'sag' | 'mcp';
+  tier?: TierKey;
+  libraryId?: number;
+  libraryName?: string;
+  mcpSourceId?: number;
+  mcpSourceName?: string;
+  url?: string;
+  score?: number;
+  passageId?: number;
+  documentId?: number | null;
+  title?: string;
+  path: string;
+  fileHash?: string;
+  offsetStart?: number;
+  offsetEnd?: number;
+  heading?: string;
+  page?: number;
+  startLine?: number;
+  endLine?: number;
+  lineStart?: number;
+  lineEnd?: number;
+  sourceKind?: 'local' | 'sag';
+  text: string;
+  rank?: number;
+  warning?: string;
+}
+
+export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
+
+export interface EvidenceCardView {
+  id: number;
+  passageId?: number;
+  draftId: number | null;
+  documentId: number | null;
+  claim: string;
+  verdict: Verdict;
+  path: string;
+  fileHash: string;
+  offsetStart: number;
+  offsetEnd: number;
+  page: number;
+  sourceKind?: 'local' | 'sag';
+  tier?: 'project' | 'general' | 'sag';
+  libraryId?: number | null;
+  libraryName?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  quote: string;
+  quoteExact: boolean;
+  confidence: number;
+  stale?: boolean;
+  staleReason?: string;
+  reviewStatus?: 'pending' | 'accepted' | 'superseded' | 'reviewed';
+  decisionId?: number | null;
+  suggestion?: string;
+  suggestionSource?: '' | 'model' | 'rule';
+  suggestionTarget?: string;
+  suggestionStatus?: 'pending' | 'accepted' | 'dismissed';
+}
+
+/** One-click adoption request passed from a card to the editor. */
+export interface CardAdoptionRequest {
+  cardId: number;
+  target: string;
+  replacement: string;
+  token: number;
+}
+
+export type ConflictAction = 'accept_support' | 'accept_contradict' | 'accept_qualify' | 'keep_both' | 'dismiss';
+
+export interface ConflictDecision {
+  id: number;
+  draft_id: number;
+  claim_key: string;
+  claim: string;
+  action: ConflictAction;
+  note: string;
+  card_ids: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConflictGroup {
+  key: string;
+  claim: string;
+  verdicts: string[];
+  counts: Record<string, number>;
+  cards: Array<{
+    id: number; verdict: string; claim?: string; quote?: string; path?: string;
+    page?: number; lineStart?: number; lineEnd?: number;
+    reviewStatus?: string; decisionId?: number | null;
+  }>;
+  severity: 'high' | 'medium';
+  reason: string;
+}
+
+export interface BatchProblem {
+  index: number;
+  text: string;
+  verdict: Verdict;
+  reason: string;
+}
+
+export interface BatchResult {
+  ok: boolean;
+  total: number;
+  distribution: Record<Verdict, number>;
+  paragraphs: Array<{
+    index: number;
+    text: string;
+    verdict: Verdict;
+    reason: string;
+    confidence?: number;
+    evidenceCards: EvidenceCardView[];
+    rejected: unknown[];
+    skipped: boolean;
+  }>;
+  problemParagraphs: BatchProblem[];
+  conflicts: ConflictGroup[];
+  error?: string;
+}
+
+export interface Draft {
+  id: number;
+  title: string;
+  content: string;
+  updated_at: string;
+}
+
+/** Editable project document plus its bound project-scoped evidence library. */
+export interface ProjectView extends Draft {
+  libraryId: number;
+  libraryName: string;
+  documentCount: number;
+  passageCount: number;
+}
+
+export interface Status {
+  dataDir: string;
+  model: {
+    available: boolean;
+    message: string;
+    endpoint: string;
+    model: string;
+    apiKeySet: boolean;
+    configuredInUi: boolean;
+  };
+  modelProbe: { ok: boolean; models: string[]; message: string } | null;
+  sag: { available: boolean; message: string };
+  pdf: { available: boolean; message: string };
+}
+
+export interface AskMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface BibliographyEntry {
+  key: string;
+  label: string;
+  raw: string;
+  authors?: string;
+  year?: string;
+  title?: string;
+}
+
+export interface UsageBucket {
+  name: string;
+  calls: number;
+  totalTokens: number;
+}
+
+export interface CacheStats {
+  entries: number;
+  hits: number;
+  byTool: Array<{ tool: string; entries: number; hits: number }>;
+}
+
+export interface UsageData {
+  ok: boolean;
+  account: {
+    mode: string;
+    plan: string;
+    deviceBound: boolean;
+    billing: string;
+    quota: number;
+    since: string;
+    remaining: number | null;
+  };
+  summary: {
+    calls: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    byTool: UsageBucket[];
+    byModel: UsageBucket[];
+  };
+}
+
+export interface Suggestion {
+  text: string;
+  evidenceBacked: boolean;
+  warning?: string;
+}
+
+export interface EditorInsertion {
+  html: string;
+  mode: 'insert' | 'replace';
+  from?: number;
+  to?: number;
+  token: number;
+}
+
+export interface EditorRange {
+  from: number;
+  to: number;
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: init?.body ? { 'Content-Type': 'application/json', ...(init.headers ?? {}) } : init?.headers,
+  });
+  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (!response.ok || (payload.ok === false && payload.error)) {
+    throw new Error(String(payload.error ?? `HTTP ${response.status}`));
+  }
+  return payload as T;
+}
+
+export function post<T>(path: string, body: unknown): Promise<T> {
+  return api<T>(path, { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function put<T>(path: string, body: unknown): Promise<T> {
+  return api<T>(path, { method: 'PUT', body: JSON.stringify(body) });
+}
+
+export function patch<T>(path: string, body: unknown): Promise<T> {
+  return api<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+}
+
+export function del<T>(path: string): Promise<T> {
+  return api<T>(path, { method: 'DELETE' });
+}
+
+export async function download(path: string, body: unknown, filename: string): Promise<void> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(payload.error ?? `HTTP ${response.status}`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
