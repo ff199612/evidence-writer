@@ -743,14 +743,20 @@ export function createWebApp(
 
   app.post('/api/web-search/test', wrap(async (req, res) => {
     const query = String(req.body?.query ?? '').trim() || '证据核查 测试';
-    const previous = config.web?.enabled ?? false;
-    if (config.web && typeof req.body?.enabled === 'boolean') config.web.enabled = req.body.enabled;
-    try {
-      const result = await searchWeb(config.web ?? defaultWebSearchConfig(), query, 3);
-      res.json({ ok: true, hits: result.hits, warning: result.warning ?? '' });
-    } finally {
-      if (config.web) config.web.enabled = previous;
-    }
+    const base = config.web ?? defaultWebSearchConfig();
+    // Apply UI choices for the duration of the test only; never persist them.
+    // This lets the user preview a provider/key before saving it.
+    const probe: WebSearchConfig = {
+      ...base,
+      enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : base.enabled,
+      provider: req.body?.provider !== undefined ? normalizeProvider(req.body.provider) : base.provider,
+      maxResults: Number.isFinite(req.body?.maxResults) ? Number(req.body.maxResults) : base.maxResults,
+      apiKey: typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()
+        ? req.body.apiKey.trim()
+        : base.apiKey,
+    };
+    const result = await searchWeb(probe, query, 3);
+    res.json({ ok: true, hits: result.hits, warning: result.warning ?? '' });
   }));
 
   app.get('/api/model', wrap(async (_req, res) => {

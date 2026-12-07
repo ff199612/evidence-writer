@@ -7,7 +7,7 @@
  * Results are displayable excerpts, never treated as authoritative facts.
  */
 
-export type WebSearchProvider = 'baidu' | 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave';
+export type WebSearchProvider = 'baidu' | 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave' | 'zhihu';
 
 export interface WebSearchConfig {
   enabled: boolean;
@@ -30,7 +30,7 @@ export interface WebSearchResult {
   warning?: string;
 }
 
-const PROVIDERS: WebSearchProvider[] = ['baidu', 'bing', 'duckduckgo', 'tavily', 'serper', 'brave'];
+const PROVIDERS: WebSearchProvider[] = ['baidu', 'bing', 'duckduckgo', 'tavily', 'serper', 'brave', 'zhihu'];
 
 export function normalizeProvider(value: unknown): WebSearchProvider {
   return PROVIDERS.includes(value as WebSearchProvider) ? value as WebSearchProvider : 'baidu';
@@ -157,6 +157,52 @@ function parseBaidu(html: string, limit: number): WebSearchHit[] {
   return hits;
 }
 
+/**
+ * Zhihu Open Platform global search (real whole-web index, not zhihu.com-only):
+ * GET /api/v1/content/global_search?Query=&Count=&Filter=&SearchDB=
+ * Bearer auth via ZHIHU_ACCESS_SECRET. Results carry author and long content
+ * excerpts, which verify far better against Chinese claims than HTML scraping.
+ * The endpoint key is never persisted by evidence-writer: prefer the process
+ * environment, then fall back to the in-memory config key supplied by the UI.
+ */
+const ZHIHU_ENDPOINT = 'https://developer.zhihu.com/api/v1/content/global_search';
+const ZHIHU_COUNT_CAP = 20;
+
+interface ZhihuHit {
+  Title?: string;
+  Url?: string;
+  ContentText?: string;
+  AuthorName?: string;
+  EditTime?: number;
+}
+
+function parseZhihu(payload: unknown, limit: number): WebSearchHit[] {
+  const root = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+  const data = root.Data && typeof root.Data === 'object' ? root.Data as Record<string, unknown> : {};
+  const items = Array.isArray(data.Items) ? data.Items as ZhihuHit[] : [];
+  const hits: WebSearchHit[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const url = String(item.Url ?? '').trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const title = String(item.Title ?? '').trim();
+    const author = String(item.AuthorName ?? '').trim();
+    let snippet = String(item.ContentText ?? '').trim();
+    if (author) snippet = `作者：${author}\n${snippet}`;
+    hits.push({
+      title: title.slice(0, 240) || url,
+      url: url.slice(0, 2000),
+      snippet: decodeEntities(snippet).slice(0, 3000),
+      engine: 'zhihu',
+      fetchedAt: new Date().toISOString(),
+    });
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
+
 async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -269,6 +315,31 @@ export async function searchWeb(
       } finally {
         clearTimeout(timer);
       }
+    }
+
+    if (config.provider === 'zhihu') {
+      // Key comes from the process environment first so it never has to be
+      // typed into (or persisted by) the UI. The UI-supplied key is a fallback.
+      const key = (process.env.ZHIHU_ACCESS_SECRET ?? '').trim() || config.apiKey.trim();
+      if (!key) {
+        return {
+          hits: [],
+          warning: '知乎全网搜索需要 Access Secret：设置环境变量 ZHIHU_ACCESS_SECRET，或在设置里填写 API Key',
+        };
+      }
+      const params = new URLSearchParams({
+        Query: term,
+        Count: String(Math.min(cap, ZHIHU_COUNT_CAP)),
+      });
+      const override = (process.env.ZHIHU_GLOBAL_SEARCH_URL ?? '').trim();
+      const endpoint = override || ZHIHU_ENDPOINT;
+      const payload = await fetchJson(`${endpoint}?${params.toString()}`, {
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'X-Request-Timestamp': String(Math.floor(Date.now() / 1000)),
+        },
+      }, timeoutMs);
+      return { hits: parseZhihu(payload, cap) };
     }
 
     if (!config.apiKey.trim()) {

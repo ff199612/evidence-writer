@@ -1027,7 +1027,8 @@ export function WebSearchSettings({ status, onChanged }: {
               <label>
                 搜索服务
                 <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
-                  <option value="baidu">百度（无需 Key，中文检索最准，推荐）</option>
+                  <option value="zhihu">知乎全网搜索（质量最高，需 Access Secret）</option>
+                  <option value="baidu">百度（无需 Key，中文检索）</option>
                   <option value="bing">Bing（无需 Key，中文长词会退化）</option>
                   <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
                   <option value="tavily">Tavily</option>
@@ -1035,8 +1036,11 @@ export function WebSearchSettings({ status, onChanged }: {
                   <option value="brave">Brave Search</option>
                 </select>
               </label>
+              <p className="hint">
+                知乎全网搜索优先读环境变量 ZHIHU_ACCESS_SECRET（不落盘）；也可在下方填写。返回知乎专栏、门户与政府网站等全网来源，摘要更长、比百科更适合回验。
+              </p>
               <label>
-                API Key（DuckDuckGo 留空）
+                API Key（知乎可留空，走环境变量；DuckDuckGo/百度/Bing 无需）
                 <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)}
                   placeholder={apiKeySet ? '已设置，留空则不修改' : '粘贴搜索服务 Key'} />
               </label>

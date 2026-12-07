@@ -69,7 +69,14 @@ export function loadRuntimeWeb(config: AppConfig): void {
 /** Never return the API key to the UI; only whether one is configured. */
 export function publicWebConfig(config: AppConfig): Omit<WebSearchConfig, 'apiKey'> & { apiKeySet: boolean; configuredInUi: boolean } {
   const { apiKey, ...rest } = config.web ?? defaultWebSearchConfig();
-  return { ...rest, apiKeySet: Boolean(apiKey), configuredInUi: existsSync(runtimeWebPath(config)) };
+  // The Zhihu Open Platform secret is read from the environment and must never
+  // be echoed back; only report whether one is available.
+  const envZhihuKey = (process.env.ZHIHU_ACCESS_SECRET ?? '').trim();
+  return {
+    ...rest,
+    apiKeySet: Boolean(apiKey) || Boolean(envZhihuKey),
+    configuredInUi: existsSync(runtimeWebPath(config)),
+  };
 }
 
 export function saveRuntimeWeb(config: AppConfig, patch: Partial<WebSearchConfig>): WebSearchConfig {
