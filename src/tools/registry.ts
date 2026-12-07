@@ -201,7 +201,7 @@ const checkCitationsSchema = z.object({
 
 const suggestEvidenceSchema = z.object({
   ...evidenceScopeShape,
-  text: z.string().min(1).max(20_000).describe('Current manuscript context used to recall relevant passages'),
+  text: z.string().min(1).max(30_000).describe('Current manuscript context used to recall relevant passages'),
   maxKeywords: z.number().int().min(1).max(12).default(8),
   limit: z.number().int().min(1).max(20).default(12),
   source: z.enum(['local', 'sag', 'both']).default('both'),
@@ -215,14 +215,14 @@ const askWithContextSchema = z.object({
     content: z.string().min(1).max(12_000),
   })).max(20).optional().describe('Optional prior turns for a continuing conversation'),
   query: z.string().min(1).max(2000).optional(),
-  selectionText: z.string().max(6000).optional().describe('Text selected in the editor; context only, never citable as evidence'),
+  selectionText: z.string().max(30_000).optional().describe('Text selected in the editor; context only, never citable as evidence'),
   passageIds: z.array(z.number().int().positive()).max(12).optional(),
   limit: z.number().int().min(1).max(12).default(6),
   draftId: z.number().int().positive().optional(),
 });
 
 const polishWithEvidenceSchema = z.object({
-  text: z.string().min(1).max(12_000).describe('Paragraph to polish; the original is never overwritten automatically'),
+  text: z.string().min(1).max(30_000).describe('Paragraph to polish; the original is never overwritten automatically'),
   instruction: z.string().max(2000).optional().describe('Tone, discourse function, or claim-calibration guidance'),
   query: z.string().min(1).max(2000).optional(),
   passageIds: z.array(z.number().int().positive()).max(12).optional(),
@@ -231,8 +231,8 @@ const polishWithEvidenceSchema = z.object({
 });
 
 const autocompleteSchema = z.object({
-  prefix: z.string().min(1).max(8000).describe('Text immediately before the caret'),
-  suffix: z.string().max(4000).optional().describe('Text immediately after the caret, if any'),
+  prefix: z.string().min(1).max(30_000).describe('Text immediately before the caret'),
+  suffix: z.string().max(30_000).optional().describe('Text immediately after the caret, if any'),
   query: z.string().min(1).max(2000).optional(),
   passageIds: z.array(z.number().int().positive()).max(12).optional(),
   limit: z.number().int().min(1).max(12).default(6),
@@ -240,8 +240,8 @@ const autocompleteSchema = z.object({
 });
 
 const continueWritingSchema = z.object({
-  contextBefore: z.string().min(1).max(12_000),
-  contextAfter: z.string().max(4000).optional(),
+  contextBefore: z.string().min(1).max(30_000),
+  contextAfter: z.string().max(30_000).optional(),
   instruction: z.string().max(2000).optional(),
   query: z.string().min(1).max(2000).optional(),
   passageIds: z.array(z.number().int().positive()).max(12).optional(),
@@ -259,10 +259,10 @@ const cowriteSchema = z.object({
   ...evidenceScopeShape,
   instruction: z.string().min(1).max(2000)
     .describe('Natural-language instruction from the human author, e.g. 压缩成一句 / 补一段证据支撑 / 改成公文语体'),
-  selection: z.string().max(12_000).default('')
+  selection: z.string().max(30_000).default('')
     .describe('Currently selected manuscript text. When empty the whole document is context only.'),
-  contextBefore: z.string().max(12_000).default('').describe('Read-only text before the selection'),
-  contextAfter: z.string().max(4000).default('').describe('Read-only text after the selection'),
+  contextBefore: z.string().max(30_000).default('').describe('Read-only text before the selection'),
+  contextAfter: z.string().max(30_000).default('').describe('Read-only text after the selection'),
   mode: z.enum(['replace', 'insert_after', 'insert_before', 'append']).default('replace')
     .describe('replace only applies when a selection exists; append writes at document end'),
   passageIds: z.array(z.number().int().positive()).max(12).optional(),

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import 'katex/dist/katex.min.css';
-import { useEditor, EditorContent } from '@tiptap/react';
+import { useEditor, useEditorState, EditorContent } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
@@ -314,6 +314,17 @@ export function Editor({
     },
   });
 
+  // Undo/redo availability must be read from a reactive editor-state selector.
+  // Calling editor.can().undo() directly during render does not re-run when a
+  // transaction changes the history, which left the buttons permanently disabled.
+  const { canUndo, canRedo } = useEditorState({
+    editor,
+    selector: ({ editor: instance }) => ({
+      canUndo: instance?.can().undo() ?? false,
+      canRedo: instance?.can().redo() ?? false,
+    }),
+  }) ?? { canUndo: false, canRedo: false };
+
   useEffect(() => {
     if (!editor) return;
     editor.view.dispatch(editor.state.tr.setMeta(editorDecorationsKey, {
@@ -621,8 +632,8 @@ export function Editor({
     <section className="editor-shell" ref={shellRef}>
       <div className="toolbar">
         <div className="toolbar-row toolbar-format">
-          <ToolButton label="↶" title="撤销（Ctrl+Z）" disabled={!editor.can().undo()} onClick={run(() => editor.chain().focus().undo().run())} />
-          <ToolButton label="↷" title="重做（Ctrl+Shift+Z）" disabled={!editor.can().redo()} onClick={run(() => editor.chain().focus().redo().run())} />
+          <ToolButton label="↶ 撤销" title="撤销上一步编辑（Ctrl+Z）" disabled={!canUndo} onClick={run(() => editor.chain().focus().undo().run())} />
+          <ToolButton label="↷ 重做" title="重做（Ctrl+Shift+Z）" disabled={!canRedo} onClick={run(() => editor.chain().focus().redo().run())} />
           <span className="tool-sep" />
           <select
             className="tool-select"
