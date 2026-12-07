@@ -243,8 +243,12 @@ export function createWebApp(
   }));
 
   app.post('/api/mcp-sources/test', wrap(async (req, res) => {
-    const candidate = parseMcpBody(req.body ?? {});
-    const source: McpSource = { ...candidate, id: Number(req.body?.id ?? 0), created_at: '' };
+    // An existing source can be retested by id alone; unsaved candidates still need a name.
+    const id = Number(req.body?.id ?? 0);
+    const saved = Number.isInteger(id) && id > 0 ? store.getMcpSource(id) : undefined;
+    const source: McpSource = saved
+      ? saved
+      : { ...parseMcpBody(req.body ?? {}), id: 0, created_at: '' };
     const query = String(req.body?.query ?? 'evidence');
     const hits = await queryMcpSource(source, query, Number(req.body?.limit ?? 3), 8000);
     res.json({ ok: true, hits });

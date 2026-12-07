@@ -31,7 +31,7 @@ SAG Wiki 是独立的本地维度，与上述阶梯并行收集。
 
 | 项 | 说明 |
 |---|---|
-| 搜索服务 | DuckDuckGo（无需 Key）、Tavily、Serper、Brave Search |
+| 搜索服务 | Bing（无需 Key，国内可达）、DuckDuckGo（无需 Key）、Tavily、Serper、Brave Search |
 | API Key | 后三者必填；只写本地 `web-search.json`，接口只回 `apiKeySet` |
 | 单次结果数 | 1–20，默认 6 |
 | 测试检索 | 用测试词验证连通性，**不修改**已保存的启用状态 |
@@ -55,7 +55,7 @@ curl -X POST http://127.0.0.1:5173/api/web-search/test \
 
 ```bash
 EVIDENCE_WRITER_WEB_SEARCH=1        # 或 true，默认关闭
-WEB_SEARCH_PROVIDER=duckduckgo      # duckduckgo|tavily|serper|brave
+WEB_SEARCH_PROVIDER=bing            # bing|duckduckgo|tavily|serper|brave
 WEB_SEARCH_API_KEY=...
 WEB_SEARCH_TIMEOUT_MS=12000
 WEB_SEARCH_MAX_RESULTS=6
@@ -98,21 +98,24 @@ Word 插件：连接设置里的「允许联网核查兜底」复选框 + 卡片
 
 ## 7. 测试
 
-`tests/p5-6-web.test.ts`（8 项）覆盖：
+`tests/p5-6-web.test.ts`（9 项）覆盖：
 
 - 未启用时**零网络调用**；
 - DuckDuckGo HTML 解析（含 `uddg` 跳转 URL 解码）；
+- Bing HTML 解析（无需 Key，国内可达）；
 - Tavily JSON 解析与失败降级为 warning；
 - 外部快照可回验（URL / 抓取时间 / 文本）；
 - 本地证据充足时不触发联网；
 - `search_tiered` 只有显式请求才返回 web 维度；
 - 设置 API 不回传 API Key，且测试检索不改变持久化开关。
 
-完整套件：**100 tests / 15 files** 全部通过。
+完整套件：**147 tests / 25 files** 全部通过。
+
+真实联网与外部 MCP 的端到端实测见 `docs/external-web-mcp-trial.md`。其中修复了 `/api/mcp-sources/test` 必须重传 `name` 才能复测已保存源的问题：现在可只传 `id`。
 
 ## 8. 已知限制
 
-- DuckDuckGo 方式是解析 HTML 页面，结构变化或网络受限时可能返回空结果；此时建议改用 Tavily / Serper / Brave。
+- DuckDuckGo 方式是解析 HTML 页面，结构变化或网络受限时可能返回空结果（本机代理下 `CONNECT tunnel failed 502`）；此时改用 Bing 或 Tavily / Serper / Brave。Bing 中文长查询的相关性也有限，摘要必须人工点开原文核实。
 - 联网搜索只返回摘要片段，不抓取全文；片段可能过时、片面或被篡改，必须人工点开原文核实。
 - 没有做机构级白名单/审计日志；如果需要合规审计，应在本服务前置网关或改用自建搜索服务。
 - Word 桌面加载项从微软 CDN 加载 Office.js；内网机器需放通该域名或本地化脚本。

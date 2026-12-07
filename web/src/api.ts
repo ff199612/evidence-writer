@@ -31,7 +31,7 @@ export type EvidenceTier = 'project' | 'general' | 'sag' | 'web';
 
 export interface WebSearchConfigView {
   enabled: boolean;
-  provider: 'duckduckgo' | 'tavily' | 'serper' | 'brave';
+  provider: 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave';
   apiKeySet: boolean;
   configuredInUi: boolean;
   timeoutMs: number;

@@ -39,6 +39,8 @@ const server = createServer((req, res) => {
     const quote = firstMatch(user, /text:\n([^\n]+)/).slice(0, 24);
     const isVerifier = system.includes('evidence verifier');
     const isCowriter = system.includes('inline co-writer');
+    // Follow the verifier prompt's rule: external tiers are comparison-only.
+    const externalOnly = /tier:\s*(web|mcp)\b/.test(user);
     const instruction = firstMatch(user, /INSTRUCTION:\n([^\n]+)/)
       || firstMatch(user, /CLAIM:\n([^\n]+)/);
     const content = JSON.stringify(
@@ -51,8 +53,8 @@ const server = createServer((req, res) => {
           }
         : isVerifier
           ? {
-              verdict: 'support',
-              reason: 'mock：原文支持该论断',
+              verdict: externalOnly ? 'qualify' : 'support',
+              reason: externalOnly ? 'mock：外部层级仅供比对，需人工独立核实' : 'mock：原文支持该论断',
               confidence: 0.82,
               evidence: [{ passageId, quote }],
             }

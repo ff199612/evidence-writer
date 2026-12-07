@@ -7,7 +7,7 @@
  * Results are displayable excerpts, never treated as authoritative facts.
  */
 
-export type WebSearchProvider = 'duckduckgo' | 'tavily' | 'serper' | 'brave';
+export type WebSearchProvider = 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave';
 
 export interface WebSearchConfig {
   enabled: boolean;
@@ -30,7 +30,7 @@ export interface WebSearchResult {
   warning?: string;
 }
 
-const PROVIDERS: WebSearchProvider[] = ['duckduckgo', 'tavily', 'serper', 'brave'];
+const PROVIDERS: WebSearchProvider[] = ['bing', 'duckduckgo', 'tavily', 'serper', 'brave'];
 
 export function normalizeProvider(value: unknown): WebSearchProvider {
   return PROVIDERS.includes(value as WebSearchProvider) ? value as WebSearchProvider : 'duckduckgo';
@@ -85,6 +85,32 @@ function parseDuckDuckGo(html: string, limit: number): WebSearchHit[] {
       url,
       snippet: decodeEntities(snippetMatch?.[1] ?? ''),
       engine: 'duckduckgo',
+      fetchedAt: new Date().toISOString(),
+    });
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
+
+/** Bing HTML results; reachable from mainland networks where DuckDuckGo is blocked. */
+function parseBing(html: string, limit: number): WebSearchHit[] {
+  const hits: WebSearchHit[] = [];
+  const blockPattern = /<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>([\s\S]*?)(?=<li[^>]*class="[^"]*b_algo[^"]*"|<\/ol>|$)/gi;
+  const titlePattern = /<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i;
+  const snippetPattern = /<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>([\s\S]*?)<\/p>/i;
+  const fallbackSnippet = /<p[^>]*>([\s\S]*?)<\/p>/i;
+  for (const match of html.matchAll(blockPattern)) {
+    const titleMatch = titlePattern.exec(match[1]);
+    if (!titleMatch) continue;
+    const rawUrl = titleMatch[1];
+    const url = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+    if (!/^https?:\/\//i.test(url)) continue;
+    const snippet = snippetPattern.exec(match[1])?.[1] ?? fallbackSnippet.exec(match[1])?.[1] ?? '';
+    hits.push({
+      title: decodeEntities(titleMatch[2]),
+      url: url.slice(0, 2000),
+      snippet: decodeEntities(snippet).slice(0, 3000),
+      engine: 'bing',
       fetchedAt: new Date().toISOString(),
     });
     if (hits.length >= limit) break;
@@ -161,6 +187,25 @@ export async function searchWeb(
         });
         if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
         return { hits: parseDuckDuckGo(await response.text(), cap) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (config.provider === 'bing') {
+      // No API key: query the public HTML endpoint and keep only displayable excerpts.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(
+          `https://cn.bing.com/search?q=${encodeURIComponent(term)}&setlang=zh-CN`,
+          {
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; evidence-writer/1.0)' },
+          },
+        );
+        if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
+        return { hits: parseBing(await response.text(), cap) };
       } finally {
         clearTimeout(timer);
       }

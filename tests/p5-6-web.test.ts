@@ -40,6 +40,12 @@ const DDG_HTML = `
   <a class="result__snippet">Second excerpt.</a>
 </div>`;
 
+const BING_HTML = `
+<li class="b_algo"><h2><a href="https://example.org/a">Bing result A</a></h2>
+  <p class="b_lineclamp2">Bing excerpt that can be reviewed.</p></li>
+<li class="b_algo"><h2><a href="//example.org/b">Bing result B</a></h2>
+  <p class="b_lineclamp2">Second excerpt.</p></li>`;
+
 describe('P5-6 live web verification', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -65,6 +71,19 @@ describe('P5-6 live web verification', () => {
       expect(result.hits[0].snippet).toContain('supports the claim');
       expect(result.hits[0].engine).toBe('duckduckgo');
       expect(result.hits[0].fetchedAt).toBeTruthy();
+    });
+
+    it('parses Bing HTML without an API key', async () => {
+      const fetchMock = vi.fn(async () => jsonResponse(BING_HTML));
+      vi.stubGlobal('fetch', fetchMock);
+      const config: WebSearchConfig = { ...defaultWebSearchConfig(), enabled: true, provider: 'bing', maxResults: 5 };
+      const result = await searchWeb(config, 'query', 5);
+      expect(result.hits).toHaveLength(2);
+      expect(result.hits[0].engine).toBe('bing');
+      expect(result.hits[0].url).toBe('https://example.org/a');
+      expect(result.hits[0].snippet).toContain('Bing excerpt');
+      expect(result.hits[1].url).toBe('https://example.org/b');
+      expect(String(fetchMock.mock.calls[0][0])).toContain('cn.bing.com');
     });
 
     it('parses Tavily JSON and reports provider failures without throwing', async () => {
