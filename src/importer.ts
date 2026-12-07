@@ -249,6 +249,50 @@ export function paragraphize(text: string): ParagraphInput[] {
   return paragraphs;
 }
 
+/** PDF-extracted "Markdown" files often have no real Markdown blocks at all. */
+export function looksLikeMarkdown(text: string): boolean {
+  const atx = (text.match(/(?:^|\n)\s{0,3}#{1,6}\s+\S/g) ?? []).length;
+  const fences = (text.match(/(?:^|\n)\s*`{3}/g) ?? []).length;
+  const tables = (text.match(/(?:^|\n)\s*\|.*\|\s*(?:\n|$)/g) ?? []).length;
+  const lists = (text.match(/(?:^|\n)\s*(?:[-*+]\s+|\d+\.\s+)\S/g) ?? []).length;
+  // A PDF-extracted charter may contain a stray "#" or four numbered TOC lines;
+  // require enough real Markdown blocks before routing to the structured parser.
+  return atx >= 2 || fences >= 1 || tables >= 1 || lists >= 8;
+}
+
+/**
+ * Split clause-style plain text (articles, chapters) into editable paragraphs.
+ * Without this, a 45k-character charter with only a few blank lines becomes four
+ * giant <p> blocks in the editor and loses every 第X条 boundary.
+ */
+export function paragraphizePlainText(text: string): ParagraphInput[] {
+  const source = text.replace(/\r/g, '');
+  const result: ParagraphInput[] = [];
+  let buffer: string[] = [];
+  const flush = () => {
+    const joined = buffer.join('').trim();
+    buffer = [];
+    if (!joined) return;
+    result.push(...paragraphize(joined));
+  };
+  for (const rawLine of source.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (/^第[一二三四五六七八九十百\d]+[章节篇部]\s*[^\d.]{0,24}$/.test(line)) {
+      flush();
+      result.push({ text: line, heading: true, level: 3 });
+      continue;
+    }
+    if (/^第[一二三四五六七八九十百\d]+条/.test(line)) flush();
+    buffer.push(line);
+  }
+  flush();
+  return result;
+}
+
 const TABLE_DELIMITER = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 
 function splitTableRow(line: string): string[] {
@@ -503,7 +547,9 @@ export async function parseDocument(
   }
   const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
   const markdown = /\.md$/i.test(extname(path)) || /\.markdown$/i.test(extname(path));
-  const paragraphs = markdown ? paragraphizeMarkdown(text) : paragraphize(text);
+  const paragraphs = markdown && looksLikeMarkdown(text)
+    ? paragraphizeMarkdown(text)
+    : paragraphizePlainText(text);
   const split = splitReferences(paragraphs);
   return {
     path, title, kind: 'text', text, paragraphs,

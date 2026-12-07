@@ -951,7 +951,7 @@ export default function App() {
               const result = await post<{ chunks: number; pageCount: number; ocrPages?: number[] }>('/api/import/pdf', {
                 libraryId: activeLibraryId, path,
                 ocrPages: options?.ocrPages,
-                ocrLanguage: options?.ocrLanguage ?? 'chi_sim',
+                ocrLanguage: options?.ocrLanguage,
               });
               setNotice(`已导入 PDF：${result.pageCount} 页 / ${result.chunks} 块${result.ocrPages?.length ? `（OCR ${result.ocrPages.length} 页）` : ''}`);
               refreshLibraries();

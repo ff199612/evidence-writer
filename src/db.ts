@@ -1243,7 +1243,9 @@ export class Store {
       if (doc.file_hash !== card.source_file_hash) {
         return { ...card, ...origin, stale: true, staleReason: '来源文件已更新，引文偏移可能失效' };
       }
-      if (!existsSync(doc.path)) {
+      // Bundle sources are rebuilt from embedded text and live in SQLite; they have no
+      // corresponding file on disk, so a filesystem check would be a false positive.
+      if (!doc.path.startsWith('bundle://') && !existsSync(doc.path)) {
         return { ...card, ...origin, stale: true, staleReason: '来源文件在磁盘上不存在' };
       }
       return { ...card, ...origin, stale: false, staleReason: '' };

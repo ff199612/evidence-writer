@@ -8,7 +8,8 @@ import { Store } from '../src/db.js';
 import { createWebApp } from '../src/web/api.js';
 import { makeConfig } from './mock-model.js';
 import {
-  paragraphize, parseDocxParagraphs, paragraphsToHtml, planImport, splitReferences,
+  paragraphize, paragraphizePlainText, looksLikeMarkdown,
+  parseDocxParagraphs, paragraphsToHtml, planImport, splitReferences,
 } from '../src/importer.js';
 
 function docxBuffer(paragraphs: Array<{ text: string; heading?: boolean }>): Buffer {
@@ -35,6 +36,26 @@ describe('batch importer', () => {
     expect(paragraphs[0]).toEqual({ text: 'Evidence & grounding', heading: true, level: 1 });
     expect(paragraphs[1].heading).toBe(false);
     expect(paragraphs[2].text).toBe('<结论> 需要引用');
+  });
+
+  it('splits clause-style plain text into chapter headings and article paragraphs', () => {
+    const charter = [
+      '《示范银行股份有限公司章程》',
+      '第一章 总 则',
+      '第一条 为规范本行的组织和行为，制定本章程。本行坚持依法合规经营。',
+      '第二条 本行注册名称为示范银行股份有限公司。',
+      '第八条 本行注册资本为人民币21,142,984,272元。',
+      '第十条 董事长为本行的法定代表人。',
+    ].join('\r\n');
+    expect(looksLikeMarkdown(charter)).toBe(false);
+    // A stray heading plus a few numbered TOC rows must not hijack the parser.
+    expect(looksLikeMarkdown('# 章程\n1. 总则\n2. 股东\n3. 董事\n4. 附则')).toBe(false);
+    const paragraphs = paragraphizePlainText(charter);
+    expect(paragraphs.filter((p) => p.heading).map((p) => p.text)).toContain('第一章 总 则');
+    expect(paragraphs.length).toBeGreaterThanOrEqual(4);
+    const html = paragraphsToHtml(paragraphs);
+    expect(html).toContain('<h3>第一章 总 则</h3>');
+    expect(html.match(/<p>/g)!.length).toBeGreaterThanOrEqual(3);
   });
 
   it('balances Markdown bold markers split across DOCX paragraphs', () => {

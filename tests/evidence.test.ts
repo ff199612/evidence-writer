@@ -60,6 +60,42 @@ describe('evidence validation', () => {
     expect(result.rejected[0].reason).toContain('not related to the claim');
   });
 
+  it('rejects an opening-sentence quote that never states the Chinese claim', () => {
+    const opening = '本行于1996年1月29日在北京市工商行政管理局注册登记领取《企业法人营业执照》。';
+    const pointers = [
+      pointer(42, '第八条 本行注册资本为人民币21,142,984,272元。第十条 董事长为本行的法定代表人。'),
+      pointer(43, opening),
+    ];
+    const cases = [
+      { claim: '董事长为本行的法定代表人。', id: 43, quote: opening },
+      { claim: '本行注册资本为人民币21,142,984,272元。', id: 43, quote: opening },
+      {
+        claim: '钟会与姜维入府时，邓艾父子已被缚。', id: 44,
+        quote: '司马昭见了邓艾表章，大怒，即遣人到钟会军前，令会。',
+      },
+    ];
+    for (const item of cases) {
+      const result = validateCitations(
+        [{ passageId: item.id, quote: item.quote }],
+        [...pointers, pointer(item.id, item.quote)],
+        item.claim
+      );
+      expect(result.accepted).toHaveLength(0);
+      expect(result.rejected[0].reason).toContain('not related to the claim');
+    }
+  });
+
+  it('still accepts a quote that carries the decisive number and closing assertion', () => {
+    const text = '系统必须同时支持三种知识库形态，对应本地（MINE）/ 共享（SHARED）/ 订阅（SUBSCRIBED）。';
+    const result = validateCitations(
+      [{ passageId: 5, quote: text }],
+      [pointer(5, text)],
+      '系统必须同时支持本地、共享、订阅三种知识库形态。'
+    );
+    expect(result.accepted).toHaveLength(1);
+    expect(result.accepted[0].quoteExact).toBe(true);
+  });
+
   it('accepts an empty quote but marks it as non-verbatim', () => {
     const pointers = [pointer(2, 'Evidence must be traceable.')];
     const result = validateCitations([{ passageId: 2 }], pointers);

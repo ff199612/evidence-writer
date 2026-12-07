@@ -12,6 +12,65 @@ function firstMatch(content: string, pattern: RegExp): string {
   return content.match(pattern)?.[1] ?? '';
 }
 
+/** Pick the passage and sentence that actually carry the claim's decisive numbers. */
+function pickEvidence(user: string, claim: string): { passageId: number; quote: string } {
+  const fallbackId = Number(firstMatch(user, /passageId:\s*(\d+)/) || 1);
+  const blocks = user.split(/--- passage \d+ ---/).slice(1);
+  if (blocks.length === 0) return { passageId: fallbackId, quote: pickQuote(user, claim) };
+  const digits = claim.replace(/[,\s]/g, '').match(/\d{3,}/g) ?? [];
+  const claimGrams = bigrams(claim);
+  let best = { passageId: fallbackId, quote: '', score: -1 };
+  for (const block of blocks) {
+    const id = Number(firstMatch(block, /passageId:\s*(\d+)/) || fallbackId);
+    const text = block.split('text:\n')[1] ?? '';
+    const quote = pickQuote(`text:\n${text}`, claim);
+    if (!quote) continue;
+    const quoteGrams = bigrams(quote);
+    let score = 0;
+    for (const gram of claimGrams) if (quoteGrams.has(gram)) score += 1;
+    const normalized = quote.replace(/[,\s]/g, '');
+    for (const digit of digits) if (normalized.includes(digit)) score += 10;
+    if (score > best.score) best = { passageId: id, quote, score };
+  }
+  return { passageId: best.passageId, quote: best.quote };
+}
+
+function bigrams(value: string): Set<string> {
+  const chars = value.replace(/[^\u4e00-\u9fff]/g, '');
+  const grams = new Set<string>();
+  for (let i = 0; i + 1 < chars.length; i += 1) grams.add(chars.slice(i, i + 2));
+  return grams;
+}
+
+/**
+ * Pick a real sentence from the supplied passage instead of blindly taking the
+ * first line (which is often a Markdown rule such as `---`). Prefer the sentence
+ * sharing the most bigrams with the claim so the citation is both verbatim and
+ * actually about the assertion.
+ */
+function pickQuote(user: string, claim: string): string {
+  const raw = (user.split('text:\n')[1] ?? '').slice(0, 6_000);
+  const sentences: string[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || /^(?:---|#{1,6}\s|>|\*{3,}|passageId:|source:|offset:|heading:|tier:|self:)/.test(trimmed)) continue;
+    for (const sentence of trimmed.split(/(?<=[。！？；;])/)) {
+      if (sentence.trim().length >= 12) sentences.push(sentence.trim());
+    }
+  }
+  if (sentences.length === 0) return '';
+  const claimGrams = bigrams(claim);
+  let best = sentences[0];
+  let bestScore = -1;
+  for (const sentence of sentences) {
+    const grams = bigrams(sentence);
+    let shared = 0;
+    for (const gram of claimGrams) if (grams.has(gram)) shared += 1;
+    if (shared > bestScore) { best = sentence; bestScore = shared; }
+  }
+  return best.slice(0, 60);
+}
+
 /** Deterministic instruction-aware rewriting so demo logs are not four identical lines. */
 function rewriteForInstruction(instruction: string): string {
   if (/压缩|精简|缩短|一句话/.test(instruction)) return '核验结论应保留可回验的来源指针，论断须与原文逐字对应。';
@@ -35,14 +94,16 @@ const server = createServer((req, res) => {
     const messages = (body.messages ?? []) as Array<{ role: string; content: string }>;
     const system = messages.find((message) => message.role === 'system')?.content ?? '';
     const user = messages.find((message) => message.role === 'user')?.content ?? '';
-    const passageId = Number(firstMatch(user, /passageId:\s*(\d+)/) || 1);
-    const quote = firstMatch(user, /text:\n([^\n]+)/).slice(0, 24);
     const isVerifier = system.includes('evidence verifier');
     const isCowriter = system.includes('inline co-writer');
     // Follow the verifier prompt's rule: external tiers are comparison-only.
     const externalOnly = /tier:\s*(web|mcp)\b/.test(user);
     const instruction = firstMatch(user, /INSTRUCTION:\n([^\n]+)/)
       || firstMatch(user, /CLAIM:\n([^\n]+)/);
+    const claim = firstMatch(user, /CLAIM:\n([^\n]+)/) || instruction;
+    const picked = pickEvidence(user, claim);
+    const passageId = picked.passageId;
+    const quote = picked.quote;
     const content = JSON.stringify(
       isCowriter
         ? {

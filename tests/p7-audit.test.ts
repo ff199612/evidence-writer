@@ -56,6 +56,25 @@ describe('P7-5 read-only library audit', () => {
     expect(ctx.store.listEvidenceCards().length).toBe(before);
   });
 
+  it('classifies derived-library copies separately from real duplicate passages', async () => {
+    const source = ctx.store.createLibrary('source');
+    const derived = ctx.store.createLibrary('核验包导入', '派生', 'general', null, true);
+    const text = '第八条 本行注册资本为人民币二十一亿元。第十条 董事长为本行的法定代表人。';
+    const first = ctx.store.upsertDocument(source.id, join(dir, 'source.txt'), 'Source', text);
+    ctx.store.insertPassages(first.id, [
+      { chunk_index: 0, offset_start: 0, offset_end: text.length, text, heading: '', page: 1 },
+    ]);
+    const second = ctx.store.upsertDocument(derived.id, 'bundle://1/8.txt', 'Rebuilt', text);
+    ctx.store.insertPassages(second.id, [
+      { chunk_index: 0, offset_start: 0, offset_end: text.length, text, heading: '', page: 1 },
+    ]);
+
+    const report = await findTool('audit_library')!.handler({}, ctx) as Record<string, any>;
+    expect(report.issues.duplicates).toHaveLength(0);
+    expect(report.issues.derivedCopies).toHaveLength(1);
+    expect(report.issues.derivedCopies[0].derivedLibrary).toBe('核验包导入');
+  });
+
   it('flags cards whose local source document is gone', async () => {
     ctx.store.addEvidenceCard({
       draft_id: null, claim: '某论断', verdict: 'support', source_document_id: null,

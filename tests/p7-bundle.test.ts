@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/db.js';
@@ -85,6 +85,49 @@ describe('P7-2 verification bundle', () => {
     expect(replayed.results[0].reVerifiedVerdict).toBe('support');
     expect(replayed.note).toContain('不采信');
     expect(ctx.store.listEvidenceCards(draft.id).length).toBe(2);
+  });
+
+  it('makes the bundle self-contained so cards from other passages replay with a real source', async () => {
+    const lib = ctx.store.createLibrary('bundle-self-contained');
+    const first = await findTool('import_text')!.handler({
+      libraryId: lib.id, title: 'First source', text: 'Alpha source paragraph. '.repeat(20),
+      sourcePath: join(dir, 'first.txt'),
+    }, ctx) as { documentId: number };
+    const secondText = 'Beta source paragraph with verifiable citations. '.repeat(20);
+    writeFileSync(join(dir, 'second.txt'), secondText);
+    const second = await findTool('import_text')!.handler({
+      libraryId: lib.id, title: 'Second source', text: secondText,
+      sourcePath: join(dir, 'second.txt'),
+    }, ctx) as { documentId: number };
+    const firstPassage = ctx.store.db.prepare('SELECT id FROM passages WHERE document_id = ? ORDER BY id LIMIT 1')
+      .get(first.documentId) as { id: number };
+    const secondPassage = ctx.store.db.prepare('SELECT id FROM passages WHERE document_id = ? ORDER BY id LIMIT 1')
+      .get(second.documentId) as { id: number };
+    const draft = ctx.store.createDraft('Self-contained bundle draft');
+    ctx.store.addEvidenceCard({
+      draft_id: draft.id, claim: 'Evidence based writing requires verifiable citations.',
+      verdict: 'support', source_document_id: second.documentId,
+      source_path: join(dir, 'second.txt'), source_file_hash: ctx.store.getDocument(second.documentId)!.file_hash,
+      offset_start: 0, offset_end: 60, page: 1, quote: 'verifiable citations', confidence: 0.9,
+      source_kind: 'local', epistemic_status: 'verified_fact', conditions: '仅本地一手证据',
+    });
+
+    // Caller exports only the first passage; the card lives in the second one.
+    const exported = await findTool('export_verification_bundle')!.handler({
+      passageIds: [firstPassage.id], claim: 'Evidence based writing requires verifiable citations.',
+      draftId: draft.id,
+    }, ctx) as Record<string, any>;
+    expect(exported.bundle.evidence.some((item: any) => item.passageId === secondPassage.id)).toBe(true);
+    expect(exported.bundle.historicalCards[0].passageId).toBe(secondPassage.id);
+
+    const replayed = await findTool('import_verification_bundle')!.handler({
+      bundle: exported.json, draftId: draft.id,
+    }, ctx) as Record<string, any>;
+    expect(replayed.results[0].sourceMissing).toBe(false);
+    expect(replayed.cards[0].path).not.toBe('bundle://missing');
+
+    const audit = await findTool('audit_library')!.handler({ draftId: draft.id }, ctx) as Record<string, any>;
+    expect(audit.issues.unsourced).toHaveLength(0);
   });
 
   it('rejects a quote that does not exist in the embedded source text', async () => {

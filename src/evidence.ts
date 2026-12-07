@@ -90,8 +90,54 @@ export function claimQuoteRelevance(claim: string, quote: string): number | unde
   return shared / Math.min(a.size, b.size);
 }
 
-/** A quote with virtually no lexical tie to the claim is a misalignment, not support. */
-export const LOW_RELEVANCE_THRESHOLD = 0.08;
+/** A quote with little lexical tie to the claim is a misalignment, not support. */
+export const LOW_RELEVANCE_THRESHOLD = 0.18;
+
+export interface ClaimQuoteAlignment {
+  aligned: boolean;
+  relevance?: number;
+  reason?: string;
+}
+
+function tailBigrams(value: string): Set<string> {
+  const runs = normalizeText(value).match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  if (runs.length === 0) return new Set();
+  const tail = runs[runs.length - 1].slice(-4);
+  const grams = new Set<string>();
+  for (let i = 0; i + 1 < tail.length; i += 1) grams.add(tail.slice(i, i + 2));
+  return grams;
+}
+
+/**
+ * Stronger guard than raw bigram overlap: a quote must carry the claim's decisive
+ * numbers and its closing assertion (usually the predicate / object of the claim).
+ * This rejects quotes taken from the opening of the right passage that never
+ * actually state the claim, while leaving non-Chinese text to the model.
+ */
+export function claimQuoteAlignment(claim: string, quote: string): ClaimQuoteAlignment {
+  const normalizedClaim = normalizeText(claim);
+  const normalizedQuote = normalizeText(quote);
+  const digits = normalizedClaim.match(/\d{3,}/g) ?? [];
+  for (const digit of digits) {
+    if (!normalizedQuote.includes(digit)) {
+      return { aligned: false, reason: `论断中的数字 ${digit} 未出现在引文` };
+    }
+  }
+  const relevance = claimQuoteRelevance(claim, quote);
+  const tail = tailBigrams(claim);
+  if (tail.size > 0 && (quote.match(/[\u4e00-\u9fff]/g) ?? []).length >= 4) {
+    const quoteGrams = cjkBigrams(quote);
+    let sharedTail = 0;
+    for (const gram of tail) if (quoteGrams.has(gram)) sharedTail += 1;
+    if (sharedTail === 0) {
+      return { aligned: false, relevance, reason: '论断结论词未出现在引文' };
+    }
+  }
+  if (relevance !== undefined && relevance < LOW_RELEVANCE_THRESHOLD) {
+    return { aligned: false, relevance, reason: `字关联过弱 (${relevance.toFixed(3)})` };
+  }
+  return { aligned: true, relevance };
+}
 
 /**
  * Validate every model-produced citation against real stored passages.
@@ -130,9 +176,16 @@ export function validateCitations(
 
     let relevance: number | undefined;
     let lowRelevance = false;
+    let alignment: ClaimQuoteAlignment | undefined;
     if (claim) {
-      relevance = claimQuoteRelevance(claim, quote || pointer.text.slice(0, 240));
-      lowRelevance = relevance !== undefined && relevance < LOW_RELEVANCE_THRESHOLD;
+      if (quote) {
+        alignment = claimQuoteAlignment(claim, quote);
+        relevance = alignment.relevance;
+        lowRelevance = !alignment.aligned;
+      } else {
+        relevance = claimQuoteRelevance(claim, pointer.text.slice(0, 240));
+        lowRelevance = relevance !== undefined && relevance < LOW_RELEVANCE_THRESHOLD;
+      }
     }
 
     if (!quote) {
@@ -157,12 +210,13 @@ export function validateCitations(
       continue;
     }
     if (lowRelevance) {
-      rejected.push({
-        passageId: id, quote, reason: `quote is not related to the claim (relevance ${relevance?.toFixed(3)})`,
-      });
-      continue;
-    }
-    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance });
+        rejected.push({
+          passageId: id, quote,
+          reason: `quote is not related to the claim (${alignment?.reason ?? `relevance ${relevance?.toFixed(3)}`})`,
+        });
+        continue;
+      }
+      accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance });
   }
 
   return { accepted, rejected };

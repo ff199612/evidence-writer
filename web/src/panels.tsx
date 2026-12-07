@@ -46,7 +46,7 @@ export function LibraryPanel({
   tiered: TieredResult | null;
   selected: Set<number>;
   onToggle: (id: number) => void;
-  onImportPdf: (path: string, options?: { ocrPages?: string; ocrLanguage?: 'chi_sim' | 'chi_tra' }) => void;
+  onImportPdf: (path: string, options?: { ocrPages?: string; ocrLanguage?: 'chi_sim' | 'chi_tra' | 'eng' }) => void;
   onImportText: () => void;
   onUploadProject: () => void;
   onManageSources: () => void;
@@ -58,7 +58,7 @@ export function LibraryPanel({
 }) {
   const [pdfPath, setPdfPath] = useState('');
   const [ocrPages, setOcrPages] = useState('');
-  const [ocrLanguage, setOcrLanguage] = useState<'chi_sim' | 'chi_tra'>('chi_sim');
+  const [ocrLanguage, setOcrLanguage] = useState<'chi_sim' | 'chi_tra' | 'eng'>('chi_sim');
   const recallOnly = mode === 'recall';
   const projectLibraries = libraries.filter((lib) => lib.scope === 'project');
   const generalLibraries = libraries.filter((lib) => lib.scope === 'general');
@@ -220,9 +220,10 @@ export function LibraryPanel({
         </div>
         <div className="search-row">
           <input value={ocrPages} onChange={(e) => setOcrPages(e.target.value)} placeholder="可选 OCR 页码，如 1-5,9" />
-          <select value={ocrLanguage} onChange={(e) => setOcrLanguage(e.target.value as 'chi_sim' | 'chi_tra')} aria-label="OCR 语言">
+          <select value={ocrLanguage} onChange={(e) => setOcrLanguage(e.target.value as 'chi_sim' | 'chi_tra' | 'eng')} aria-label="OCR 语言">
             <option value="chi_sim">简体 OCR</option>
             <option value="chi_tra">繁体 OCR</option>
+            <option value="eng">英文 OCR</option>
           </select>
         </div>
         <button type="button" className="text-link" onClick={onImportText} disabled={busy || !activeLibraryId}>＋ 导入示例文本</button>

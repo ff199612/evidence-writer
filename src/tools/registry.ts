@@ -6,7 +6,7 @@ import { sagSearch, checkSagAvailable } from '../sag.js';
 import { extractPdf, checkPdfExtractor } from '../pdf.js';
 import { chunkPdfPages, chunksToSearchText } from '../chunk.js';
 import { normalizePdfPageText, assessTextQuality } from '../pdf-text.js';
-import { ocrLanguageAvailable, recognizePages } from '../ocr.js';
+import { detectOcrLanguage, ocrLanguageAvailable, recognizePages } from '../ocr.js';
 import { fileHash } from '../db.js';
 import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus, EpistemicStatus } from '../db.js';
 import { EXTERNAL_ID_BASE, SAG_ID_BASE } from '../db.js';
@@ -19,8 +19,7 @@ function webConfig(ctx: ToolContext): WebSearchConfig {
 }
 import {
   validateCitations,
-  claimQuoteRelevance,
-  LOW_RELEVANCE_THRESHOLD,
+  claimQuoteAlignment,
   validateParagraphs,
   renderDraft,
   detectConflicts,
@@ -134,8 +133,8 @@ const importPdfSchema = z.object({
   targetChunkSize: z.number().int().min(400).max(6000).default(1600),
   ocrPages: z.string().max(200).optional()
     .describe('Optional 1-based page range to OCR, e.g. "1-5,9". Required when the PDF text layer is unreadable.'),
-  ocrLanguage: z.enum(['chi_sim', 'chi_tra']).default('chi_sim')
-    .describe('OCR language for the selected pages; use chi_tra for traditional-Chinese annual reports.'),
+  ocrLanguage: z.enum(['chi_sim', 'chi_tra', 'eng']).optional()
+    .describe('OCR language for the selected pages; auto-detected from the document when omitted.'),
   allowUnreadable: z.boolean().default(false)
     .describe('Override the garbage-text guard. Off by default: unreadable text is never silently indexed.'),
 });
@@ -305,6 +304,35 @@ const auditLibrarySchema = z.object({
     .describe('CJK bigram Jaccard threshold for near-duplicate passages'),
 });
 
+/** Strip Markdown block markers from passage text while keeping source offsets intact. */
+function cleanChunkText(text: string): string {
+  return text.split('\n')
+    .map((line) => line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/^\s*>\s?/, ''))
+    .filter((line) => !/^\s*(?:---+|\*{3,}|_{3,})\s*$/.test(line))
+    .join('\n')
+    .trim();
+}
+
+/** Find a chapter/article marker inside a long block so its chunks keep a real heading. */
+function headingInText(text: string): string | undefined {
+  for (const line of text.split('\n')) {
+    const heading = headingFromBlock(line);
+    if (heading && /^(?:第[一二三四五六七八九十百\d]+[章节条款篇部]|[一二三四五六七八九十百]+[、.．]|\d+(?:\.\d+){0,3}\s|#{1,6}\s)/.test(heading)) {
+      return heading;
+    }
+  }
+  return undefined;
+}
+
+/** Recognise ATX headings and 第X条/第X章 clause markers as stable passage headings. */
+function headingFromBlock(block: string): string | undefined {
+  const value = cleanChunkText(block);
+  const clause = /^(第[一二三四五六七八九十百\d]+[章节条款篇部])(.*)$/.exec(value);
+  if (clause) return clause[2].trim().length <= 24 ? value : clause[1];
+  if (value.length <= 24 && value.length >= 2 && !/[。；;！？!?]$/.test(value)) return value;
+  return undefined;
+}
+
 /** Split text at paragraph/sentence boundaries, never in the middle of a short paragraph. */
 function chunkText(text: string, size: number): Array<{ offset: number; text: string; heading?: string }> {
   const blocks: Array<{ offset: number; text: string }> = [];
@@ -323,13 +351,15 @@ function chunkText(text: string, size: number): Array<{ offset: number; text: st
 
   const flush = () => {
     if (!buffer.trim()) return;
-    chunks.push({ offset: bufferOffset, text: buffer.trim(), heading: currentHeading || undefined });
+    const local = headingInText(buffer);
+    if (local) currentHeading = local;
+    chunks.push({ offset: bufferOffset, text: cleanChunkText(buffer), heading: currentHeading || undefined });
     buffer = '';
   };
 
   for (const block of blocks) {
-    const isHeading = block.text.length <= 120 && !/[。；;！？!?]$/.test(block.text)
-      && /^(?:[一二三四五六七八九十百]+[、.．]|第[一二三四五六七八九十百\d]+[章节篇部]|\d+(?:\.\d+){0,3}[\s、.]|#{1,6}\s|[A-Z][A-Z\s]{4,60}$|[^。；;！？!?\n]{2,24}$)/.test(block.text);
+    const heading = headingFromBlock(block.text);
+    const isHeading = Boolean(heading);
     if (isHeading && buffer.length >= Math.min(size, 320)) flush();
 
     // A single block can be longer than the requested size (PDF/OCR extractions often
@@ -339,7 +369,10 @@ function chunkText(text: string, size: number): Array<{ offset: number; text: st
       let rest = block.text;
       while (rest.length > size) {
         const cut = findSentenceCut(rest, size);
-        chunks.push({ offset: block.offset + (block.text.length - rest.length), text: rest.slice(0, cut).trim(), heading: currentHeading || undefined });
+        const piece = cleanChunkText(rest.slice(0, cut));
+        const local = headingInText(piece);
+        if (local) currentHeading = local;
+        chunks.push({ offset: block.offset + (block.text.length - rest.length), text: piece, heading: currentHeading || undefined });
         rest = rest.slice(cut);
       }
       buffer = rest;
@@ -355,7 +388,7 @@ function chunkText(text: string, size: number): Array<{ offset: number; text: st
         buffer = candidate;
       }
     }
-    if (isHeading) currentHeading = block.text.replace(/^#{1,6}\s*/, '');
+    if (heading) currentHeading = heading;
   }
   flush();
   return chunks;
@@ -1071,11 +1104,13 @@ export const tools: ToolDefinition[] = [
       if (!extractor.available) throw new Error(extractor.message);
 
       const ocrPages = parsePageRangeSpec(parsed.ocrPages);
-      if (ocrPages.length > 0 && !ocrLanguageAvailable(parsed.ocrLanguage)) {
-        throw new Error(`缺少 ${parsed.ocrLanguage} OCR 语言包，请先安装 @tesseract.js-data/${parsed.ocrLanguage}`);
-      }
       const extraction = await extractPdf(ctx.config, parsed.path, { renderPages: ocrPages });
       if (!extraction.ok) throw new Error(extraction.error ?? 'PDF extraction failed');
+      const detectedLanguage = detectOcrLanguage(extraction.text);
+      const ocrLanguage = parsed.ocrLanguage ?? detectedLanguage;
+      if (ocrPages.length > 0 && !ocrLanguageAvailable(ocrLanguage)) {
+        throw new Error(`缺少 ${ocrLanguage} OCR 语言包，请先安装 @tesseract.js-data/${ocrLanguage}`);
+      }
 
       const rawQuality = extraction.quality ?? assessTextQuality(extraction.text);
       if (!parsed.allowUnreadable && !rawQuality.readable && ocrPages.length === 0) {
@@ -1097,12 +1132,16 @@ export const tools: ToolDefinition[] = [
         if (images.length === 0) {
           throw new Error(`所选页码 ${parsed.ocrPages} 没有可渲染的图像，OCR 未执行`);
         }
-        const recognized = await recognizePages(images, parsed.ocrLanguage);
+        const recognized = await recognizePages(images, ocrLanguage);
         const byPage = new Map(recognized.map((item) => [item.page, item.text]));
-        pages = pages.map((page) => {
-          const text = byPage.get(page.page);
-          return text ? { ...page, text, quality: assessTextQuality(text) } : page;
-        });
+        // Only the OCR-selected pages are indexed. Including the remaining raw pages
+        // in the quality check would make any partial OCR import impossible to pass.
+        pages = pages
+          .filter((page) => wanted.has(page.page))
+          .map((page) => {
+            const text = byPage.get(page.page);
+            return text ? { ...page, text, blocks: [], quality: assessTextQuality(text) } : page;
+          });
         ocrUsed = recognized.map((item) => item.page).sort((a, b) => a - b);
       }
 
@@ -1133,7 +1172,9 @@ export const tools: ToolDefinition[] = [
         headings: [...new Set(chunks.map((c) => c.heading).filter(Boolean))].slice(0, 50),
         textQuality: readableAfter,
         ocrPages: ocrUsed,
-        ocrLanguage: ocrUsed.length ? parsed.ocrLanguage : undefined,
+        ocrLanguage: ocrUsed.length ? ocrLanguage : undefined,
+        ocrLanguageDetected: ocrUsed.length ? detectedLanguage : undefined,
+        indexedPages: pages.map((page) => page.page),
         warning: ocrUsed.length
           ? '所选页由本地 OCR 重建，OCR 结果可能存在识别误差，引用前请人工复核。'
           : 'PDF 硬换行已按段落合并，页码与目录点线已过滤；证据偏移指向归一化后的文本。',
@@ -2362,12 +2403,14 @@ export const tools: ToolDefinition[] = [
       const parsed = auditLibrarySchema.parse(args);
       const rows = ctx.store.db.prepare(`
         SELECT p.id, p.document_id AS documentId, p.text, p.heading, d.library_id AS libraryId,
-               d.path AS documentPath
+               d.path AS documentPath, COALESCE(l.derived, 0) AS libraryDerived, l.name AS libraryName
         FROM passages p JOIN documents d ON d.id = p.document_id
+        JOIN libraries l ON l.id = d.library_id
         ${parsed.libraryId ? 'WHERE d.library_id = ?' : ''}
         ORDER BY p.id LIMIT 500
       `).all(...(parsed.libraryId ? [parsed.libraryId] : [])) as Array<{
-        id: number; documentId: number; text: string; heading: string; libraryId: number; documentPath: string;
+        id: number; documentId: number; text: string; heading: string; libraryId: number;
+        documentPath: string; libraryDerived: number; libraryName: string;
       }>;
       const grams = rows.map((row) => {
         const cleaned = row.text.toLowerCase().replace(/[\s\u3000]+/g, '').replace(/[^\p{L}\p{N}]/gu, '');
@@ -2376,6 +2419,7 @@ export const tools: ToolDefinition[] = [
         return set;
       });
       const duplicates: Array<Record<string, unknown>> = [];
+      const derivedCopies: Array<Record<string, unknown>> = [];
       for (let i = 0; i < rows.length; i += 1) {
         for (let j = i + 1; j < rows.length; j += 1) {
           const a = grams[i];
@@ -2385,14 +2429,29 @@ export const tools: ToolDefinition[] = [
           for (const gram of a) if (b.has(gram)) shared += 1;
           const similarity = shared / (a.size + b.size - shared);
           if (similarity >= parsed.duplicateThreshold) {
-            duplicates.push({
-              passageA: rows[i].id,
-              passageB: rows[j].id,
+            const a = rows[i];
+            const b = rows[j];
+            const derivedCopy = a.libraryId !== b.libraryId
+              && Boolean(a.libraryDerived || b.libraryDerived);
+            const record = {
+              passageA: a.id,
+              passageB: b.id,
               similarity: Number(similarity.toFixed(3)),
-              previewA: rows[i].text.slice(0, 80),
-              previewB: rows[j].text.slice(0, 80),
-              suggestion: '两段高度重合，建议人工确认后合并为一个来源指针',
-            });
+              previewA: a.text.slice(0, 80),
+              previewB: b.text.slice(0, 80),
+              derivedLibrary: derivedCopy ? (a.libraryDerived ? a.libraryName : b.libraryName) : null,
+            };
+            if (derivedCopy) {
+              derivedCopies.push({
+                ...record,
+                suggestion: '派生库副本与源库原文重合，属核验包重建结果，不作为独立证据计数',
+              });
+            } else {
+              duplicates.push({
+                ...record,
+                suggestion: '两段高度重合，建议人工确认后合并为一个来源指针',
+              });
+            }
           }
         }
       }
@@ -2400,21 +2459,28 @@ export const tools: ToolDefinition[] = [
       const cards = ctx.store.listEvidenceCardsWithStatus(parsed.draftId);
       const selfRefs = cards.filter((card) => Boolean(card.self_reference));
       const lowRelevance = cards
-        .map((card) => ({ card, relevance: claimQuoteRelevance(card.claim, card.quote) }))
-        .filter((entry) => typeof entry.relevance === 'number' && entry.relevance < LOW_RELEVANCE_THRESHOLD)
+        .map((card) => ({ card, alignment: claimQuoteAlignment(card.claim, card.quote) }))
+        .filter((entry) => !entry.alignment.aligned)
         .map((entry) => ({
           cardId: entry.card.id,
           claim: entry.card.claim,
           quote: entry.card.quote,
-          relevance: Number(entry.relevance!.toFixed(3)),
-          suggestion: '引文与论断的字面关联很弱，建议重新定位逐字引文',
+          relevance: typeof entry.alignment.relevance === 'number'
+            ? Number(entry.alignment.relevance.toFixed(3)) : null,
+          reason: entry.alignment.reason,
+          suggestion: '引文未包含论断的关键数字或结论词，建议重新定位逐字引文',
         }));
       const stale = cards.filter((card) => card.stale).map((card) => ({
         cardId: card.id, reason: card.staleReason, claim: card.claim,
         suggestion: '来源已变更或消失，需重新导入并核验',
       }));
       const unsourced = cards
-        .filter((card) => card.source_kind === 'local' && (!card.source_document_id || !existsSync(card.source_path)))
+        .filter((card) => {
+          if (card.source_kind !== 'local') return false;
+          if (!card.source_document_id) return true;
+          if (card.source_path.startsWith('bundle://')) return false;
+          return !existsSync(card.source_path);
+        })
         .map((card) => ({
           cardId: card.id, claim: card.claim, path: card.source_path,
           suggestion: '卡片没有可回验的本地来源文档，不得作为结论依据',
@@ -2432,6 +2498,7 @@ export const tools: ToolDefinition[] = [
         },
         issues: {
           duplicates,
+          derivedCopies,
           selfReference: {
             count: selfRefs.length,
             ratio: cards.length ? Number((selfRefs.length / cards.length).toFixed(3)) : 0,
@@ -2454,9 +2521,23 @@ export const tools: ToolDefinition[] = [
     schema: exportVerificationBundleSchema,
     handler: async (args, ctx) => {
       const parsed = exportVerificationBundleSchema.parse(args);
-      const pointers = ctx.store.getEvidencePointers(parsed.passageIds);
-      if (pointers.length === 0) return { ok: false, error: 'No passages found for the supplied IDs' };
+      const requested = ctx.store.getEvidencePointers(parsed.passageIds);
+      if (requested.length === 0) return { ok: false, error: 'No passages found for the supplied IDs' };
       const cards = parsed.draftId ? ctx.store.listEvidenceCards(parsed.draftId) : [];
+      // A replayable bundle must be self-contained: include the source passage behind every
+      // historical card, not only the passages explicitly selected by the caller. Otherwise
+      // replay cannot anchor those cards and writes bundle://missing.
+      const cardAnchor = new Map<string, number>();
+      for (const card of cards) {
+        if (card.source_kind !== 'local' || !card.source_document_id) continue;
+        const row = ctx.store.db.prepare(
+          'SELECT id FROM passages WHERE document_id = ? AND offset_start = ? ORDER BY id LIMIT 1'
+        ).get(card.source_document_id, card.offset_start) as { id: number } | undefined;
+        if (row) cardAnchor.set(`${card.source_document_id}:${card.offset_start}`, row.id);
+      }
+      const pointers = ctx.store.getEvidencePointers(
+        [...new Set([...parsed.passageIds, ...cardAnchor.values()])]
+      );
       const bundle = {
         format: 'evidence-writer/verification-bundle',
         version: 1,
@@ -2477,9 +2558,13 @@ export const tools: ToolDefinition[] = [
           text: p.text,
         })),
         historicalCards: cards.map((c) => {
-          const pointer = pointers.find((p) => p.path === c.source_path && p.offsetStart === c.offset_start);
+          const key = `${c.source_document_id}:${c.offset_start}`;
+          const pointer = pointers.find((p) => p.path === c.source_path && p.offsetStart === c.offset_start)
+            ?? pointers.find((p) => p.passageId === cardAnchor.get(key));
           return {
             passageId: pointer?.passageId ?? null,
+            sourcePath: c.source_path,
+            sourceOffset: c.offset_start,
             claim: c.claim,
             quote: c.quote,
             verdict: c.verdict,
@@ -2534,11 +2619,17 @@ export const tools: ToolDefinition[] = [
       if (derivedLibrary) ctx.store.markLibraryDerived(libraryId);
       const stamp = String(bundle.exportedAt ?? Date.now()).replace(/[^\w-]/g, '_');
       const idMap = new Map<number, number>();
+      // Fallback for bundles exported before historicalCards carried a real passageId:
+      // map the original source path to the rebuilt passage so replay can still anchor it.
+      const originalPathToNewId = new Map<string, number>();
+      const pendingPaths: Array<{ path: string; originalId: number }> = [];
       for (const item of evidence) {
         const text = typeof item.text === 'string' ? item.text : '';
         if (!text.trim()) continue;
         const originalId = Number(item.passageId);
         const path = `bundle://${stamp}/${originalId}.txt`;
+        const originalPath = String(item.path ?? '');
+        if (originalPath) pendingPaths.push({ path: originalPath, originalId });
         const doc = ctx.store.upsertDocument(libraryId, path, String(item.title ?? '核验包证据'), text);
         ctx.store.insertPassages(doc.id, [{
           chunk_index: 0,
@@ -2552,7 +2643,12 @@ export const tools: ToolDefinition[] = [
           'SELECT id FROM passages WHERE document_id = ? ORDER BY id'
         ).all(doc.id) as Array<{ id: number }>;
         const newest = rows[rows.length - 1];
-        if (newest) idMap.set(originalId, newest.id);
+        if (newest) {
+          idMap.set(originalId, newest.id);
+          for (const pending of pendingPaths) {
+            if (pending.originalId === originalId) originalPathToNewId.set(pending.path, newest.id);
+          }
+        }
       }
       if (idMap.size === 0) return { ok: false, error: '核验包中的原文片段为空' };
 
@@ -2566,7 +2662,8 @@ export const tools: ToolDefinition[] = [
       for (const item of historical) {
         const claim = String(item.claim ?? claimFallback).slice(0, 500);
         const quote = String(item.quote ?? '');
-        const newId = idMap.get(Number(item.passageId));
+        const byPath = originalPathToNewId.get(String(item.sourcePath ?? ''));
+        const newId = idMap.get(Number(item.passageId)) ?? byPath;
         const validation = newId
           ? validateCitations([{ passageId: newId, quote }], pointers, claim || undefined)
           : { accepted: [], rejected: [{ passageId: item.passageId, quote, reason: '原文片段未随包提供' }] };
@@ -2677,7 +2774,10 @@ export const tools: ToolDefinition[] = [
         return { ok: false, error: '模型未返回可用的改写文本，正文未改动', model: modelMeta(result) };
       }
 
-      const validation = validateCitations(data.evidence, pointers, selection || parsed.instruction);
+      // The selected text is the rewrite target, not a claim being verified. Use the
+      // verbatim/anchor checks but not the claim-level alignment guard, which would
+      // reject every stylistic rewrite whose selection has no lexical overlap.
+      const validation = validateCitations(data.evidence, pointers);
       let verdict: Verdict = 'unclear';
       if (validation.accepted.length > 0) {
         verdict = downgradeSelfReference('support', validation.accepted, '').verdict;

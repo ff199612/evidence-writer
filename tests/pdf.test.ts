@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { extractPdf } from '../src/pdf.js';
+import { detectOcrLanguage, ocrLanguageAvailable } from '../src/ocr.js';
 import type { AppConfig } from '../src/config.js';
 
 let dir: string;
@@ -43,5 +44,16 @@ describe('extractPdf', () => {
     const result = await extractPdf(config, join(dir, 'missing.pdf'));
     expect(result.ok).toBe(false);
     expect(result.error).toContain('not found');
+  });
+});
+
+describe('offline OCR language selection', () => {
+  it('ships all three local traineddata packages and detects the right language', () => {
+    expect(ocrLanguageAvailable('chi_sim')).toBe(true);
+    expect(ocrLanguageAvailable('chi_tra')).toBe(true);
+    expect(ocrLanguageAvailable('eng')).toBe(true);
+    expect(detectOcrLanguage('股份代號：1810（港幣櫃台）及人民幣櫃台')).toBe('chi_tra');
+    expect(detectOcrLanguage('Xiaomi Corporation 2025 Annual Report revenue increased')).toBe('eng');
+    expect(detectOcrLanguage('本行注册资本为人民币一百亿元')).toBe('chi_sim');
   });
 });

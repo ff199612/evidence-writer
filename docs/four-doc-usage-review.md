@@ -169,3 +169,84 @@
 复验链路账本：16 次模型调用、42,137 token（双写 6 次 / 21,269 token），双写审计 6 条；三份可导入文稿全流程无失败步骤。剩余边界未变：真实模型质量、繁体 OCR 实际识别率、联网与外部 MCP 均未在本轮验证；繁体语言包 `@tesseract.js-data/chi_tra` 已随 `import_pdf` 的 `ocrPages`/`ocrLanguage` 提供本地入口，但小米年报本次走的是「拒绝索引」而非 OCR 回放。
 
 全量工程验证：`build`、`typecheck:web`、`test`（25 文件 / **146 passed**）、`smoke`、`build:web`、`typecheck:addin`、`build:addin` 全部通过，`npm audit` 0 漏洞。
+
+---
+
+## 8. 全量修复后再次实测（2026-12-07 10:12 GMT+8）
+
+> 代码基线：`dfa5cb0`（含第 7 节全部修复 + Bing 联网层 + MCP 测试端点修复）。
+> 环境：Web `127.0.0.1:5195`，mock 模型 `127.0.0.1:5205`，全新数据目录 `.tmp-four-docs/data-retest`。
+> 脚本：`.tmp-four-docs/verify-four-retest.mjs`；诊断：`.tmp-four-docs/diagnose-retest.mjs`；结果：`.tmp-four-docs/retest/four-result.json`、`diagnose.json`。
+> 本节同样**未改动产品代码**，只修正了实测脚本读取审计字段的路径。
+
+### 8.1 四份文稿结果
+
+| 文稿 | 导入 | passage | 正文结构 | 核验 | 导出 |
+|---|---|---:|---|---|---|
+| 需求文档 MD | 通过 | 31 | H1 1 / H2 16 / H3 37 / 表格 14 | 2 条均 `unclear`（引文 `---` 被回验拒绝） | 30,527 B，14 张表 |
+| 银行章程 MD | 通过 | 74 | 44,953 字符（4 段），0 标题 | 2 条 `qualify / working_hypothesis`，但引文与论断弱相关 | 47,658 B |
+| 小米年报 PDF | **默认拒绝索引** | — | 常用字符 0.5024 / 乱码 0.4976 | 无证据，不生成卡片 | — |
+| 章回小说 DOCX | 通过 | 15 | 198 段，无标题 | 1 条 `qualify / working_hypothesis` | 25,638 B，脱敏命中 16 处 |
+
+全链路无失败步骤；模型账本 8 次调用 / 20,003 token，缓存 5 条、0 命中，双写审计 3 条。小说导出中手机号、姓名、学号、机构关键词均消失。
+
+### 8.2 新发现（按严重度）
+
+**A. 核验包回放卡片仍全部落到 `bundle://missing`（P0）**
+诊断确认 3 张回放卡片的 `source_path` 都是 `bundle://missing`，审计同时报 `unsourced=3`、`stale=3`——回放出来的证据按产品自己的规则「不得作为结论依据」，等于核验包回放不可用。根因在 `import_verification_bundle`：重建的原文路径是 `bundle://<stamp>/<id>.txt`，而 `historicalCards` 携带的是导出时的原文件路径，用 `pointers.find(p => p.path === c.source_path)` 必然找不到，于是走回退值。第 7 节的 P1-4 只覆盖了「引文不匹配」分支，没覆盖这里。
+
+**B. 引文与论断弱相关仍被接受（P0）**
+章程「董事长为本行的法定代表人」和「注册资本为 21,142,984,272 元」，两条卡片引文都是 `本行于1996年1月29日在北京市工商行政管理局`；小说「邓艾父子已被缚」的引文是 `司马昭见了邓艾表章，大怒…`。三条均 `quoteExact=true` 且判 `qualify`，审计 `lowRelevance=[]`。引文确实在命中的 passage 里（章程 passage 42 同时包含第八条、第十条），但模型挑的是 passage 开头，相关性阈值 0.08 没有拦住。这会产生「有出处、但出处不支持论断」的卡片，比没有卡片更容易误导。
+
+**C. OCR 兜底对英文年报无效（P1）**
+显式指定 `ocrPages: "1"`、`ocrLanguage: "chi_sim"` 后仍被拒：`OCR 后文本仍不可读（常用字符占比 0.5038，乱码占比 0.4962）`。两处原因：`import_pdf` 的 `ocrLanguage` 只允许 `chi_sim/chi_tra`，没有 `eng`；可读性判据只统计常用汉字，英文年报即使识别正确也会被判乱码。
+
+**D. passage 结构与写作台正文结构脱节（P1）**
+章程 passage 的 `heading` 全部是书名《示范银行股份有限公司章程》，正文里的「第八条 / 第十条」没进标题字段；需求文档 passage 文本仍带 `---`、`##` 等 Markdown 标记。写作台 HTML 结构是对的（H1/H2/H3/表格齐全），但检索命中与引文展示用的是另一套带标记的粗切文本，两套表示不统一。章程 44,953 字符只合成 4 个 `<p>`，长文编辑体验差。
+
+**E. 审计重复噪声（P1）**
+全库只读审计发现 3 组 `similarity=1.0`：需求文档 15/123、31/32，章程 74/107。其中 31/32 是同一附录被切成两块，15/123 与 74/107 是派生库副本与源库重复。后者不应报为「重复证据」，应标记为「派生副本」。
+
+**F. mock 模型固定返回 `---` 作为引文（P2）**
+需求文档两条核验被拒的原因是 `{"passageId":6,"quote":"---","reason":"quote does not appear in the source passage"}`——服务端守卫正确工作，是测试夹具失真，影响演示与回归判断。
+
+### 8.3 优化建议
+
+| 优先级 | 建议 | 具体落点 | 验收标准 |
+|---|---|---|---|
+| P0 | 核验包回放回填来源路径 | `import_verification_bundle` 建立 `原路径 → bundle:// 路径` 映射；历史卡片优先用重建路径；`sourceMissing` 与 `citationInvalid` 分开 | 回放卡片不再出现 `bundle://missing`，审计 `unsourced=0` |
+| P0 | 收紧引文相关性 | `LOW_RELEVANCE_THRESHOLD` 提至 0.15–0.20；增加数字/专名一致性检查（论断含数字而引文无同数字则拒）；引文应落在论断关键词附近 | 8.2-B 三条不再生成 `qualify` 卡片；审计 `lowRelevance` 能捕获 |
+| P1 | OCR 支持英文与语言自适应 | 引入 `@tesseract.js-data/eng`；按语言分支质量判据（英文按可打印词率），按文档检测主语言 | 小米年报第 1 页 OCR 后可建立索引且不报乱码 |
+| P1 | 统一 passage 与正文结构 | `chunkText` 复用 `importer` 的结构化结果，剥离 Markdown 标记，用真实章节标题作 heading；长文按段落/条目切 `<p>` | 章程 heading 出现「第八条」等；需求文档 passage 不含 `---`/`##` |
+| P1 | 审计排除派生副本 | `audit_library` 跳过 derived 库与源库的跨库重复，单独列「派生副本」提示 | 重复组从 3 降到 1（31/32 真重复） |
+| P2 | 修正 mock 引文与缓存复测 | mock 从传入 passage 取前 40 字作引文；同一 claim 连续调用两次验证缓存命中 | 需求文档两条核验生成卡片；缓存 `hits>0` |
+
+### 8.4 本轮确认有效的部分
+
+- 默认拒绝小米年报索引、同源自证一律降级 `qualify / working_hypothesis`、脱敏导出、Markdown 结构保真、分层检索 tiers 统计、双写审计日志，均按预期工作。
+- 服务端引文回验不是摆设：`quote="---"` 被真实拒绝并判 `unclear`，没有因为 mock 声称「原文支持」就放行。
+- 小说导出脱敏命中 16 处；需求文档导出保留 14 张表格。
+- 未验证边界不变：真实云端/本地大模型、真实 OCR 识别率（英文）、联网与外部 MCP 的中文长查询相关性。
+
+---
+
+## 9. 六项优化建议全部实施与复验（2026-12-07 10:40 GMT+8）
+
+> 用户确认「全部同意」后实施。环境：Web `5201`、mock 模型 `5208`，全新数据目录 `.tmp-four-docs/data-final4`；脚本 `.tmp-four-docs/verify-four-final.mjs`，结果 `.tmp-four-docs/final/four-result.json`。
+> 本节**改动了产品代码**，改动后四份文稿全链路重新跑通。
+
+| 建议 | 实施落点 | 复验结果 |
+|---|---|---|
+| P0-1 核验包回放 | 导出时自动把历史卡片引用的 passage 纳入 evidence 并写真实 `passageId`/`sourcePath`；回放按 id 或原路径双路锚定；`bundle://` 来源不再按磁盘文件判 stale/unsourced | 回放卡片 verdict 全部 `support`；审计 `stale=0`、`unsourced=0`；新增回归测试 1 项 |
+| P0-2 引文相关性 | 阈值 0.08 → 0.18；新增 `claimQuoteAlignment`，要求引文包含论断关键数字与结尾结论词；审计复用同一判据 | 章程两条引文变为「第十条 董事长为本行的法定代表人」「第八条 本行注册资本为…」；小说引文变为「钟会与姜维入府，见邓艾父子已被缚…」；`lowRelevance` 判据生效 |
+| P1-1 OCR 英文与自适应 | 安装 `@tesseract.js-data/eng`；`ocrLanguage` 支持 `chi_sim/chi_tra/eng` 且可省略自动检测；指定 `ocrPages` 时只索引这些页 | 小米年报第 1 页自动识别为 `chi_tra`，可读率 **0.9583**，成功建立 1 页索引；Three language packs 回归测试通过 |
+| P1-2 passage 与正文结构统一 | `looksLikeMarkdown` 改为结构计数阈值；无 Markdown 的 .md 走 `paragraphizePlainText` 按条款切段；`chunkText` 剥离 `---`/`##` 标记并用「第X条/第X章」作 heading | 章程正文 **4 → 265 段**、H3 标题 40 个；检索 heading 从统一书名变为「第五条 / 第一章 / 第四章」；需求文档 passage 不再带 `---`/`##` |
+| P1-3 派生副本单列 | 审计 SQL 带出 `libraries.derived`，跨库重合且一侧派生时写入 `issues.derivedCopies`，不计入 `duplicates` | 三份可导入文稿 `duplicateGroups=0`；派生副本分别为 0 / 2 / 4 条单列 |
+| P2-1 mock 引文与缓存 | mock 从 evidence 块挑与论断最相关、且含关键数字的逐字句；双写改用逐字回验（选区不是论断，不套断言级对齐）；复测脚本加重复核验 | 三份文稿双写均 `qualify` 且各生成 1 张卡片；缓存 `entries=5, hits=6`；需求文档首条核验生成卡片 |
+
+复验账本：8 次模型调用 / 19,271 token，缓存 5 条命中 6 次，双写审计 3 条，四份文稿无失败步骤（小米年报按设计拒绝默认导入并走 OCR 兜底）。
+
+**遗留与边界**
+- 需求文档第二条 `role_type=10000` 仍为 `unclear`：mock 挑到的引文缺关键数字，服务端守卫按新规则正确拒绝。这是守卫生效的证明，不是漏判；真实模型若挑中附录 B 表格行即可通过。
+- 本机 vitest 默认 fork worker 偶发 `Timeout waiting for worker to respond`（资源竞争），用 `npx vitest run --root . --maxWorkers=2` 可稳定通过；与产品代码无关。
+- 最终工程验证：build、typecheck:web、**153 tests / 25 files**（`--maxWorkers=2`）、smoke、build:web、typecheck:addin、build:addin 全过，`npm audit` 0 漏洞。

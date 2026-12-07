@@ -25,9 +25,25 @@ export interface OcrResult {
   language: string;
 }
 
-export type OcrLanguage = 'chi_sim' | 'chi_tra';
+export type OcrLanguage = 'chi_sim' | 'chi_tra' | 'eng';
 
 const workers = new Map<OcrLanguage, Promise<Worker>>();
+
+/**
+ * Pick an OCR language from the document's own text sample. Latin-dominant PDFs
+ * (e.g. English annual reports) would otherwise be recognised with a Chinese
+ * traineddata and rejected as garbled. Traditional characters take precedence
+ * over simplified when both are present.
+ */
+export function detectOcrLanguage(sample: string): OcrLanguage {
+  const text = sample.slice(0, 8_000);
+  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  if (latin >= 30 && latin >= cjk * 2) return 'eng';
+  const traditional = (text.match(/[體國會產權銀買賣東車無為與長門問題號幣櫃證報營業務馬鳥魚頁風飛食首香]/g) ?? []).length;
+  if (traditional >= 3) return 'chi_tra';
+  return 'chi_sim';
+}
 
 export function ocrLanguageAvailable(language: OcrLanguage): boolean {
   try {
