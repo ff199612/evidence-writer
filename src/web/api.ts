@@ -136,11 +136,46 @@ export function createWebApp(
   // Base64 file uploads expand by ~33%; batch import needs more headroom than plain JSON.
   app.use(express.json({ limit: '96mb' }));
 
+  // Self-referential cards restate the manuscript itself and can never
+  // independently support a claim. Strip them from every UI-facing response;
+  // verdicts, reasons and counters are computed before this point and stay intact.
+  // Work on shallow copies so the verification cache (which holds the original
+  // object graph) is never mutated.
+  const stripSelfRef = (value: unknown): unknown => {
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map((item) => stripSelfRef(item));
+    const record = value as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...record };
+    if (Array.isArray(record.evidenceCards)) {
+      next.evidenceCards = record.evidenceCards
+        .filter((card) => !(card && typeof card === 'object'
+          && (card as Record<string, unknown>).selfReference === true))
+        .map((card) => stripSelfRef(card));
+    }
+    if (Array.isArray(record.paragraphs)) {
+      next.paragraphs = record.paragraphs.map((p) => stripSelfRef(p));
+    }
+    if (Array.isArray(record.conflicts)) {
+      next.conflicts = record.conflicts.map((group) => {
+        if (!group || typeof group !== 'object') return group;
+        const g = group as Record<string, unknown>;
+        if (!Array.isArray(g.cards)) return g;
+        return {
+          ...g,
+          cards: (g.cards as unknown[]).filter((card) => !(card && typeof card === 'object'
+            && (card as Record<string, unknown>).selfReference === true)),
+        };
+      });
+    }
+    return next;
+  };
+
   const call = async (name: string, args: Record<string, unknown>) => {
     const tool = findTool(name);
     if (!tool) throw new Error(`Unknown tool: ${name}`);
     const parsed = tool.schema.parse(args);
-    return tool.handler(parsed, { store, config });
+    const result = await tool.handler(parsed, { store, config });
+    return stripSelfRef(result);
   };
 
   const importOne: ImportOne = async (libraryId, kind, path, title, text) => {
@@ -634,7 +669,12 @@ export function createWebApp(
 
   app.get('/api/cards', wrap(async (req, res) => {
     const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
-    res.json({ ok: true, cards: store.listEvidenceCardsWithStatus(draftId).map(cardView) });
+    // Self-referential cards only restate the manuscript itself and can never
+    // independently support a claim; never expose them to the evidence UI.
+    const cards = store.listEvidenceCardsWithStatus(draftId)
+      .filter((card) => !card.self_reference)
+      .map(cardView);
+    res.json({ ok: true, cards });
   }));
 
   app.post('/api/cards/:id/suggestion', wrap(async (req, res) => {
