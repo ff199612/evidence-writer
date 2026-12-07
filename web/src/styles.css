@@ -856,6 +856,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .topbar-nav button {
   border: 0; background: transparent; color: var(--ink-soft);
   padding: 7px 13px; border-radius: 18px; font-size: 12px; font-weight: 600;
+  white-space: nowrap; flex: 0 0 auto;
 }
 .topbar-nav button:hover { background: var(--paper-3); }
 .topbar-nav button.active { background: var(--purple-soft); color: var(--purple); }
@@ -986,7 +987,17 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 @media (max-width: 760px) {
   .manager-page { padding: 18px 14px 32px; }
   .manager-hero { flex-direction: column; align-items: flex-start; }
-  .topbar-nav { margin-left: 8px; }
+  .topbar {
+    height: auto; min-height: 64px; flex: 0 0 auto;
+    flex-wrap: wrap; padding: 8px 12px; gap: 8px;
+  }
+  .brand { flex: 0 0 auto; gap: 8px; }
+  .brand-mark { flex: 0 0 32px; width: 32px; height: 32px; }
+  .brand h1, .brand .subtitle { display: none; }
+  .topbar-nav { margin-left: 0; flex: 0 0 auto; }
+  .topbar-nav button { padding: 6px 10px; }
+  .topbar-right { flex: 1 1 320px; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
+  .redact-terms { display: none; }
 }
 
 /* --- project library page --- */

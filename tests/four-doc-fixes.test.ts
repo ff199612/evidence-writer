@@ -192,4 +192,26 @@ describe('four-document trial fixes', () => {
       await mock.close();
     }
   });
+
+  it('keeps source offsets aligned after Markdown markers are stripped', async () => {
+    const lib = ctx.store.createLibrary('offset-lib');
+    const raw = ['# Title', '', '## Section', '', 'Body sentence with **bold** text.', '', '---', '', 'Another paragraph.'].join('\n');
+    const imported = await findTool('import_text')!.handler({
+      libraryId: lib.id, title: 'md', text: raw,
+      sourcePath: join(dir, 'md.md'), chunkSize: 1000,
+    }, ctx) as { documentId: number };
+    const passages = ctx.store.db.prepare(
+      'SELECT offset_start, offset_end, text FROM passages WHERE document_id = ? ORDER BY id'
+    ).all(imported.documentId) as Array<{ offset_start: number; offset_end: number; text: string }>;
+    const clean = (value: string) => value.split('\n')
+      .map((line) => line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/^\s*>\s?/, ''))
+      .filter((line) => !/^\s*(?:---+|\*{3,}|_{3,})\s*$/.test(line))
+      .join('\n')
+      .trim();
+
+    expect(passages.length).toBeGreaterThan(0);
+    for (const passage of passages) {
+      expect(clean(raw.slice(passage.offset_start, passage.offset_end))).toBe(passage.text);
+    }
+  });
 });

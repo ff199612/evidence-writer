@@ -21,7 +21,7 @@ const mockModel = await startMockModel((req) => {
   if (system.includes('inline academic autocomplete')) {
     return completion(JSON.stringify({ suggestion: '因此需要保留稳定的来源指针。', evidence: [{ passageId, quote }] }));
   }
-  if (system.includes('academic co-writer')) {
+  if (system.includes('academic co-writer') || system.includes('inline co-writer')) {
     return completion(JSON.stringify({ text: '进一步看，核验环节应覆盖每条引用。', evidence: [{ passageId, quote }] }));
   }
   if (system.includes('evidence verifier')) {

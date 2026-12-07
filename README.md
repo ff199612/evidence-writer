@@ -6,7 +6,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 
 ## 当前状态（P5-8 编辑增强 / 修订 / 图片 OCR + P5-7 富文本 + P5-6 联网核查 + P6 Word 插件 MVP）
 
-- [x] stdio MCP Server（官方 SDK），**21 个工具**
+- [x] stdio MCP Server（官方 SDK），**26 个工具**
 - [x] SQLite + FTS5 全文索引，块级字符偏移与文件哈希（可验证出处）
 - [x] SAG Wiki CLI 适配；SAG 命中可持久化并作为带行号的 Evidence Card 引用
 - [x] PDF 导入（PyMuPDF）与章节切分，页码级出处
@@ -15,7 +15,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] 全文逐段核验、判定冲突告警与人工裁定写回、引用失效标记
 - [x] GB/T 9704 版式 DOCX 导出 + 浏览器打印式 PDF 导出
 - [x] 前端按需加载：首屏 JS 45.53 KB（导入面板 7.42 KB、知识源面板 5.33 KB 独立 chunk）
-- [x] tests（113 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 真实浏览器验证
+- [x] tests（154 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 全功能实测
 - [x] P4-1: WorkBuddy / DeepSeek Harness 多 Agent 联调
 - [x] P4-2: 对标 Flowing 的上下文工作流（召回 / Ask / 润色 / 补全 / 续写 / 参考文献 / 本地用量）
 - [x] P4-3: `@` 文献 picker + 冲突裁定工作流（采纳/保留/忽略/撤销，写回证据集）
@@ -29,6 +29,9 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] P6: Word 桌面插件 MVP（任务窗格 + 核验选中句 + 证据卡片 + 高亮/批注回写 + 一键采纳），见 [docs/word-addin.md](docs/word-addin.md)
 - [x] P5-7: 富文本编辑——表格插入与行列/表头操作、超链接插入/编辑/移除（Ctrl/Cmd+K）；DOCX 导出保留真实表格、超链接、加粗、列表与公式
 - [x] P5-8: 编辑能力强化（撤销重做、字体/字号/颜色、对齐、上下标、查找替换、分割线、打印）+ Word 式修订（记录增删改、逐条/全部接受拒绝、署名）+ 本地图片 OCR 核查（框选图中文字→离线识别→走证据核查链），见 [docs/editor-enhancements.md](docs/editor-enhancements.md)
+- [x] P7 证据可信治理：认知状态、核验包回放、只读证据库审计、本地脱敏、六步工作台
+- [x] P8 人机双写：选区限定改写 / 文末续写 / AI 增删留痕 / `cowrite` 审计日志
+- [x] 全功能实测：`npm run test:full`（26 个 MCP 工具 + 66 个 HTTP 路由 + 静态资源）
 - [x] 依赖安全审计：`npm audit` 0 漏洞（vitest 5.1.2 / katex 0.18.2 / zod 4.6.7）
 - [ ] P4-4: Tauri 桌面壳 + 本地替代治理（方案待确认）+ 多模型对比 + 增量重索引
 - [ ] P5-9 起：三视图同步、Tectonic 实时 PDF（清单见 [docs/flowing-next-features.md](docs/flowing-next-features.md)）
@@ -40,6 +43,7 @@ npm install
 npm run build
 npm run build:web
 npm test
+npm run test:full
 npm run smoke
 npm run smoke:agents
 ```
@@ -213,13 +217,18 @@ Flowing 0.2.13 的完整主线是 Prepare / Write / Autocomplete / Recall / Veri
 | `continue_writing` | 证据支撑续写；服务端生成 `[E1]` 等引用标记并落卡片 |
 | `parse_references` | 解析参考文献段为结构化条目，支持编号、BibTeX 与作者-年份；可选 `query` 供 `@` picker 过滤 |
 | `get_usage` | 读取本地 token 账本、按工具/模型统计与本地额度状态 |
+| `audit_library` | 只读证据库体检：近似重复、同源自证、弱相关引文、失效/无来源卡片；不修改数据 |
+| `export_verification_bundle` | 导出可回放核验包：内嵌原文片段与历史卡片；包内结论不被信任 |
+| `import_verification_bundle` | 本地回放核验包：重建原文后逐条重新回验引文，不采信包内判定 |
+| `cowrite` | 人机双写：只改写选区或在文末续写，记录审计日志并逐条回验引用 |
+| `list_cowrite_log` | 只读双写审计轨迹：指令、改写文本、证据数与认知状态 |
 
 ## 联网核查（P5-6）
 
 核查优先级固定为 **项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库（实时检索）＞ 联网核查**；SAG Wiki 是独立的本地维度。只有上一级证据不足（少于 3 条）时才进入下一级，联网是最后兜底。
 
 - **默认关闭**：不勾选「联网」维度、或不传 `includeWeb: true`，检索词不会发往任何外部服务。涉密场景请保持关闭。
-- 写作台顶栏的「联网 OFF/ON」按钮可配置：DuckDuckGo（无需 Key）、Tavily、Serper、Brave Search；可填 API Key、结果数与超时，并可先「测试检索」。
+- 写作台顶栏的「联网 OFF/ON」按钮可配置：Bing / DuckDuckGo（无需 Key）、Tavily、Serper、Brave Search；可填 API Key、结果数与超时，并可先「测试检索」。
 - 联网片段以 `kind='web'` 写入 `external_snippets`，分配 `passageId = 3_000_000_000 + id`，保存 URL、标题、原文摘录和抓取时间，因此引文仍可回验；卡片和 DOCX 附录都标注「需人工复核」。
 - 模型提示词被明确要求：对 MCP / 联网来源只能判 `qualify`，不得当作权威定论。
 - Word 插件的连接设置中有独立开关，判定批注会写入 `【联网核查·需人工复核】` 标记。

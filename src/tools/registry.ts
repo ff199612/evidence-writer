@@ -334,26 +334,44 @@ function headingFromBlock(block: string): string | undefined {
 }
 
 /** Split text at paragraph/sentence boundaries, never in the middle of a short paragraph. */
-function chunkText(text: string, size: number): Array<{ offset: number; text: string; heading?: string }> {
+interface TextChunk {
+  offset: number;
+  /** Length of the ORIGINAL source slice, before Markdown markers are stripped. */
+  rawLength: number;
+  text: string;
+  heading?: string;
+}
+
+function chunkText(text: string, size: number): TextChunk[] {
   const blocks: Array<{ offset: number; text: string }> = [];
   const paragraphPattern = /[^\n]+(?:\n(?!\s*\n)[^\n]+)*/g;
   let match: RegExpExecArray | null;
   while ((match = paragraphPattern.exec(text)) !== null) {
     const value = match[0].trim();
-    if (value) blocks.push({ offset: match.index, text: value });
+    if (value) {
+      const leading = match[0].length - match[0].trimStart().length;
+      blocks.push({ offset: match.index + leading, text: value });
+    }
   }
   if (blocks.length === 0) return [];
 
-  const chunks: Array<{ offset: number; text: string; heading?: string }> = [];
+  const chunks: TextChunk[] = [];
   let buffer = '';
-  let bufferOffset = blocks[0].offset;
+  let bufferStart = blocks[0].offset;
+  let bufferEnd = blocks[0].offset;
   let currentHeading = '';
+
+  const push = (offset: number, rawLength: number, rawText: string) => {
+    const cleaned = cleanChunkText(rawText);
+    if (!cleaned) return;
+    const local = headingInText(cleaned);
+    if (local) currentHeading = local;
+    chunks.push({ offset, rawLength, text: cleaned, heading: currentHeading || undefined });
+  };
 
   const flush = () => {
     if (!buffer.trim()) return;
-    const local = headingInText(buffer);
-    if (local) currentHeading = local;
-    chunks.push({ offset: bufferOffset, text: cleanChunkText(buffer), heading: currentHeading || undefined });
+    push(bufferStart, bufferEnd - bufferStart, buffer);
     buffer = '';
   };
 
@@ -367,25 +385,32 @@ function chunkText(text: string, size: number): Array<{ offset: number; text: st
     if (block.text.length > size) {
       flush();
       let rest = block.text;
+      let cursor = block.offset;
       while (rest.length > size) {
         const cut = findSentenceCut(rest, size);
-        const piece = cleanChunkText(rest.slice(0, cut));
-        const local = headingInText(piece);
-        if (local) currentHeading = local;
-        chunks.push({ offset: block.offset + (block.text.length - rest.length), text: piece, heading: currentHeading || undefined });
+        const rawPiece = rest.slice(0, cut);
+        const leading = rawPiece.length - rawPiece.trimStart().length;
+        const trailing = rawPiece.length - rawPiece.trimEnd().length;
+        push(cursor + leading, rawPiece.length - leading - trailing, rawPiece);
+        cursor += cut;
         rest = rest.slice(cut);
       }
-      buffer = rest;
-      bufferOffset = block.offset + (block.text.length - rest.length);
+      const leading = rest.length - rest.trimStart().length;
+      const trailing = rest.length - rest.trimEnd().length;
+      buffer = rest.trim();
+      bufferStart = cursor + leading;
+      bufferEnd = cursor + rest.length - trailing;
     } else {
       const candidate = buffer ? `${buffer}\n\n${block.text}` : block.text;
       if (candidate.length > size && buffer.length >= Math.min(size, 320)) {
         flush();
         buffer = block.text;
-        bufferOffset = block.offset;
+        bufferStart = block.offset;
+        bufferEnd = block.offset + block.text.length;
       } else {
-        if (!buffer) bufferOffset = block.offset;
+        if (!buffer) bufferStart = block.offset;
         buffer = candidate;
+        bufferEnd = block.offset + block.text.length;
       }
     }
     if (heading) currentHeading = heading;
@@ -1082,7 +1107,7 @@ export const tools: ToolDefinition[] = [
       const chunks = chunkText(parsed.text, parsed.chunkSize).map((c, i) => ({
         chunk_index: i,
         offset_start: c.offset,
-        offset_end: c.offset + c.text.length,
+        offset_end: c.offset + c.rawLength,
         text: c.text,
         heading: c.heading || parsed.title,
         page: 1,

@@ -18,6 +18,7 @@
     "test:watch": "vitest --root .",
     "smoke": "tsx scripts/smoke.ts",
     "smoke:agents": "tsx scripts/agent-integration-smoke.ts",
+    "test:full": "tsx scripts/full-check.ts",
     "inspect": "npx @modelcontextprotocol/inspector tsx src/index.ts serve"
   },
   "dependencies": {

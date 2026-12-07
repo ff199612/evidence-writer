@@ -200,8 +200,17 @@ export function createWebApp(
 
   app.patch('/api/libraries/:id', wrap(async (req, res) => {
     const id = Number(req.params.id);
-    const name = String(req.body?.name ?? '').trim();
-    const description = String(req.body?.description ?? '').trim();
+    const existing = store.getLibrary(id);
+    if (!existing) {
+      res.status(404).json({ ok: false, error: `Library ${id} not found` });
+      return;
+    }
+    // Partial update: omitting a field keeps its current value. Only an explicit
+    // empty name is rejected so callers cannot accidentally create unnamed libraries.
+    const name = req.body?.name === undefined ? existing.name : String(req.body.name).trim();
+    const description = req.body?.description === undefined
+      ? existing.description ?? ''
+      : String(req.body.description).trim();
     if (!name) {
       res.status(400).json({ ok: false, error: '库名不能为空' });
       return;
