@@ -154,6 +154,7 @@ export function Editor({
   const [cowriteResultNote, setCowriteResultNote] = useState('');
   const [cowriteLogOpen, setCowriteLogOpen] = useState(false);
   const [cowriteLog, setCowriteLog] = useState<CowriteLogView[]>([]);
+  const cowriteInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => { suggestionRef.current = suggestion; }, [suggestion]);
   useEffect(() => { acceptRef.current = onAcceptSuggestion; }, [onAcceptSuggestion]);
@@ -403,6 +404,9 @@ export function Editor({
     setCowriteResultNote('');
     setCowriteInstruction('');
     setCowriteOpen(true);
+    // Focus the instruction box as soon as the panel mounts, so typing right
+    // after clicking "改写…" lands in the box instead of the manuscript.
+    queueMicrotask(() => cowriteInputRef.current?.focus());
   };
 
   const refreshCowriteLog = async () => {
@@ -418,7 +422,13 @@ export function Editor({
 
   const submitCowrite = async () => {
     const instruction = cowriteInstruction.trim();
-    if (!instruction) { setNotice('请先写下让 AI 做的具体修改'); return; }
+    if (!instruction) {
+      const tip = '请先写下让 AI 做的具体修改（或点上方快捷短语）';
+      setCowriteResultNote(tip);
+      setNotice(tip);
+      cowriteInputRef.current?.focus();
+      return;
+    }
     setCowriteBusy(true);
     setCowriteResultNote('');
     try {
@@ -1003,7 +1013,7 @@ export function Editor({
             <span className="eyebrow">HUMAN × AI · 人机双写</span>
             <button type="button" className="popover-close" onClick={() => setCowriteOpen(false)} aria-label="关闭">×</button>
           </div>
-          <p className="hint">框选即改：AI 只改选区，选区外一律不动；你的手动修改会被实时读取，且不消耗 Token。</p>
+          <p className="hint">① 在下方写指令（或点快捷短语）→ ② 点「让 AI 改」或按 Ctrl+Enter。AI 只改选区，选区外一律不动；手动修改被实时读取且不消耗 Token。</p>
           {cowriteSnapshot ? (
             <div className="cowrite-selection">
               <span className="pill">选区</span>
@@ -1014,10 +1024,11 @@ export function Editor({
           )}
           <div className="cowrite-chips">
             {['压缩成一句', '补充证据支撑', '改成公文语体', '纠正错别字并统一术语'].map((chip) => (
-              <button key={chip} type="button" onClick={() => setCowriteInstruction(chip)}>{chip}</button>
+              <button key={chip} type="button" onClick={() => { setCowriteInstruction(chip); cowriteInputRef.current?.focus(); }}>{chip}</button>
             ))}
           </div>
           <textarea
+            ref={cowriteInputRef}
             value={cowriteInstruction}
             onChange={(event) => setCowriteInstruction(event.target.value)}
             onKeyDown={(event) => {
@@ -1043,7 +1054,7 @@ export function Editor({
             <button
               type="button"
               className="action-btn small"
-              disabled={!cowriteInstruction.trim() || cowriteBusy || busy}
+              disabled={cowriteBusy || busy}
               onClick={() => void submitCowrite()}
             >
               {cowriteBusy ? 'AI 改写中…' : '让 AI 改（Ctrl+Enter）'}
