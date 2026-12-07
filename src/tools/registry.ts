@@ -887,6 +887,21 @@ function markSelfReference(pointers: EvidencePointer[], draftId: number | undefi
   return any;
 }
 
+/**
+ * Whether a pointer can independently corroborate a claim. Material that is the
+ * claim's own source (self-reference), an OCR preview, a SAG snippet that merely
+ * restates local notes, or a verification-bundle replay cannot count as independent
+ * support. Used to decide whether to widen the ladder into the live web tier: a
+ * ladder that stopped early on self-referential local hits must still consult the
+ * web, otherwise the user sees only their own words echoed back as "evidence".
+ */
+function isIndependentEvidence(p: EvidencePointer): boolean {
+  if (p.selfReference || p.previewOnly) return false;
+  if (p.sourceKind === 'sag') return false;
+  if (p.path.startsWith('bundle://')) return false;
+  return true;
+}
+
 /** A support verdict built only from weak sources (own manuscript or OCR preview) must not count as green. */
 function downgradeSelfReference(verdict: Verdict, accepted: ValidatedCitation[], reason: string): {
   verdict: Verdict; reason: string; selfReference: boolean;
@@ -1635,10 +1650,21 @@ export const tools: ToolDefinition[] = [
       // When web is opted in, fall back to the lowest-priority external tier for independent
       // material. External hits are always qualify-only and need human review downstream.
       const tiers = defaultTiers(parsed);
-      const webAllowed = tiers.includes('web') && parsed.includeWeb !== false && webConfig(ctx).enabled;
-      const noIndependent = pointers.length === 0
-        || pointers.every((p) => p.selfReference || p.previewOnly || p.sourceKind === 'sag');
-      if (webAllowed && noIndependent) {
+      // Web is opt-in and is NOT part of defaultTiers() (which is why the old
+      // `tiers.includes('web')` guard here was always false and the fallback
+      // never ran). Mirror collectEvidence: includeWeb=true is the switch.
+      const webAllowed = (parsed.includeWeb === true
+        || (parsed.tiers?.includes('web') ?? false))
+        && webConfig(ctx).enabled;
+      // The tier ladder stops as soon as it has `enough` passages, and local tiers
+      // sit above web. When a claim is quoted from the user's own imported draft,
+      // the project library matches that sentence immediately and the ladder
+      // short-circuits before web ever runs — so all we get back is self-reference.
+      // Count *independent* evidence (excluding self-ref / OCR preview / SAG /
+      // verification-bundle replay) instead of requiring every pointer to be weak:
+      // a single bundle replay passage must not suppress the web fallback.
+      const independentCount = pointers.filter(isIndependentEvidence).length;
+      if (webAllowed && independentCount < 2) {
         // Chinese full sentences retrieve poorly from general web engines: they
         // tokenize into common single characters (e.g. "中") instead of the
         // era/person/office names that actually identify the claim. Always
@@ -1651,7 +1677,15 @@ export const tools: ToolDefinition[] = [
         webKeywords = keywords;
         const webIds = await collectLiveWeb(webQuery, Math.max(1, Math.min(parsed.limit, 6)), ctx);
         if (webIds.length > 0) {
-          pointers.push(...ctx.store.getEvidencePointers(webIds));
+          // Deduplicate against passages already collected (the ladder may have
+          // reached web via a custom tier order) before appending.
+          const seen = new Set(pointers.map((p) => p.passageId));
+          for (const pointer of ctx.store.getEvidencePointers(webIds)) {
+            if (!seen.has(pointer.passageId)) {
+              pointers.push(pointer);
+              seen.add(pointer.passageId);
+            }
+          }
         }
       }
       if (pointers.length === 0) {
@@ -1759,7 +1793,10 @@ export const tools: ToolDefinition[] = [
         cache: { hit: false },
         search: {
           query: parsed.query ?? parsed.claim,
-          keywords: searchTrace.usedKeywords.length ? searchTrace.usedKeywords : webKeywords,
+          // Prefer the keywords actually sent to the web engine: multihop bridging
+          // appends association terms (景元元/至景元...) to the trace that were never
+          // sent to any search engine, so showing them misrepresents what was queried.
+          keywords: webKeywords.length ? webKeywords : searchTrace.usedKeywords,
           hops: searchTrace.hops,
         },
       };
