@@ -1281,3 +1281,30 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   margin-top: 12px; padding: 14px; border: 1px dashed var(--line);
   border-radius: 8px; background: var(--paper-2);
 }
+
+/* --- Tier order settings --- */
+.tier-order-list { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 16px; }
+.tier-order-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper-2);
+}
+.tier-rank {
+  width: 22px; height: 22px; flex: 0 0 22px; display: grid; place-items: center;
+  border-radius: 50%; background: var(--purple); color: #fff; font-size: 11px; font-weight: 700;
+}
+.tier-icon {
+  width: 26px; height: 26px; flex: 0 0 26px; display: grid; place-items: center;
+  border-radius: 6px; font-size: 11px; font-weight: 700; border: 1px solid var(--line);
+}
+.tier-icon.local { background: var(--purple-soft); color: var(--purple); }
+.tier-icon.external { background: var(--amber-soft, #fbf1e0); color: #9a6b12; }
+.tier-info { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.tier-info strong { font-size: 13px; font-weight: 600; color: var(--ink); }
+.tier-info small { font-size: 10.5px; color: var(--muted); }
+.tier-move { display: flex; flex-direction: column; gap: 3px; }
+.tier-move button {
+  width: 26px; height: 20px; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--paper); color: var(--ink); font-size: 11px; cursor: pointer;
+}
+.tier-move button:hover:not(:disabled) { background: var(--purple-soft); border-color: var(--purple); }
+.tier-move button:disabled { opacity: .35; cursor: not-allowed; }

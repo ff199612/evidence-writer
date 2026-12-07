@@ -1256,6 +1256,7 @@ export default function App() {
             onClose={() => setSettingsOpen(false)}
             onModelSave={async (patch) => { await put('/api/model', patch); refreshStatus(); }}
             onWebChanged={refreshStatus}
+            onTierOrderChanged={refreshStatus}
             mcpSources={mcpSources}
             onAdd={async (body) => { await post('/api/mcp-sources', body); refreshLibraries(); }}
             onRemove={async (id) => { await api(`/api/mcp-sources/${id}`, { method: 'DELETE' }); refreshLibraries(); }}

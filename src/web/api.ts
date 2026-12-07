@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileHash, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
 import type { AppConfig } from '../config.js';
-import { runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb } from '../config.js';
+import { runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb, publicRetrievalConfig, saveRuntimeRetrieval } from '../config.js';
 import { findTool } from '../tools/registry.js';
 import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
@@ -206,6 +206,7 @@ export function createWebApp(
       sag: checkSagAvailable(config),
       pdf: checkPdfExtractor(config),
       web: publicWebConfig(config),
+      retrieval: publicRetrievalConfig(config),
     });
   }));
 
@@ -739,6 +740,15 @@ export function createWebApp(
     if (req.body?.maxResults !== undefined) patch.maxResults = Number(req.body.maxResults);
     saveRuntimeWeb(config, patch);
     res.json({ ok: true, ...publicWebConfig(config), message: '已保存，无需重启' });
+  }));
+
+  app.get('/api/retrieval', wrap(async (_req, res) => {
+    res.json({ ok: true, ...publicRetrievalConfig(config) });
+  }));
+
+  app.put('/api/retrieval', wrap(async (req, res) => {
+    const tierOrder = saveRuntimeRetrieval(config, req.body?.tierOrder);
+    res.json({ ok: true, tierOrder, message: '核查顺序已保存，无需重启' });
   }));
 
   app.post('/api/web-search/test', wrap(async (req, res) => {

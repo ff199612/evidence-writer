@@ -213,7 +213,10 @@ export interface Status {
   sag: { available: boolean; message: string };
   pdf: { available: boolean; message: string };
   web?: WebSearchConfigView;
+  retrieval?: { tierOrder: RetrievalTier[]; configuredInUi: boolean };
 }
+
+export type RetrievalTier = 'project' | 'general' | 'mcp' | 'web';
 
 export interface AskMessage {
   role: 'user' | 'assistant';

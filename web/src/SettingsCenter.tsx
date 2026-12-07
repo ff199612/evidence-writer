@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import SourcesPanel from './SourcesPanel';
+import TierOrderSettings from './TierOrderSettings';
 import { ModelSettings, WebSearchSettings } from './panels';
 import type {
   CacheStats, McpSourceView, SearchHit, Status, UsageData,
 } from './api';
 
-export type SettingsTab = 'model' | 'web' | 'mcp' | 'system';
+export type SettingsTab = 'model' | 'web' | 'mcp' | 'tiers' | 'system';
 
 interface SettingsCenterProps {
   status: Status | null;
@@ -13,6 +14,7 @@ interface SettingsCenterProps {
   onClose: () => void;
   onModelSave: (patch: { baseUrl: string; model: string; apiKey?: string }) => Promise<void>;
   onWebChanged: () => void;
+  onTierOrderChanged: () => void;
   mcpSources: McpSourceView[];
   onAdd: (body: Record<string, unknown>) => Promise<void>;
   onRemove: (id: number) => Promise<void>;
@@ -28,11 +30,12 @@ const TABS: Array<{ key: SettingsTab; label: string; hint: string; icon: string 
   { key: 'model', label: '模型端点', hint: '本地 / 内网模型', icon: 'M' },
   { key: 'web', label: '联网核查', hint: '最低优先级 · 默认关闭', icon: 'W' },
   { key: 'mcp', label: 'MCP 知识源', hint: '外部知识库', icon: 'S' },
+  { key: 'tiers', label: '核查顺序', hint: '四级优先级', icon: '⇅' },
   { key: 'system', label: '系统与用量', hint: '状态 · 缓存 · 额度', icon: '≡' },
 ];
 
 export default function SettingsCenter({
-  status, initialTab = 'model', onClose, onModelSave, onWebChanged,
+  status, initialTab = 'model', onClose, onModelSave, onWebChanged, onTierOrderChanged,
   mcpSources, onAdd, onRemove, onToggle, onTest,
   usage, cacheStats, onRefreshUsage, onClearCache,
 }: SettingsCenterProps) {
@@ -48,6 +51,7 @@ export default function SettingsCenter({
     model: status?.model.available ? 'ON' : 'OFF',
     web: webActive ? 'ON' : 'OFF',
     mcp: `${mcpSources.filter((s) => s.enabled).length}/${mcpSources.length}`,
+    tiers: '',
     system: '',
   };
 
@@ -114,6 +118,15 @@ export default function SettingsCenter({
                   onTest={onTest}
                   onClose={onClose}
                 />
+              </section>
+            )}
+            {tab === 'tiers' && (
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h4>核查顺序</h4>
+                  <p className="hint">调整证据来源的优先级阶梯；默认 项目库 ＞ 通用库 ＞ 外部 MCP ＞ 联网。</p>
+                </div>
+                <TierOrderSettings onChanged={onTierOrderChanged} />
               </section>
             )}
             {tab === 'system' && (

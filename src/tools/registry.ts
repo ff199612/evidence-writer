@@ -12,6 +12,7 @@ import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus, EpistemicStat
 import { EXTERNAL_ID_BASE, SAG_ID_BASE } from '../db.js';
 import { chatJson, checkModelConfig, type ChatResult } from '../model.js';
 import { defaultWebSearchConfig, searchWeb, type WebSearchConfig } from '../web-search.js';
+import { DEFAULT_TIER_ORDER, type EvidenceTier as OrderedTier } from '../retrieval.js';
 
 /** Tests and older callers may construct AppConfig without the optional web tier. */
 function webConfig(ctx: ToolContext): WebSearchConfig {
@@ -683,53 +684,61 @@ async function collectEvidence(
       return ctx.store.listLibraries('general').map((library) => library.id);
     };
 
-    // 1) Project-scoped library: most specific to the current manuscript.
-    const projectIds = localIdsFor('project');
-    if (projectIds.length > 0) {
-      ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: projectIds }).map((row) => row.id));
-    }
+    // Tier ladder in the user-configured order (Settings > 核查顺序). A tier is
+    // consulted only while the tiers above it did not produce enough passages;
+    // once `enough` is reached, lower tiers are skipped. Default order is the
+    // historical project > general > mcp > web, so behaviour is unchanged unless
+    // the user customizes it. SAG is an independent local dimension, not in the ladder.
+    const order: OrderedTier[] = ctx.config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER;
+    const localTiersInOrder = order.filter((tier) => tier === 'project' || tier === 'general');
+    const lastLocalTier = localTiersInOrder[localTiersInOrder.length - 1];
 
-    // 2) General library: only when the project library was thin.
-    if (ids.length < enough) {
-      const generalIds = localIdsFor('general');
-      if (generalIds.length > 0) {
-        ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: generalIds }).map((row) => row.id));
-      }
-    }
+    for (const tier of order) {
+      // Enough evidence already found: stop consulting lower-priority tiers.
+      if (ids.length >= enough) break;
 
-    // 2b) A full sentence is one FTS token under unicode61. Retry local tiers with
-    // extracted keywords when the literal sentence found nothing; explicit
-    // passageIds and tier priority are unchanged.
-    if (ids.length === 0 && query.length >= 8) {
-      const keywords = queryKeywords(query);
-      if (keywords.length > 0) {
-        if (trace) trace.usedKeywords = keywords;
-        const keywordFts = escapeFtsQuery(keywords.join(' '));
-        for (const scope of ['project', 'general'] as const) {
-          const scopedIds = localIdsFor(scope);
-          if (scopedIds.length === 0) continue;
-          ids.push(...ctx.store.searchPassages(keywordFts, needed, { libraryIds: scopedIds }).map((row) => row.id));
+      if (tier === 'project' || tier === 'general') {
+        if (!tiers.includes(tier)) continue;
+        const scopedIds = localIdsFor(tier);
+        if (scopedIds.length > 0) {
+          ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: scopedIds }).map((row) => row.id));
+        }
+
+        // Local retries run once, right after the LAST local tier in the configured
+        // order. A full sentence is one FTS token under unicode61, so retry with
+        // extracted keywords when nothing matched; then bounded multi-hop bridging.
+        if (tier === lastLocalTier) {
+          if (ids.length === 0 && query.length >= 8) {
+            const keywords = queryKeywords(query);
+            if (keywords.length > 0) {
+              if (trace) trace.usedKeywords = keywords;
+              const keywordFts = escapeFtsQuery(keywords.join(' '));
+              for (const scope of localTiersInOrder) {
+                const retryIds = localIdsFor(scope);
+                if (retryIds.length === 0) continue;
+                ids.push(...ctx.store.searchPassages(keywordFts, needed, { libraryIds: retryIds }).map((row) => row.id));
+              }
+            }
+          }
+          if (trace && ids.length > 0 && ids.length < enough && !input.passageIds?.length) {
+            const localIds = ids.filter((id) => id < EXTERNAL_ID_BASE && id < SAG_ID_BASE);
+            if (localIds.length > 0) {
+              const expanded = multihopLocalRecall(localIds, query, ctx, trace, localIdsFor, needed);
+              for (const id of expanded) if (!ids.includes(id)) ids.push(id);
+            }
+          }
+        }
+      } else if (tier === 'mcp') {
+        if (tiers.includes('mcp')) ids.push(...await collectLiveMcp(query, needed, ctx));
+      } else if (tier === 'web') {
+        // Web stays opt-in no matter where it sits in the ladder.
+        if (tiers.includes('web') && input.includeWeb !== false && webConfig(ctx).enabled) {
+          ids.push(...await collectLiveWeb(query, needed, ctx));
         }
       }
     }
 
-    // 2c) SAG2-style multi-hop: when local hits are thin, walk the keyword<->passage
-    // hyper-edge by extracting new terms from what we already found and searching again.
-    // Local-only, bounded, and skipped when explicit passageIds pin the evidence set.
-    if (trace && ids.length > 0 && ids.length < enough && !input.passageIds?.length) {
-      const localIds = ids.filter((id) => id < EXTERNAL_ID_BASE && id < SAG_ID_BASE);
-      if (localIds.length > 0) {
-        const expanded = multihopLocalRecall(localIds, query, ctx, trace, localIdsFor, needed);
-        for (const id of expanded) if (!ids.includes(id)) ids.push(id);
-      }
-    }
-
-    // 3) External MCP knowledge bases, queried live. Only when local tiers were insufficient.
-    if (tiers.includes('mcp') && ids.length < enough) {
-      ids.push(...await collectLiveMcp(query, needed, ctx));
-    }
-
-    // SAG Wiki is a separate local tier, not part of the web fallback ladder.
+    // SAG Wiki is a separate local tier, not part of the configurable ladder.
     if (tiers.includes('sag') && input.includeSag !== false) {
       const sag = await sagSearch(ctx.config, query, Math.min(input.limit, 8));
       for (const hit of sag.hits) {
@@ -741,12 +750,6 @@ async function collectEvidence(
           : undefined;
         if (snippet) ids.push(SAG_ID_BASE + snippet.id);
       }
-    }
-
-    // 4) Web search: lowest priority, requires explicit opt-in and a configured provider.
-    if (tiers.includes('web') && input.includeWeb !== false
-      && webConfig(ctx).enabled && ids.length < enough) {
-      ids.push(...await collectLiveWeb(query, needed, ctx));
     }
   }
   return ctx.store.getEvidencePointers(ids).slice(0, 12);
@@ -779,6 +782,7 @@ function verificationCacheKey(
     scope: {
       draftId: input.draftId ?? null,
       tiers: input.tiers ?? null,
+      tierOrder: ctx.config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER,
       libraryIds: input.libraryIds ?? null,
       includeSag: input.includeSag ?? null,
       includeWeb: input.includeWeb ?? null,
@@ -1549,7 +1553,7 @@ export const tools: ToolDefinition[] = [
           note: '核验包回放产生的派生副本，与来源 passage 内容重合，不得计为独立证据。',
         },
         warnings,
-        priority: 'project > general > mcp > web (SAG is an independent local tier; derived copies never count as independent)',
+        priority: `${(ctx.config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER).join(' > ')} (SAG is an independent local tier; derived copies never count as independent)`,
         citationNote: 'Project/general/SAG hits are verifiable. MCP and web hits are external: they need human review and must not be treated as authoritative citations.',
       };
     },

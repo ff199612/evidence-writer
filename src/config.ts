@@ -6,6 +6,11 @@ import {
   normalizeProvider,
   type WebSearchConfig,
 } from './web-search.js';
+import {
+  DEFAULT_TIER_ORDER,
+  normalizeTierOrder,
+  type RetrievalTier,
+} from './retrieval.js';
 
 export interface AppConfig {
   dataDir: string;
@@ -35,6 +40,38 @@ export interface AppConfig {
   };
   /** Lowest-priority evidence tier. Off by default so no manuscript text leaves the machine silently. */
   web: WebSearchConfig;
+  /** User-configurable evidence-tier priority order. SAG stays an independent dimension. Optional for backward compatibility. */
+  retrieval?: { tierOrder: RetrievalTier[] };
+}
+
+export function runtimeRetrievalPath(config: AppConfig): string {
+  return join(config.dataDir, 'retrieval.json');
+}
+
+/** UI-saved tier order overrides the default; invalid/duplicate tiers are repaired. */
+export function loadRuntimeRetrieval(config: AppConfig): void {
+  const path = runtimeRetrievalPath(config);
+  if (!existsSync(path)) return;
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as { tierOrder?: unknown };
+    config.retrieval = { tierOrder: normalizeTierOrder(saved.tierOrder) };
+  } catch {
+    // A broken config file must never prevent the server from starting.
+  }
+}
+
+export function saveRuntimeRetrieval(config: AppConfig, tierOrder: unknown): RetrievalTier[] {
+  const next = normalizeTierOrder(tierOrder);
+  writeFileSync(runtimeRetrievalPath(config), JSON.stringify({ tierOrder: next }, null, 2), 'utf8');
+  config.retrieval = { tierOrder: next };
+  return next;
+}
+
+export function publicRetrievalConfig(config: AppConfig): { tierOrder: RetrievalTier[]; configuredInUi: boolean } {
+  return {
+    tierOrder: [...(config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER)],
+    configuredInUi: existsSync(runtimeRetrievalPath(config)),
+  };
 }
 
 function defaultDataDir(): string {
@@ -171,8 +208,14 @@ export function loadConfig(): AppConfig {
       timeoutMs: Number(process.env.WEB_SEARCH_TIMEOUT_MS ?? 12_000),
       maxResults: Number(process.env.WEB_SEARCH_MAX_RESULTS ?? 6),
     },
+    retrieval: {
+      tierOrder: normalizeTierOrder(process.env.RETRIEVAL_TIER_ORDER
+        ? process.env.RETRIEVAL_TIER_ORDER.split(',')
+        : DEFAULT_TIER_ORDER),
+    },
   };
   loadRuntimeModel(config);
   loadRuntimeWeb(config);
+  loadRuntimeRetrieval(config);
   return config;
 }

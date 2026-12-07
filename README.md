@@ -226,7 +226,7 @@ Flowing 0.2.13 的完整主线是 Prepare / Write / Autocomplete / Recall / Veri
 
 ## 联网核查（P5-6）
 
-核查优先级固定为 **项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库（实时检索）＞ 联网核查**；SAG Wiki 是独立的本地维度。只有上一级证据不足（少于 3 条）时才进入下一级，联网是最后兜底。
+核查优先级默认是 **项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库（实时检索）＞ 联网核查**，并可在设置中心的「核查顺序」里用上移/下移按钮自定义四级顺序（保存到数据目录 `retrieval.json`，无需重启）。只有上一级证据不足（少于 3 条）时才进入下一级；顺序只决定"先查谁"，不影响每条证据的可回验性。SAG Wiki 是独立的本地维度，不参与此顺序。联网核查无论排在哪一级都仍需显式开启并在该次核验勾选「联网」后才会出网。
 
 - **默认关闭**：不勾选「联网」维度、或不传 `includeWeb: true`，检索词不会发往任何外部服务。涉密场景请保持关闭。
 - **自动聚合模式（默认）**：无需选择搜索引擎。系统并行调用知乎全网搜索与百度，结果不足时自动补充 Bing、DuckDuckGo，按来源可信度、摘要质量与关键词覆盖度去重排序，只返回最靠谱的结果；单个引擎失败不影响整体。手动指定引擎仅作为高级调试选项，收在设置中心的「高级设置」里。可在设置中先「测试检索」验证。
@@ -359,9 +359,10 @@ npx tsx src/index.ts doctor
 | `ZHIHU_GLOBAL_SEARCH_URL` | 空 | 可选，覆盖知乎全网搜索端点（代理/网关场景） |
 | `WEB_SEARCH_TIMEOUT_MS` | `12000` | 单次联网检索超时 |
 | `WEB_SEARCH_MAX_RESULTS` | `6` | 单次联网检索最多返回条数 |
+| `RETRIEVAL_TIER_ORDER` | `project,general,mcp,web` | 核查顺序（逗号分隔，四选四）；设置中心的修改优先级更高，保存在 `retrieval.json` |
 | `WEB_PORT` | `5173` | 写作台监听端口（仅绑定 127.0.0.1） |
 
-运行时配置保存在数据目录 `model.json` 与 `web-search.json`，优先级高于环境变量；写作台顶栏可直接改，无需重启。联网 API Key 只写本地文件，接口只返回 `apiKeySet`，不会回传明文；知乎 Access Secret 例外——优先从 `ZHIHU_ACCESS_SECRET` 环境变量读取，不写入 `web-search.json`。
+运行时配置保存在数据目录 `model.json`、`web-search.json` 与 `retrieval.json`，优先级高于环境变量；写作台设置中心可直接改，无需重启。联网 API Key 只写本地文件，接口只返回 `apiKeySet`，不会回传明文；知乎 Access Secret 例外——优先从 `ZHIHU_ACCESS_SECRET` 环境变量读取，不写入 `web-search.json`。
 
 ## 相对 Flowing 的改进
 
