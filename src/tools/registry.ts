@@ -143,7 +143,7 @@ const importPdfSchema = z.object({
 
 const verifyClaimSchema = z.object({
   ...evidenceScopeShape,
-  claim: z.string().min(1).max(4000).describe('The claim to verify against evidence'),
+  claim: z.string().min(1).max(30_000).describe('The claim to verify against evidence; only the selected text is checked, never the whole draft automatically'),
   query: z.string().min(1).max(2000).optional().describe('Search query used when passageIds are not supplied'),
   passageIds: z.array(z.number().int().positive()).max(12).optional()
     .describe('Explicit passage IDs from search_evidence; takes precedence over query'),
@@ -591,7 +591,14 @@ async function collectEvidence(
     if (input.includeWeb === true && !tiers.includes('web')) tiers.push('web');
     const needed = Math.max(1, Math.min(input.limit, 6));
     const enough = Math.min(needed, 3);
-    const fts = escapeFtsQuery(query);
+    // A long claim (up to 30k chars) is one giant FTS token with no whitespace and can
+    // never match. Retrieve with extracted keywords first instead of probing the whole text.
+    const longQuery = query.length > 2000;
+    const leadingKeywords = longQuery ? queryKeywords(query) : [];
+    if (longQuery && trace && leadingKeywords.length > 0) trace.usedKeywords = leadingKeywords;
+    const fts = escapeFtsQuery(longQuery && leadingKeywords.length > 0
+      ? leadingKeywords.join(' ')
+      : query);
     const explicit = input.libraryIds?.filter((id) => Boolean(ctx.store.getLibrary(id)));
 
     const localIdsFor = (scope: 'project' | 'general'): number[] => {
@@ -1505,12 +1512,29 @@ export const tools: ToolDefinition[] = [
       }
 
       const searchTrace = { usedKeywords: [] as string[] };
+      const searchQuery = parsed.query?.trim() || parsed.claim;
       const pointers = await collectEvidence(
-        { ...parsed, query: parsed.query ?? parsed.claim },
+        { ...parsed, query: searchQuery },
         ctx,
         searchTrace,
       );
       markSelfReference(pointers, parsed.draftId, ctx);
+      // A local-only result made entirely of self-reference cannot corroborate anything.
+      // When web is opted in, fall back to the lowest-priority external tier for independent
+      // material. External hits are always qualify-only and need human review downstream.
+      const tiers = defaultTiers(parsed);
+      const webAllowed = tiers.includes('web') && parsed.includeWeb !== false && webConfig(ctx).enabled;
+      const noIndependent = pointers.length === 0
+        || pointers.every((p) => p.selfReference || p.previewOnly || p.sourceKind === 'sag');
+      if (webAllowed && noIndependent) {
+        const webQuery = searchQuery.length > 2000
+          ? (queryKeywords(searchQuery).join(' ') || searchQuery.slice(0, 2000))
+          : searchQuery;
+        const webIds = await collectLiveWeb(webQuery, Math.max(1, Math.min(parsed.limit, 6)), ctx);
+        if (webIds.length > 0) {
+          pointers.push(...ctx.store.getEvidencePointers(webIds));
+        }
+      }
       if (pointers.length === 0) {
         return {
           ok: true,

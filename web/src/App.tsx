@@ -276,8 +276,13 @@ export default function App() {
     setBusy(true);
     // No evidence is required up front: verify_claim auto-retrieves with the claim as query.
     // Explicitly checked passages remain an optional narrowing of that retrieval.
+    // Web tier follows the global opt-in switch, never enabled implicitly.
+    const webOn = status?.web?.enabled === true;
+    const verifyTiers = webOn && !activeTiers.includes('web')
+      ? [...activeTiers, 'web' as EvidenceTier]
+      : activeTiers;
     setNotice(selected.size === 0
-      ? '核验中…未勾选证据片段，已自动按选中文字从项目/通用/SAG 分级召回'
+      ? `核验中…自动按选中文字分级召回${webOn ? '（含联网兜底，检索词将发给搜索服务）' : ''}`
       : '核验中…');
     try {
       const result = await post<{
@@ -290,13 +295,18 @@ export default function App() {
         claim: text,
         passageIds: selected.size > 0 ? [...selected] : undefined,
         draftId: draftId ?? undefined,
-        tiers: activeTiers,
+        tiers: verifyTiers,
+        includeWeb: webOn,
       });
       refreshCards(draftId);
       refreshConflicts(draftId);
       refreshUsage();
       const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
-      setNotice(`${result.verdict} · 有效证据 ${result.evidenceCards.length} 条 · 丢弃 ${result.rejected?.length ?? 0} 条 · ${result.reason}${cacheTag}`);
+      const independentCount = result.evidenceCards.filter((card) => !card.selfReference).length;
+      const selfRefTag = independentCount < result.evidenceCards.length
+        ? ` · 另有 ${result.evidenceCards.length - independentCount} 条同源自证已隐藏`
+        : '';
+      setNotice(`${result.verdict} · 独立证据 ${independentCount} 条 · 丢弃 ${result.rejected?.length ?? 0} 条${selfRefTag} · ${result.reason}${cacheTag}`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -307,13 +317,18 @@ export default function App() {
   const verifyFull = async (text: string) => {
     if (!text.trim()) { setNotice('正文为空，无法核验'); return; }
     setBusy(true);
+    const webOn = status?.web?.enabled === true;
+    const verifyTiers = webOn && !activeTiers.includes('web')
+      ? [...activeTiers, 'web' as EvidenceTier]
+      : activeTiers;
     setNotice('全文逐段核验中，段落较多时需要一点时间…');
     try {
       const result = await post<BatchResult & { cache?: { hit: boolean } }>('/api/verify-document', {
         text,
         passageIds: selected.size > 0 ? [...selected] : undefined,
         maxParagraphs: 20, draftId: draftId ?? undefined,
-        tiers: activeTiers,
+        tiers: verifyTiers,
+        includeWeb: webOn,
       });
       if (!result.ok) { setNotice(result.error ?? '核验失败'); return; }
       setBatch(result);
@@ -851,7 +866,10 @@ export default function App() {
 
   const summary = useMemo(() => {
     const value: Record<Verdict, number> = { support: 0, contradict: 0, qualify: 0, unclear: 0 };
-    for (const card of cards) value[card.verdict] = (value[card.verdict] ?? 0) + 1;
+    for (const card of cards) {
+      if (card.selfReference) continue;
+      value[card.verdict] = (value[card.verdict] ?? 0) + 1;
+    }
     return value;
   }, [cards]);
 

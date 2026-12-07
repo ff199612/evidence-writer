@@ -353,15 +353,60 @@ export function EvidencePanel({
   onExportBundle: () => void;
   onImportBundle: (file: File) => void;
 }) {
-  const visible = filter === 'all' ? cards : cards.filter((card) => card.verdict === filter);
-  const staleCount = cards.filter((card) => card.stale).length;
+  const [sourceFilter, setSourceFilter] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('evidence-writer:card-sources') ?? 'null') as string[] | null;
+      return saved?.length ? saved : ['project', 'general', 'mcp', 'web', 'sag'];
+    } catch { return ['project', 'general', 'mcp', 'web', 'sag']; }
+  });
+  const cardTier = (card: EvidenceCardView): string =>
+    card.tier ?? (card.sourceKind === 'sag' ? 'sag' : card.sourceKind === 'mcp' ? 'mcp'
+      : card.sourceKind === 'web' ? 'web' : 'general');
+  // Self-referential cards only restate the manuscript itself, never independent evidence.
+  const independent = cards.filter((card) => !card.selfReference);
+  const selfRefCount = cards.length - independent.length;
+  const bySource = independent.filter((card) => sourceFilter.includes(cardTier(card)));
+  const visible = filter === 'all' ? bySource : bySource.filter((card) => card.verdict === filter);
+  const staleCount = independent.filter((card) => card.stale).length;
+  const toggleSource = (tier: string) => {
+    setSourceFilter((current) => {
+      const next = current.includes(tier)
+        ? current.filter((item) => item !== tier)
+        : [...current, tier];
+      // Never allow an empty selection: that silently hides every card.
+      const final = next.length > 0 ? next : [tier];
+      localStorage.setItem('evidence-writer:card-sources', JSON.stringify(final));
+      return final;
+    });
+  };
 
   return (
     <aside className="panel evidence-panel">
       <div className="panel-head">
         <span className="eyebrow">EVIDENCE CARDS</span>
-        <h2>证据卡片 <span className="head-count">{cards.length}</span></h2>
+        <h2>证据卡片 <span className="head-count">{independent.length}</span></h2>
       </div>
+
+      <div className="source-filter-strip" role="group" aria-label="证据来源筛选">
+        <span className="source-filter-label">来源</span>
+        {([
+          ['project', '项目库'], ['general', '通用库'], ['mcp', 'MCP'],
+          ['web', '联网'], ['sag', 'SAG'],
+        ] as const).map(([tier, label]) => (
+          <button
+            key={tier}
+            type="button"
+            className={`source-chip ${sourceFilter.includes(tier) ? 'active' : ''}`}
+            aria-pressed={sourceFilter.includes(tier)}
+            onClick={() => toggleSource(tier)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {selfRefCount > 0 && (
+        <div className="selfref-hidden-note">已隐藏 {selfRefCount} 条同源自证卡片（不能独立佐证）</div>
+      )}
 
       <div className="bundle-actions">
         <button type="button" className="action-btn small subtle" onClick={onExportBundle} disabled={cards.length === 0}>

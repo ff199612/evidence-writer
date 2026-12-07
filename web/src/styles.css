@@ -301,6 +301,24 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .summary-chip.qualify { color: var(--amber); }
 .summary-chip.unclear { color: var(--muted); }
 
+.source-filter-strip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+  padding: 10px 14px; border-bottom: 1px solid var(--line);
+}
+.source-filter-label { font-size: 9px; letter-spacing: 1px; color: var(--muted); margin-right: 3px; }
+.source-chip {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--paper-3);
+  color: var(--muted); font-size: 10px; padding: 4px 9px; cursor: pointer;
+}
+.source-chip.active {
+  border-color: var(--red); color: var(--red); background: var(--red-soft); font-weight: 600;
+}
+.source-chip:hover { border-color: var(--red); }
+.selfref-hidden-note {
+  font-size: 10px; color: var(--muted); padding: 7px 14px;
+  background: var(--paper-3); border-bottom: 1px solid var(--line);
+}
+
 .card-list { flex: 1; overflow: auto; padding: 12px 14px 24px; }
 .empty-state { text-align: center; color: var(--muted); padding: 48px 16px; }
 .empty-state p { margin: 8px 0 4px; font-size: 13px; }
