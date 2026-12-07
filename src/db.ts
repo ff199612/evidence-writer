@@ -426,6 +426,38 @@ export function fileHash(content: string | Buffer): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
+/**
+ * SAG2-style relevance weighting: rank a merged set of FTS5 and substring rows by how
+ * many distinct query terms a passage actually covers, with a bonus for heading hits.
+ * FTS5 bm25 (stored in `rank`, lower is better) is the primary signal; coverage is the
+ * tie-breaker that rescues Chinese passages which unicode61 cannot tokenize and which
+ * the substring fallback previously inserted with a flat rank of 100 (destroying order).
+ */
+export function rankPassagesByCoverage<T extends { heading: string; text: string; rank: number }>(
+  rows: T[],
+  terms: string[],
+): T[] {
+  const needles = terms
+    .map((term) => term.toLowerCase())
+    .filter((term) => term.length > 0);
+  if (needles.length === 0) return rows;
+  const score = (row: T): number => {
+    const heading = (row.heading ?? '').toLowerCase();
+    const text = (row.text ?? '').toLowerCase();
+    let coverage = 0;
+    for (const needle of needles) {
+      if (heading.includes(needle)) coverage += 2;
+      else if (text.includes(needle)) coverage += 1;
+    }
+    return coverage;
+  };
+  return [...rows].sort((a, b) => {
+    // bm25 rank first (smaller = more relevant), coverage as tie-breaker.
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return score(b) - score(a);
+  });
+}
+
 export class Store {
   readonly db: Database.Database;
 
@@ -801,7 +833,8 @@ export class Store {
       LIMIT ?
     `).all(...likeParams, ...filterParams, limit) as SearchRow[];
     const seen = new Set(rows.map((row) => row.id));
-    return [...rows, ...likeRows.filter((row) => !seen.has(row.id))].slice(0, limit);
+    const merged = [...rows, ...likeRows.filter((row) => !seen.has(row.id))];
+    return rankPassagesByCoverage(merged, terms).slice(0, limit);
   }
 
   readPassage(passageId: number): Passage | undefined {

@@ -24,6 +24,8 @@ import {
   renderDraft,
   detectConflicts,
   extractKeywords,
+  expandKeywords,
+  bridgeTerms,
   parseBibliography,
   buildCardSuggestion,
   type EvidencePointer,
@@ -572,16 +574,84 @@ function resolveLocalLibraryIds(input: EvidenceScopeInput, ctx: ToolContext, tie
  *   SAG Wiki is an independent local tier and is collected alongside the ladder.
  */
 function queryKeywords(query: string): string[] {
-  return extractKeywords(query, 6)
+  // Literature-search Skill pattern: expand "大语言模型" -> "LLM / large language model".
+  // Bilingual synonyms are static and local; cap the OR breadth so precision is not diluted.
+  // Downstream BM25 coverage ranking and citation guards tolerate a few CJK n-gram fragments.
+  return expandKeywords(extractKeywords(query, 6), 10)
     .map((term) => term.trim())
     .filter((term) => term.length >= 2)
-    .slice(0, 6);
+    .slice(0, 10);
+}
+
+interface RetrievalTrace {
+  usedKeywords: string[];
+  /** Number of SAG2-style multi-hop expansion rounds actually executed. */
+  hops: number;
+}
+
+/**
+ * SAG2-style multi-hop expansion over the local index: from the passages already hit,
+ * extract fresh keywords that were not in the original query and re-search. This walks
+ * the dynamic keyword<->passage hyper-edge one or more hops, surfacing passages that use
+ * different wording (e.g. "刘协" -> "汉献帝" via a hit that mentions both). It only widens
+ * the local candidate pool; tier priority and later network tiers are unchanged.
+ */
+function multihopLocalRecall(
+  seedIds: number[],
+  query: string,
+  ctx: ToolContext,
+  trace: RetrievalTrace,
+  localIdsFor: (scope: 'project' | 'general') => number[],
+  needed: number,
+): number[] {
+  const MAX_HOPS = 2;
+  const collected = new Set(seedIds);
+  const known = new Set<string>([
+    ...queryKeywords(query).map((term) => term.toLowerCase()),
+    ...trace.usedKeywords.map((term) => term.toLowerCase()),
+  ]);
+  let frontier = [...seedIds];
+
+  for (let hop = 0; hop < MAX_HOPS; hop += 1) {
+    if (collected.size >= needed) break;
+    const fresh = new Set<string>();
+    for (const id of frontier) {
+      const passage = ctx.store.readPassage(id);
+      // OCR previews / cover pages are not reliable bridge material for a new hop.
+      if (!passage || passage.preview_only) continue;
+      for (const term of bridgeTerms(passage.text)) {
+        const key = term.toLowerCase();
+        if (key.length >= 2 && !known.has(key)) fresh.add(term);
+      }
+    }
+    // Keep every fresh bridge term in one OR query: a one-off alias like 汉献帝 can sit
+    // late in the passage and would be lost if we only took the first few n-grams.
+    const hopTerms = [...fresh].slice(0, 40);
+    if (hopTerms.length === 0) break; // no new lead: stop (the "when to stop" signal)
+    for (const term of hopTerms) known.add(term.toLowerCase());
+    trace.usedKeywords.push(...hopTerms.slice(0, 8));
+    trace.hops = hop + 1;
+    const hopFts = escapeFtsQuery(hopTerms.join(' '));
+    const next: number[] = [];
+    for (const scope of ['project', 'general'] as const) {
+      const scopedIds = localIdsFor(scope);
+      if (scopedIds.length === 0) continue;
+      for (const row of ctx.store.searchPassages(hopFts, needed, { libraryIds: scopedIds })) {
+        if (!collected.has(row.id)) {
+          collected.add(row.id);
+          next.push(row.id); // only genuinely new passages seed the next hop
+        }
+      }
+    }
+    frontier = next;
+  }
+  return [...collected];
 }
 
 async function collectEvidence(
   input: EvidenceScopeInput,
   ctx: ToolContext,
-  trace?: { usedKeywords: string[] },
+  trace?: RetrievalTrace,
 ): Promise<EvidencePointer[]> {
   let ids = input.passageIds ?? [];
   if (ids.length === 0) {
@@ -640,6 +710,17 @@ async function collectEvidence(
           if (scopedIds.length === 0) continue;
           ids.push(...ctx.store.searchPassages(keywordFts, needed, { libraryIds: scopedIds }).map((row) => row.id));
         }
+      }
+    }
+
+    // 2c) SAG2-style multi-hop: when local hits are thin, walk the keyword<->passage
+    // hyper-edge by extracting new terms from what we already found and searching again.
+    // Local-only, bounded, and skipped when explicit passageIds pin the evidence set.
+    if (trace && ids.length > 0 && ids.length < enough && !input.passageIds?.length) {
+      const localIds = ids.filter((id) => id < EXTERNAL_ID_BASE && id < SAG_ID_BASE);
+      if (localIds.length > 0) {
+        const expanded = multihopLocalRecall(localIds, query, ctx, trace, localIdsFor, needed);
+        for (const id of expanded) if (!ids.includes(id)) ids.push(id);
       }
     }
 
@@ -1511,7 +1592,7 @@ export const tools: ToolDefinition[] = [
         return { ok: false, error: modelStatus.message, hint: 'Set OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY. Local OpenAI-compatible servers (Ollama, vLLM, LM Studio) work too.' };
       }
 
-      const searchTrace = { usedKeywords: [] as string[] };
+      const searchTrace: RetrievalTrace = { usedKeywords: [], hops: 0 };
       let webKeywords: string[] = [];
       const searchQuery = parsed.query?.trim() || parsed.claim;
       const pointers = await collectEvidence(
@@ -1649,6 +1730,7 @@ export const tools: ToolDefinition[] = [
         search: {
           query: parsed.query ?? parsed.claim,
           keywords: searchTrace.usedKeywords.length ? searchTrace.usedKeywords : webKeywords,
+          hops: searchTrace.hops,
         },
       };
       saveVerificationCache(ctx, cacheKey, 'verify_claim', value);
@@ -2083,24 +2165,51 @@ export const tools: ToolDefinition[] = [
       if (tiers.includes('project') || tiers.includes('general')) {
         const libraryIds = resolveLocalLibraryIds(parsed, ctx, tiers);
         if (libraryIds.length > 0) {
-          for (const row of ctx.store.searchPassages(escapeFtsQuery(query), parsed.limit, { libraryIds })) {
-            byId.set(row.id, {
-              source: 'local',
-              tier: row.library_scope === 'project' ? 'project' : 'general',
-              libraryId: row.library_id,
-              libraryName: row.library_name,
-              passageId: row.id,
-              documentId: row.document_id,
-              title: row.title,
-              path: row.document_path,
-              fileHash: row.file_hash,
-              heading: row.heading,
-              page: row.page,
-              offsetStart: row.offset_start,
-              offsetEnd: row.offset_end,
-              text: row.text,
-              reason: keywords.find((term) => row.text.toLowerCase().includes(term.toLowerCase())) ?? keywords[0],
-            });
+          const seedRows = ctx.store.searchPassages(escapeFtsQuery(query), parsed.limit, { libraryIds });
+          const addLocal = (row: typeof seedRows[number]) => byId.set(row.id, {
+            source: 'local',
+            tier: row.library_scope === 'project' ? 'project' : 'general',
+            libraryId: row.library_id,
+            libraryName: row.library_name,
+            passageId: row.id,
+            documentId: row.document_id,
+            title: row.title,
+            path: row.document_path,
+            fileHash: row.file_hash,
+            heading: row.heading,
+            page: row.page,
+            offsetStart: row.offset_start,
+            offsetEnd: row.offset_end,
+            text: row.text,
+            reason: keywords.find((term) => row.text.toLowerCase().includes(term.toLowerCase())) ?? keywords[0],
+          });
+          for (const row of seedRows) addLocal(row);
+
+          // SAG2-style multi-hop: from thin local hits, extract fresh keywords from the
+          // hit passages and re-search. Offline, bounded, no model or network call.
+          // Re-query through searchPassages so the new rows carry full library metadata.
+          if (seedRows.length > 0 && seedRows.length < parsed.limit) {
+            const known = new Set(keywords.map((term) => term.toLowerCase()));
+            let frontier = seedRows;
+            for (let hop = 0; hop < 2 && byId.size < parsed.limit; hop += 1) {
+              const fresh = new Set<string>();
+              for (const row of frontier) {
+                for (const term of bridgeTerms(row.text)) {
+                  const key = term.toLowerCase();
+                  if (key.length >= 2 && !known.has(key)) fresh.add(term);
+                }
+              }
+              // One OR query over all fresh bridge terms so a late one-off alias (汉献帝)
+              // is not lost to earlier n-grams.
+              const hopTerms = [...fresh].slice(0, 40);
+              if (hopTerms.length === 0) break;
+              for (const term of hopTerms) known.add(term.toLowerCase());
+              const hopRows = ctx.store.searchPassages(
+                escapeFtsQuery(hopTerms.join(' ')), parsed.limit, { libraryIds },
+              ).filter((row) => !byId.has(row.id));
+              for (const row of hopRows) addLocal(row);
+              frontier = hopRows;
+            }
           }
         }
       }

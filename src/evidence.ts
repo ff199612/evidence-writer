@@ -482,6 +482,68 @@ export function extractKeywords(text: string, max = 8): string[] {
   return selected;
 }
 
+/**
+ * Static bilingual / synonym expansion table, inspired by the literature-search Skill
+ * that rewrites "大语言模型" into "LLM / large language model". Purely local and
+ * deterministic: no model call, no network. Keys are matched as substrings so a keyword
+ * like "大语言模型合规" still expands via "大语言模型".
+ */
+export const QUERY_SYNONYMS: Array<{ match: RegExp; expand: string[] }> = [
+  { match: /大语言模型|大模型|llm|large language model/i, expand: ['大语言模型', 'LLM', 'large language model'] },
+  { match: /检索增强|rag|retrieval.augmented/i, expand: ['检索增强生成', 'RAG', 'retrieval augmented'] },
+  { match: /知识库|knowledge base/i, expand: ['知识库', 'knowledge base'] },
+  { match: /向量|embedding|向量化/i, expand: ['向量', 'embedding', '向量化'] },
+  { match: /多跳|multi.hop|多跳检索/i, expand: ['多跳检索', 'multi-hop'] },
+  { match: /证据|evidence/i, expand: ['证据', 'evidence'] },
+  { match: /数字经济|数字经济|digital econom/i, expand: ['数字经济', 'digital economy'] },
+  { match: /碳中和|carbon neutral/i, expand: ['碳中和', 'carbon neutrality'] },
+  { match: /就业|employment|employ/i, expand: ['就业', 'employment'] },
+  { match: /合规|compliance/i, expand: ['合规', 'compliance'] },
+  { match: /金融|finance|financial/i, expand: ['金融', 'finance'] },
+  { match: /风险|risk/i, expand: ['风险', 'risk'] },
+  { match: /银行|bank/i, expand: ['银行', 'bank'] },
+  { match: /核心期刊|北大核心|cssci|sci|ei/i, expand: ['核心期刊', '北大核心', 'CSSCI', 'SCI'] },
+];
+
+/** Expand extracted keywords with their bilingual / synonym equivalents. */
+export function expandKeywords(keywords: string[], max = 12): string[] {
+  const result: string[] = [];
+  const push = (term: string): void => {
+    const value = term.trim();
+    if (value && !result.some((current) => current.toLowerCase() === value.toLowerCase())) {
+      result.push(value);
+    }
+  };
+  for (const keyword of keywords) {
+    push(keyword);
+    for (const rule of QUERY_SYNONYMS) {
+      if (rule.match.test(keyword)) {
+        for (const term of rule.expand) push(term);
+      }
+    }
+  }
+  return result.slice(0, max);
+}
+
+/**
+ * SAG2 multi-hop bridge terms: every 3-character CJK window plus English words from a
+ * passage. Unlike extractKeywords (which keeps only high-scoring n-grams and can bury a
+ * one-off proper noun like 汉献帝 inside 废汉少帝), this favours recall so a shared name
+ * or alias can link one passage to the next. Callers cap the number of terms per hop.
+ */
+export function bridgeTerms(text: string): string[] {
+  const cleaned = text.replace(/[#*`>\[\]{}()（）"'"'「」『』，。、；：！？\s]/g, ' ');
+  const terms = new Set<string>();
+  for (const token of cleaned.match(/[A-Za-z][A-Za-z0-9-]{2,}/g) ?? []) terms.add(token.toLowerCase());
+  for (const run of cleaned.match(/[\u4e00-\u9fff]{3,}/g) ?? []) {
+    for (let i = 0; i + 3 <= run.length; i += 1) {
+      const gram = run.slice(i, i + 3);
+      if (!KEYWORD_STOPWORDS.has(gram)) terms.add(gram);
+    }
+  }
+  return [...terms];
+}
+
 export interface BibliographyEntry {
   key: string;
   label: string;
