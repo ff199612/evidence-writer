@@ -1269,3 +1269,15 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   .settings-center-tab { width: auto; flex: 1 1 40%; }
   .settings-center-footnote { display: none; }
 }
+
+/* --- Web search auto mode --- */
+.auto-explain {
+  padding: 10px 12px; border: 1px solid #d6c9ec; border-left: 3px solid var(--purple);
+  border-radius: 6px; background: var(--purple-soft); line-height: 1.75;
+}
+.auto-explain strong { color: var(--purple); }
+.advanced-settings {
+  display: flex; flex-direction: column; gap: 10px;
+  margin-top: 12px; padding: 14px; border: 1px dashed var(--line);
+  border-radius: 8px; background: var(--paper-2);
+}

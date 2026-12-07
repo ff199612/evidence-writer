@@ -229,7 +229,7 @@ Flowing 0.2.13 的完整主线是 Prepare / Write / Autocomplete / Recall / Veri
 核查优先级固定为 **项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库（实时检索）＞ 联网核查**；SAG Wiki 是独立的本地维度。只有上一级证据不足（少于 3 条）时才进入下一级，联网是最后兜底。
 
 - **默认关闭**：不勾选「联网」维度、或不传 `includeWeb: true`，检索词不会发往任何外部服务。涉密场景请保持关闭。
-- 写作台顶栏的「联网 OFF/ON」按钮可配置：**知乎全网搜索**（推荐，质量最高，需 Access Secret）、百度（无需 Key，中文检索）、Bing / DuckDuckGo（无需 Key）、Tavily、Serper、Brave Search；可填 API Key、结果数与超时，并可先「测试检索」。
+- **自动聚合模式（默认）**：无需选择搜索引擎。系统并行调用知乎全网搜索与百度，结果不足时自动补充 Bing、DuckDuckGo，按来源可信度、摘要质量与关键词覆盖度去重排序，只返回最靠谱的结果；单个引擎失败不影响整体。手动指定引擎仅作为高级调试选项，收在设置中心的「高级设置」里。可在设置中先「测试检索」验证。
 - 知乎全网搜索走知乎开放平台 `GET /api/v1/content/global_search`（全网索引，非仅知乎站内），返回知乎专栏、门户、政府网站等来源，摘要更长、更适合中文核验。Key 优先读环境变量 `ZHIHU_ACCESS_SECRET`（不落盘），也可在设置里填写；`ZHIHU_GLOBAL_SEARCH_URL` 可覆盖端点以适配代理网关。联网结果仍是最低优先级且只判 `qualify`，不会被当作权威定论。
 - 联网片段以 `kind='web'` 写入 `external_snippets`，分配 `passageId = 3_000_000_000 + id`，保存 URL、标题、原文摘录和抓取时间，因此引文仍可回验；卡片和 DOCX 附录都标注「需人工复核」。
 - 模型提示词被明确要求：对 MCP / 联网来源只能判 `qualify`，不得当作权威定论。
@@ -353,9 +353,9 @@ npx tsx src/index.ts doctor
 | `MODEL_REASONING_EFFORT` | 空 | 可选 `low` / `medium` / `high` / `max`；仅对支持 reasoning.effort 的供应商发送 |
 | `EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA` | `0` | 本地月度 token 上限；0 表示不限量，用于替代商业套餐额度 |
 | `EVIDENCE_WRITER_WEB_SEARCH` | `false` | 设为 `1` / `true` 启用联网核查（默认关闭）；`1` 表示允许检索词出网 |
-| `WEB_SEARCH_PROVIDER` | `duckduckgo` | `zhihu`（知乎全网搜索，推荐）/ `baidu` / `duckduckgo` / `bing` / `tavily` / `serper` / `brave` |
+| `WEB_SEARCH_PROVIDER` | `auto` | `auto`（默认，自动聚合所有可用引擎，推荐）/ `zhihu` / `baidu` / `duckduckgo` / `bing` / `tavily` / `serper` / `brave`（后 7 个为手动调试选项） |
 | `WEB_SEARCH_API_KEY` | 空 | Tavily / Serper / Brave 的 API Key；知乎可改用下方 `ZHIHU_ACCESS_SECRET` |
-| `ZHIHU_ACCESS_SECRET` | 空 | 知乎开放平台 Access Secret，provider=`zhihu` 时优先读取，不写入 `web-search.json` |
+| `ZHIHU_ACCESS_SECRET` | 空 | 知乎开放平台 Access Secret，自动模式与 `provider=zhihu` 时都优先读取，不写入 `web-search.json` |
 | `ZHIHU_GLOBAL_SEARCH_URL` | 空 | 可选，覆盖知乎全网搜索端点（代理/网关场景） |
 | `WEB_SEARCH_TIMEOUT_MS` | `12000` | 单次联网检索超时 |
 | `WEB_SEARCH_MAX_RESULTS` | `6` | 单次联网检索最多返回条数 |

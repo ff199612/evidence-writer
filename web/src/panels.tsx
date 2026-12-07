@@ -947,7 +947,8 @@ export function WebSearchSettings({ status, onChanged, embedded = false }: {
 }) {
   const [open, setOpen] = useState(false);
   const [enabled, setEnabled] = useState(false);
-  const [provider, setProvider] = useState<WebSearchConfigView['provider']>('duckduckgo');
+  const [provider, setProvider] = useState<WebSearchConfigView['provider']>('auto');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [apiKeySet, setApiKeySet] = useState(false);
   const [maxResults, setMaxResults] = useState(6);
@@ -1013,33 +1014,46 @@ export function WebSearchSettings({ status, onChanged, embedded = false }: {
         仅在前面来源证据不足时才联网；联网结果标注来源与抓取时间，需人工复核。
       </p>
       <p className="hint warn-text">
-        启用后，核验用的检索词会发送给所选搜索服务；涉密正文请先关闭。
+        启用后，核验用的检索词会发送给搜索服务；涉密正文请先关闭。
       </p>
-      <label>
-        搜索服务
-        <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
-          <option value="zhihu">知乎全网搜索（质量最高，需 Access Secret）</option>
-          <option value="baidu">百度（无需 Key，中文检索）</option>
-          <option value="bing">Bing（无需 Key，中文长词会退化）</option>
-          <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
-          <option value="tavily">Tavily</option>
-          <option value="serper">Serper</option>
-          <option value="brave">Brave Search</option>
-        </select>
-      </label>
-      <p className="hint">
-        知乎全网搜索优先读环境变量 ZHIHU_ACCESS_SECRET（不落盘）；也可在下方填写。返回知乎专栏、门户与政府网站等全网来源，摘要更长、比百科更适合回验。
+      <p className="hint auto-explain">
+        <strong>自动模式</strong>：无需选择引擎。系统会并行调用知乎全网搜索与百度，结果不足时自动补充 Bing、DuckDuckGo，
+        再按来源可信度、摘要质量与关键词覆盖度去重排序，只返回最靠谱的结果。单个引擎失败不影响整体。
       </p>
-      <label>
-        API Key（知乎可留空，走环境变量；DuckDuckGo/百度/Bing 无需）
-        <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)}
-          placeholder={apiKeySet ? '已设置，留空则不修改' : '粘贴搜索服务 Key'} />
-      </label>
-      <label>
-        单次结果数
-        <input type="number" min={1} max={20} value={maxResults}
-          onChange={(event) => setMaxResults(Number(event.target.value))} />
-      </label>
+      <button type="button" className="action-btn small subtle" onClick={() => setAdvancedOpen((value) => !value)}>
+        {advancedOpen ? '收起高级设置' : '高级设置（手动指定引擎 / API Key / 结果数）'}
+      </button>
+      {advancedOpen && (
+        <div className="advanced-settings">
+          <label>
+            搜索服务（默认自动；手动指定仅用于调试或特殊网络）
+            <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
+              <option value="auto">自动聚合（推荐，无需选择）</option>
+              <option value="zhihu">知乎全网搜索（质量最高，需 Access Secret）</option>
+              <option value="baidu">百度（无需 Key，中文检索）</option>
+              <option value="bing">Bing（无需 Key，中文长词会退化）</option>
+              <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
+              <option value="tavily">Tavily</option>
+              <option value="serper">Serper</option>
+              <option value="brave">Brave Search</option>
+            </select>
+          </label>
+          <p className="hint">
+            自动模式下的知乎全网搜索优先读环境变量 ZHIHU_ACCESS_SECRET（不落盘，最安全）；也可在下方填写。
+            返回知乎专栏、门户与政府网站等全网来源，摘要更长、比百科更适合回验。
+          </p>
+          <label>
+            API Key（知乎可留空，走环境变量；DuckDuckGo/百度/Bing 无需）
+            <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)}
+              placeholder={apiKeySet ? '已设置，留空则不修改' : '粘贴搜索服务 Key'} />
+          </label>
+          <label>
+            单次结果数
+            <input type="number" min={1} max={20} value={maxResults}
+              onChange={(event) => setMaxResults(Number(event.target.value))} />
+          </label>
+        </div>
+      )}
       <label>
         测试检索词
         <input value={testQuery} onChange={(event) => setTestQuery(event.target.value)} />

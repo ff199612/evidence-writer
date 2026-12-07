@@ -7,7 +7,7 @@
  * Results are displayable excerpts, never treated as authoritative facts.
  */
 
-export type WebSearchProvider = 'baidu' | 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave' | 'zhihu';
+export type WebSearchProvider = 'auto' | 'zhihu' | 'baidu' | 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave';
 
 export interface WebSearchConfig {
   enabled: boolean;
@@ -30,7 +30,7 @@ export interface WebSearchResult {
   warning?: string;
 }
 
-const PROVIDERS: WebSearchProvider[] = ['baidu', 'bing', 'duckduckgo', 'tavily', 'serper', 'brave', 'zhihu'];
+const PROVIDERS: WebSearchProvider[] = ['auto', 'zhihu', 'baidu', 'bing', 'duckduckgo', 'tavily', 'serper', 'brave'];
 
 export function normalizeProvider(value: unknown): WebSearchProvider {
   return PROVIDERS.includes(value as WebSearchProvider) ? value as WebSearchProvider : 'baidu';
@@ -39,7 +39,7 @@ export function normalizeProvider(value: unknown): WebSearchProvider {
 export function defaultWebSearchConfig(): WebSearchConfig {
   return {
     enabled: false,
-    provider: 'baidu',
+    provider: 'auto',
     apiKey: '',
     timeoutMs: 12_000,
     maxResults: 6,
@@ -244,6 +244,117 @@ function normalizeHit(item: unknown, engine: WebSearchProvider, limit: number): 
   };
 }
 
+/**
+ * === Automatic aggregation mode ===
+ * No engine selection required. Tier 1 runs the whole-web Zhihu index (when a
+ * secret is available) plus Baidu in parallel. If that yields fewer than the
+ * requested number of hits, tier 2 adds Bing/DDG, and tier 3 tries paid APIs
+ * when a key is configured. Results are de-duplicated by canonical URL and
+ * ranked by source trust, excerpt richness and query-term coverage, so the
+ * most citable sources surface first. Every engine failure is non-fatal.
+ */
+const SOURCE_WEIGHT: Record<WebSearchProvider, number> = {
+  auto: 0, zhihu: 5, tavily: 4, serper: 4, brave: 4, baidu: 3, bing: 2, duckduckgo: 1.5,
+};
+
+function canonicalUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    for (const key of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'spm', 'from']) {
+      parsed.searchParams.delete(key);
+    }
+    return `${parsed.hostname.replace(/^www\./, '').toLowerCase()}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
+  } catch {
+    return url.toLowerCase();
+  }
+}
+
+function queryTerms(query: string): string[] {
+  const terms = new Set<string>();
+  for (const word of query.match(/[a-zA-Z][a-zA-Z0-9-]{1,}/g) ?? []) {
+    if (word.length >= 2) terms.add(word.toLowerCase());
+  }
+  for (const block of query.match(/[\u4e00-\u9fa5]+/g) ?? []) {
+    for (let index = 0; index + 2 <= block.length; index += 1) terms.add(block.slice(index, index + 2));
+  }
+  return [...terms].slice(0, 40);
+}
+
+function scoreHit(hit: WebSearchHit, terms: string[]): number {
+  const text = `${hit.title} ${hit.snippet}`.toLowerCase();
+  const matched = terms.reduce((count, term) => count + (text.includes(term) ? 1 : 0), 0);
+  const coverage = terms.length ? matched / terms.length : 0;
+  const excerptRichness = Math.min(hit.snippet.length / 300, 2);
+  return SOURCE_WEIGHT[hit.engine] + coverage * 3 + excerptRichness;
+}
+
+/** Call a single concrete engine through the public entry point (no recursion in auto). */
+async function runEngine(config: WebSearchConfig, provider: WebSearchProvider, term: string, cap: number, timeoutMs: number): Promise<WebSearchResult> {
+  try {
+    return await searchWeb({ ...config, provider }, term, cap);
+  } catch (error) {
+    return { hits: [], warning: `${provider} 调用失败：${(error as Error).message}` };
+  }
+}
+
+async function aggregateSearch(config: WebSearchConfig, term: string, cap: number, timeoutMs: number): Promise<WebSearchResult> {
+  // Keep each engine fast so aggregation never stalls on a single dead endpoint.
+  const engineTimeout = Math.min(timeoutMs, 10_000);
+  const envZhihuKey = (process.env.ZHIHU_ACCESS_SECRET ?? '').trim();
+  const warnings: string[] = [];
+
+  const tier1: WebSearchProvider[] = [];
+  if (envZhihuKey || config.apiKey.trim()) tier1.push('zhihu');
+  tier1.push('baidu');
+  const first = await Promise.all(tier1.map((provider) => runEngine(config, provider, term, cap, engineTimeout)));
+  let hits = first.flatMap((result) => result.hits);
+  warnings.push(...first.map((result) => result.warning).filter((warning): warning is string => Boolean(warning)));
+
+  if (hits.length < cap) {
+    const tier2 = await Promise.all(
+      (['bing', 'duckduckgo'] as WebSearchProvider[]).map((provider) => runEngine(config, provider, term, cap, engineTimeout)),
+    );
+    hits = hits.concat(tier2.flatMap((result) => result.hits));
+    warnings.push(...tier2.map((result) => result.warning).filter((warning): warning is string => Boolean(warning)));
+  }
+
+  // Paid engines only make sense when a UI key exists and it isn't the Zhihu secret.
+  if (hits.length < cap && config.apiKey.trim() && !envZhihuKey) {
+    const tier3 = await Promise.all(
+      (['tavily', 'serper', 'brave'] as WebSearchProvider[]).map((provider) => runEngine(config, provider, term, cap, engineTimeout)),
+    );
+    hits = hits.concat(tier3.flatMap((result) => result.hits));
+    warnings.push(...tier3.map((result) => result.warning).filter((warning): warning is string => Boolean(warning)));
+  }
+
+  const terms = queryTerms(term);
+  const merged = new Map<string, { hit: WebSearchHit; score: number; engines: Set<string> }>();
+  for (const hit of hits) {
+    const key = canonicalUrl(hit.url);
+    const existing = merged.get(key);
+    if (existing) {
+      existing.engines.add(hit.engine);
+      if (hit.snippet.length > existing.hit.snippet.length) existing.hit = hit;
+    } else {
+      merged.set(key, { hit, score: scoreHit(hit, terms), engines: new Set([hit.engine]) });
+    }
+  }
+
+  const ranked = [...merged.values()]
+    .map((entry) => ({ ...entry, score: entry.score + (entry.engines.size - 1) * 1.5 }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, cap)
+    .map((entry) => entry.hit);
+
+  const warning = ranked.length === 0 && warnings.length
+    ? `所有联网搜索均未返回结果：${warnings.join('；')}`
+    : warnings.length
+      ? `部分搜索引擎未返回结果：${warnings.join('；')}`
+      : undefined;
+  return { hits: ranked, warning };
+}
+
 /** Run one web search. Failures produce a warning and zero hits, never an exception. */
 export async function searchWeb(
   config: WebSearchConfig,
@@ -258,6 +369,9 @@ export async function searchWeb(
 
   const cap = Math.max(1, Math.min(limit, config.maxResults));
   const timeoutMs = Math.max(2000, Math.min(config.timeoutMs, 60_000));
+  if (config.provider === 'auto') {
+    return aggregateSearch(config, term, cap, timeoutMs);
+  }
   try {
     if (config.provider === 'duckduckgo') {
       if (config.apiKey) {
