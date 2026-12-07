@@ -21,6 +21,7 @@ export default function SourcesPanel({
   const [url, setUrl] = useState('');
   const [headers, setHeaders] = useState('{}');
   const [toolName, setToolName] = useState('');
+  const [defaultArgs, setDefaultArgs] = useState('{}');
   const [description, setDescription] = useState('');
   const [testQuery, setTestQuery] = useState('evidence');
   const [testResult, setTestResult] = useState('');
@@ -35,6 +36,14 @@ export default function SourcesPanel({
     } catch (error) {
       throw new Error(`请求头格式错误：${(error as Error).message}`);
     }
+    let parsedDefaultArgs: Record<string, unknown>;
+    try {
+      const value = JSON.parse(defaultArgs || '{}') as unknown;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('必须是 JSON 对象');
+      parsedDefaultArgs = value as Record<string, unknown>;
+    } catch (error) {
+      throw new Error(`固定参数格式错误：${(error as Error).message}`);
+    }
     return {
       name: name.trim(),
       transport,
@@ -43,6 +52,7 @@ export default function SourcesPanel({
       url: url.trim(),
       headers: parsedHeaders,
       toolName: toolName.trim(),
+      defaultArgs: parsedDefaultArgs,
       description: description.trim(),
     };
   };
@@ -87,6 +97,8 @@ export default function SourcesPanel({
                       ? source.url
                       : `${source.command} ${source.args.join(' ')}`.trim()}
                     {source.toolName ? ` · tool=${source.toolName}` : ' · 自动识别检索工具'}
+                    {source.defaultArgs && Object.keys(source.defaultArgs).length > 0
+                      ? ` · 固定参数=${JSON.stringify(source.defaultArgs)}` : ''}
                   </div>
                   {source.description && <div className="source-row-meta small">{source.description}</div>}
                   <div className="source-row-actions">
@@ -114,7 +126,7 @@ export default function SourcesPanel({
 
             <section className="sources-form">
               <span className="eyebrow">添加外部知识库</span>
-              <label>名称<input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：SAG 制度库" /></label>
+              <label>名称<input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：本机制度库" /></label>
               <label>传输方式
                 <select value={transport} onChange={(e) => setTransport(e.target.value as 'stdio' | 'http')}>
                   <option value="stdio">stdio（本地命令）</option>
@@ -133,6 +145,7 @@ export default function SourcesPanel({
                 </>
               )}
               <label>检索工具名（留空自动识别）<input value={toolName} onChange={(e) => setToolName(e.target.value)} placeholder="search / query" /></label>
+              <label>固定参数 JSON（每次调用都带上，避免工具默认模式不可用）<textarea value={defaultArgs} onChange={(e) => setDefaultArgs(e.target.value)} rows={2} placeholder={'{"mode":"fast"}'} /></label>
               <label>说明<input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="这个库覆盖什么内容" /></label>
               <div className="source-form-actions">
                 <button type="button" className="action-btn small subtle" disabled={busy}
@@ -143,7 +156,7 @@ export default function SourcesPanel({
                 <button type="button" className="action-btn small" disabled={busy}
                   onClick={() => run(async () => {
                     await onAdd(formBody());
-                    setName(''); setCommand(''); setArgs(''); setUrl(''); setToolName(''); setDescription('');
+                    setName(''); setCommand(''); setArgs(''); setUrl(''); setToolName(''); setDefaultArgs('{}'); setDescription('');
                     setTestResult('已添加');
                   })}>添加</button>
               </div>

@@ -25,6 +25,8 @@ export interface AppConfig {
     directory: string;
     mode: 'auto' | 'semantic' | 'literal';
     timeoutMs: number;
+    /** When true (default), SAG is reached only through its MCP source; the standalone CLI tier is disabled. */
+    mcpOnly: boolean;
   };
   pdf: {
     pythonPath: string;
@@ -259,6 +261,7 @@ export function loadConfig(): AppConfig {
         ? process.env.SAG_SEARCH_MODE
         : 'auto') as AppConfig['sag']['mode'],
       timeoutMs: Number(process.env.SAG_TIMEOUT_MS ?? 60_000),
+      mcpOnly: (process.env.SAG_MCP_ONLY ?? 'true') !== 'false',
     },
     pdf: {
       pythonPath: process.env.PYTHON_PATH ?? '',

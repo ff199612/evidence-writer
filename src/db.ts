@@ -33,6 +33,8 @@ export interface McpSource {
   url: string;
   headers: string;
   tool_name: string;
+  /** JSON object of arguments merged into every tool call (e.g. {"mode":"fast"} for SAG MCP). */
+  default_args: string;
   enabled: number;
   description: string;
   created_at: string;
@@ -401,6 +403,7 @@ CREATE TABLE IF NOT EXISTS mcp_sources (
   url TEXT NOT NULL DEFAULT '',
   headers TEXT NOT NULL DEFAULT '{}',
   tool_name TEXT NOT NULL DEFAULT '',
+  default_args TEXT NOT NULL DEFAULT '{}',
   enabled INTEGER NOT NULL DEFAULT 1,
   description TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -605,6 +608,11 @@ export class Store {
       `);
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_cards_draft ON evidence_cards(draft_id)');
     }
+    // MCP sources may pin extra tool arguments (SAG MCP needs mode=fast).
+    const mcpColumns = this.db.prepare('PRAGMA table_info(mcp_sources)').all() as Array<{ name: string }>;
+    if (!mcpColumns.some((c) => c.name === 'default_args')) {
+      this.db.exec("ALTER TABLE mcp_sources ADD COLUMN default_args TEXT NOT NULL DEFAULT '{}'");
+    }
   }
 
   close(): void {
@@ -726,11 +734,11 @@ export class Store {
 
   addMcpSource(source: Omit<McpSource, 'id' | 'created_at' | 'enabled'> & { enabled?: number }): McpSource {
     const info = this.db.prepare(`
-      INSERT INTO mcp_sources (name, transport, command, args, url, headers, tool_name, enabled, description)
-      VALUES (?,?,?,?,?,?,?,?,?)
+      INSERT INTO mcp_sources (name, transport, command, args, url, headers, tool_name, default_args, enabled, description)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
     `).run(
       source.name, source.transport, source.command, source.args, source.url,
-      source.headers, source.tool_name, source.enabled ?? 1, source.description
+      source.headers, source.tool_name, source.default_args ?? '{}', source.enabled ?? 1, source.description
     );
     return this.getMcpSource(Number(info.lastInsertRowid))!;
   }

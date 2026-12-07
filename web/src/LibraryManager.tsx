@@ -37,7 +37,6 @@ interface LibraryManagerProps {
   activeLibraryId: number | null;
   activeDraftId: number | null;
   projectLibraryId: number | null;
-  sagAvailable: boolean;
   onBack: () => void;
   onSelectLibrary: (id: number) => void;
   onCreateLibrary: (name: string, description: string) => Promise<void>;
@@ -59,7 +58,7 @@ const tabMeta: Array<{ key: ManagerTab; label: string; eyebrow: string; hint: st
 
 export default function LibraryManager({
   initialTab = 'general', libraries, mcpSources, drafts, activeLibraryId, activeDraftId, projectLibraryId,
-  sagAvailable, onBack, onSelectLibrary, onCreateLibrary, onRenameLibrary, onDeleteLibrary,
+  onBack, onSelectLibrary, onCreateLibrary, onRenameLibrary, onDeleteLibrary,
   onOpenImport, onOpenProject, onMcpAdd, onMcpRemove, onMcpToggle, onMcpTest,
 }: LibraryManagerProps) {
   const [tab, setTab] = useState<ManagerTab>(initialTab);
@@ -179,11 +178,6 @@ export default function LibraryManager({
           <span className="eyebrow">INDEX</span>
           <strong>{counts.documents}</strong>
           <span>份文件 · {counts.passages} 个片段</span>
-        </div>
-        <div className="stat-card">
-          <span className="eyebrow">SAG WIKI</span>
-          <strong className={sagAvailable ? 'on' : 'off'}>{sagAvailable ? 'ON' : 'OFF'}</strong>
-          <span>本地行号可回验</span>
         </div>
       </div>
 
@@ -343,12 +337,11 @@ export default function LibraryManager({
           <aside className="manager-side">
             <div className="manager-side-card">
               <span className="eyebrow">HOW TIERS WORK</span>
-              <h3>三级证据库 + 一个外部源</h3>
+              <h3>三级证据库 + 外部 MCP 源</h3>
               <ol>
                 <li><strong>项目库</strong>：只服务当前草稿，适合本次文章的专用参考资料。</li>
                 <li><strong>通用库</strong>：跨草稿复用，适合制度、规范、长期主题资料。</li>
-                <li><strong>MCP 库</strong>：连接外部知识源实时检索，结果只作比对，不生成可回验引用。</li>
-                <li><strong>SAG WIKI</strong>：本机行号可回验，写作台检索时自动并入。</li>
+                <li><strong>MCP 库</strong>：连接外部知识源（含本机知识库）实时检索，结果只作比对，不生成可回验引用。</li>
               </ol>
             </div>
             <div className="manager-side-card">

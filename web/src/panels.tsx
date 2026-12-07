@@ -9,8 +9,7 @@ import type {
 const tierMeta: Array<{ key: TierKey; label: string; hint: string }> = [
   { key: 'project', label: '项目知识库', hint: '仅当前草稿可见' },
   { key: 'general', label: '通用知识库', hint: '跨草稿共享' },
-  { key: 'mcp', label: 'MCP 知识库', hint: '实时检索 · 仅作参考' },
-  { key: 'sag', label: 'SAG WIKI', hint: '行号可回验' },
+  { key: 'mcp', label: 'MCP 知识库', hint: '实时检索 · 含本机知识库 · 仅作参考' },
   { key: 'web', label: '联网核查', hint: '最低优先级 · 默认关闭' },
 ];
 
@@ -65,7 +64,7 @@ export function LibraryPanel({
 
   const hitCard = (hit: SearchHit, tier: TierKey) => {
     const selectable = tier !== 'mcp' && typeof hit.passageId === 'number';
-    const label = hit.tierLabel ?? (tier === 'project' ? '项目' : tier === 'general' ? '通用' : tier === 'mcp' ? 'MCP' : 'SAG');
+    const label = hit.tierLabel ?? (tier === 'project' ? '项目' : tier === 'general' ? '通用' : 'MCP');
     const meta = hit.page && hit.page > 1
       ? `p.${hit.page}`
       : hit.lineStart ? `L${hit.lineStart}–${hit.lineEnd ?? hit.lineStart}` : '文本';
@@ -165,7 +164,7 @@ export function LibraryPanel({
       <div className="search-block">
         <span className="eyebrow">RECALL PASSAGES</span>
         <div className="tier-chips" aria-label="参与比对的证据维度">
-          {(['project', 'general', 'sag', 'web'] as EvidenceTier[]).map((tier) => (
+          {(['project', 'general', 'web'] as EvidenceTier[]).map((tier) => (
             <button
               key={tier}
               type="button"
@@ -174,10 +173,10 @@ export function LibraryPanel({
               title={tierMeta.find((item) => item.key === tier)?.hint}
               onClick={() => onToggleTier(tier)}
             >
-              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : tier === 'sag' ? 'SAG' : '联网'}
+              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : '联网'}
             </button>
           ))}
-          <span className="tier-chip reference-only" title="外部 MCP 实时检索，仅作比对参考">MCP 仅参考</span>
+          <span className="tier-chip reference-only" title="外部 MCP 实时检索（含本机知识库），仅作比对参考">MCP 仅参考</span>
         </div>
         <div className="search-row">
           <input
@@ -188,13 +187,17 @@ export function LibraryPanel({
           />
           <button type="button" className="action-btn small" onClick={onSearch} disabled={busy || !query.trim()}>检索</button>
         </div>
-        <div className="hint">四级比对：项目 / 通用 / SAG 可勾选，MCP 仅作参考{recallOnly ? '；库的增删导入请到「管理证据库」' : ''}</div>
+        <div className="hint">三级比对：项目 / 通用 可勾选，MCP 与联网仅作参考{recallOnly ? '；库的增删导入请到「管理证据库」' : ''}</div>
       </div>
 
       <div className="hit-list">
-        {!tiered && <p className="muted">检索后按项目 / 通用 / MCP / SAG 分类显示候选片段</p>}
+        {!tiered && <p className="muted">检索后按项目 / 通用 / MCP 分类显示候选片段</p>}
         {tiered && tierMeta.map((meta) => {
-          const hits = tiered.tiers[meta.key] ?? [];
+          // SAG Wiki is reached through MCP now; fold any legacy SAG hits into the MCP group.
+          const hits = [
+            ...(tiered.tiers[meta.key] ?? []),
+            ...(meta.key === 'mcp' ? (tiered.tiers.sag ?? []) : []),
+          ];
           return (
             <div key={meta.key} className={`hit-tier tier-${meta.key}`}>
               <div className="hit-group-label">
@@ -317,7 +320,7 @@ export function ParagraphInspectPanel({
                   <span className={`verdict-dot ${verdictMeta[card.verdict]?.cls ?? 'unclear'}`} />
                   <span className="inspect-card-quote">“{card.quote}”</span>
                   <span className="inspect-card-source">
-                    {card.sourceKind === 'web' ? '联网核查' : card.sourceKind === 'mcp' ? '外部 MCP' : card.sourceKind === 'sag' ? 'SAG' : 'PDF'} · {card.path.split(/[\\/]/).pop()}
+                    {card.sourceKind === 'web' ? '联网核查' : card.sourceKind === 'mcp' || card.sourceKind === 'sag' ? '外部 MCP' : 'PDF'} · {card.path.split(/[\\/]/).pop()}
                     {card.page ? ` · p.${card.page}` : ''}
                     {card.lineStart ? ` · L${card.lineStart}` : ''}
                   </span>
@@ -356,12 +359,15 @@ export function EvidencePanel({
   const [sourceFilter, setSourceFilter] = useState<string[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('evidence-writer:card-sources') ?? 'null') as string[] | null;
-      return saved?.length ? saved : ['project', 'general', 'mcp', 'web', 'sag'];
-    } catch { return ['project', 'general', 'mcp', 'web', 'sag']; }
+      return saved?.length ? saved.map((t) => t === 'sag' ? 'mcp' : t).filter((t, i, arr) => arr.indexOf(t) === i) : ['project', 'general', 'mcp', 'web'];
+    } catch { return ['project', 'general', 'mcp', 'web']; }
   });
-  const cardTier = (card: EvidenceCardView): string =>
-    card.tier ?? (card.sourceKind === 'sag' ? 'sag' : card.sourceKind === 'mcp' ? 'mcp'
+  // SAG Wiki is reached through MCP now; legacy SAG cards are presented as MCP.
+  const cardTier = (card: EvidenceCardView): string => {
+    const tier = card.tier ?? (card.sourceKind === 'sag' ? 'sag' : card.sourceKind === 'mcp' ? 'mcp'
       : card.sourceKind === 'web' ? 'web' : 'general');
+    return tier === 'sag' ? 'mcp' : tier;
+  };
   // Self-referential cards only restate the manuscript itself, never independent evidence.
   const independent = cards.filter((card) => !card.selfReference);
   const selfRefCount = cards.length - independent.length;
@@ -391,7 +397,7 @@ export function EvidencePanel({
         <span className="source-filter-label">来源</span>
         {([
           ['project', '项目库'], ['general', '通用库'], ['mcp', 'MCP'],
-          ['web', '联网'], ['sag', 'SAG'],
+          ['web', '联网'],
         ] as const).map(([tier, label]) => (
           <button
             key={tier}
@@ -474,8 +480,8 @@ export function EvidencePanel({
                 <span className={`verdict-badge ${meta.cls}`}>
                   <span className="badge-icon">{meta.icon}</span>{meta.label}
                 </span>
-                <span className={`pill tier-${card.tier ?? (card.sourceKind === 'sag' ? 'sag' : 'general')}`}>
-                  {card.tier === 'project' ? '项目库' : card.tier === 'general' ? '通用库' : card.tier === 'mcp' ? '外部 MCP' : card.tier === 'web' ? '联网核查' : 'SAG'}
+                <span className={`pill tier-${cardTier(card)}`}>
+                  {cardTier(card) === 'project' ? '项目库' : cardTier(card) === 'general' ? '通用库' : cardTier(card) === 'mcp' ? '外部 MCP' : cardTier(card) === 'web' ? '联网核查' : '外部 MCP'}
                 </span>
                 <span className="confidence">{card.stale ? '失效' : `${Math.round(card.confidence * 100)}%`}</span>
                 {card.epistemicStatus && (
@@ -537,7 +543,7 @@ export function EvidencePanel({
                 <span className="arrow">↗</span>
               </button>
               <div className="card-foot">
-                <span>{isSag ? 'SAG 行号引用' : `offset ${card.offsetStart}–${card.offsetEnd}`}</span>
+                <span>{isSag ? `MCP 行号引用 L${card.lineStart ?? 0}–${card.lineEnd ?? 0}` : `offset ${card.offsetStart}–${card.offsetEnd}`}</span>
                 <span>{card.stale ? card.staleReason : card.quoteExact ? '逐字引用' : '片段兜底'}</span>
               </div>
             </article>
@@ -566,7 +572,7 @@ export function SagPreview({ path, text, startLine, endLine, onClose }: {
       <div className="modal settings-modal" onClick={(event) => event.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <span className="eyebrow">SAG WIKI · LINES {startLine ?? 1}–{endLine ?? 1}</span>
+            <span className="eyebrow">MCP 来源 · LINES {startLine ?? 1}–{endLine ?? 1}</span>
             <h3>{path.split(/[\\/]/).pop()}</h3>
           </div>
           <button type="button" className="action-btn small" onClick={onClose}>关闭</button>

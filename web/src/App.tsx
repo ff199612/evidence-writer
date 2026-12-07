@@ -97,9 +97,10 @@ export default function App() {
   const [activeTiers, setActiveTiers] = useState<EvidenceTier[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers') ?? 'null') as EvidenceTier[] | null;
-      const allowed = ['project', 'general', 'sag', 'web'];
-      return saved?.length ? saved.filter((tier) => allowed.includes(tier)) : ['project', 'general', 'sag'];
-    } catch { return ['project', 'general', 'sag']; }
+      const allowed = ['project', 'general', 'web'];
+      const filtered = (saved ?? []).filter((tier) => allowed.includes(tier));
+      return filtered.length ? filtered as EvidenceTier[] : ['project', 'general'];
+    } catch { return ['project', 'general']; }
   });
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const saveTimer = useRef<number | null>(null);
@@ -238,14 +239,15 @@ export default function App() {
       if (draftId) params.set('draftId', String(draftId));
       const result = await api<TieredResult>(`/api/search/tiered?${params.toString()}`);
       setTiered(result);
-      const auto = (['project', 'general', 'sag', 'web'] as const)
+      const auto = (['project', 'general'] as const)
         .flatMap((key) => result.tiers[key] ?? [])
         .filter((hit) => typeof hit.passageId === 'number')
         .slice(0, 8)
         .map((hit) => hit.passageId!);
       setSelected(new Set(auto));
       const counts = result.counts;
-      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${counts.mcp} / SAG ${counts.sag} / 联网 ${counts.web ?? 0} / 派生副本 ${counts.derived ?? 0}（不计入独立证据），已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
+      const mcpCount = (counts.mcp ?? 0) + (counts.sag ?? 0);
+      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${mcpCount} / 联网 ${counts.web ?? 0} / 派生副本 ${counts.derived ?? 0}（不计入独立证据），已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -473,7 +475,8 @@ export default function App() {
       const suggestions = result.suggestions ?? [];
       const tiers: TieredResult['tiers'] = { project: [], general: [], mcp: [], sag: [], web: [] };
       for (const hit of suggestions) {
-        const tier = hit.tier ?? (hit.source === 'sag' ? 'sag' : hit.source === 'mcp' ? 'mcp' : 'general');
+        let tier = hit.tier ?? (hit.source === 'sag' ? 'sag' : hit.source === 'mcp' ? 'mcp' : 'general');
+        if (tier === 'sag') tier = 'mcp'; // SAG Wiki is reached through MCP now.
         tiers[tier].push(hit);
       }
       setQuery(result.query);
@@ -975,7 +978,6 @@ export default function App() {
           <button type="button" className={page === 'writer' ? 'active' : ''} onClick={() => switchPage('writer')}>写作台</button>
         </nav>
         <div className="topbar-right">
-          <span className={`status-chip ${status?.sag.available ? 'on' : ''}`}>SAG {status?.sag.available ? 'ON' : 'OFF'}</span>
           <span className={`status-chip ${status?.pdf.available ? 'on' : ''}`}>PDF {status?.pdf.available ? 'ON' : 'OFF'}</span>
           {page === 'writer' && (
             <>
@@ -1194,7 +1196,6 @@ export default function App() {
             activeLibraryId={activeLibraryId}
             activeDraftId={draftId}
             projectLibraryId={projectLibraryId}
-            sagAvailable={Boolean(status?.sag.available)}
             onBack={() => switchPage('writer')}
             onSelectLibrary={(id) => { setActiveLibraryId(id); setNotice('已切换当前证据库'); }}
             onCreateLibrary={async (name, description) => {

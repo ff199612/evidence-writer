@@ -857,8 +857,9 @@ async function collectEvidence(
       }
     }
 
-    // SAG Wiki is a separate local tier, not part of the configurable ladder.
-    if (tiers.includes('sag') && input.includeSag !== false) {
+    // Legacy standalone SAG CLI tier. Disabled by default now that SAG Wiki is
+    // reached through its MCP source (config.sag.mcpOnly). Kept for rollback.
+    if (!ctx.config.sag.mcpOnly && tiers.includes('sag') && input.includeSag !== false) {
       const sag = await sagSearch(ctx.config, query, Math.min(input.limit, 8));
       for (const hit of sag.hits) {
         const snippet = hit.content.trim()
@@ -1525,7 +1526,7 @@ export const tools: ToolDefinition[] = [
         }
       }
 
-      if (parsed.source === 'sag' || parsed.source === 'both') {
+      if (!ctx.config.sag.mcpOnly && (parsed.source === 'sag' || parsed.source === 'both')) {
         const sagResult = await sagSearch(ctx.config, parsed.query, parsed.limit);
         if (sagResult.warning) {
           results.push({ source: 'sag', warning: sagResult.warning });
@@ -1630,7 +1631,7 @@ export const tools: ToolDefinition[] = [
         }
       }
 
-      if (parsed.includeSag && (!selectedTiers || selectedTiers.has('sag'))) {
+      if (!ctx.config.sag.mcpOnly && parsed.includeSag && (!selectedTiers || selectedTiers.has('sag'))) {
         const sagResult = await sagSearch(ctx.config, parsed.query, parsed.limit);
         if (sagResult.warning) warnings.push(sagResult.warning);
         for (const hit of sagResult.hits) {
@@ -2397,7 +2398,7 @@ export const tools: ToolDefinition[] = [
         }
       }
 
-      if (tiers.includes('sag') && parsed.includeSag !== false) {
+      if (!ctx.config.sag.mcpOnly && tiers.includes('sag') && parsed.includeSag !== false) {
         const sag = await sagSearch(ctx.config, query, Math.min(parsed.limit, 8));
         for (const hit of sag.hits) {
           const snippet = hit.content.trim()

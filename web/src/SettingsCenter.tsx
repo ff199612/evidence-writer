@@ -160,16 +160,12 @@ export default function SettingsCenter({
               <section className="settings-section">
                 <div className="settings-section-head">
                   <h4>系统状态</h4>
-                  <p className="hint">能力依赖本机环境；SAG / PDF 为只读探测，模型与联网配置见左侧分类。</p>
+                  <p className="hint">能力依赖本机环境；PDF 为只读探测，外部知识库统一在「知识源」以 MCP 方式配置，模型与联网配置见左侧分类。</p>
                 </div>
                 <div className="system-status-grid">
                   <div className="system-status-item">
                     <span>模型</span>
                     <span className={`status-chip ${status?.model.available ? 'on' : ''}`}>{status?.model.available ? 'ON' : 'OFF'}</span>
-                  </div>
-                  <div className="system-status-item">
-                    <span>SAG WIKI</span>
-                    <span className={`status-chip ${status?.sag.available ? 'on' : ''}`}>{status?.sag.available ? 'ON' : 'OFF'}</span>
                   </div>
                   <div className="system-status-item">
                     <span>PDF 解析</span>

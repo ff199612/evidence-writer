@@ -97,7 +97,7 @@ export default function TierOrderSettings({ onChanged }: TierOrderSettingsProps)
       </div>
       <p className="hint warn-text">
         联网核查排在任何位置都仍需单独开启（联网设置页），且仅在该次核验勾选「联网」后才会出网；
-        涉密正文请保持关闭。SAG Wiki 是独立本地维度，不参与此顺序。
+        涉密正文请保持关闭。本机知识库已作为外部 MCP 知识源接入，随「外部 MCP 知识库」参与此顺序。
       </p>
       {message && <p className="hint">{message}</p>}
       <div className="row-actions">

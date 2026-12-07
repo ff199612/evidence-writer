@@ -20,6 +20,7 @@ export interface McpSourceView {
   url: string;
   headers: Record<string, string>;
   toolName: string;
+  defaultArgs?: Record<string, unknown>;
   enabled: boolean;
   description: string;
 }

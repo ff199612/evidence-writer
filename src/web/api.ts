@@ -81,6 +81,7 @@ function mcpSourceView(source: McpSource) {
     url: source.url,
     headers: (() => { try { return JSON.parse(source.headers || '{}') as Record<string, string>; } catch { return {}; } })(),
     toolName: source.tool_name,
+    defaultArgs: (() => { try { return JSON.parse(source.default_args || '{}') as Record<string, unknown>; } catch { return {}; } })(),
     enabled: Boolean(source.enabled),
     description: source.description,
   };
@@ -104,6 +105,10 @@ function parseMcpBody(body: Record<string, unknown>): Omit<McpSource, 'id' | 'cr
   const headers = rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)
     ? rawHeaders as Record<string, string>
     : {};
+  const rawDefaultArgs = body.defaultArgs ?? body.default_args;
+  const defaultArgs = rawDefaultArgs && typeof rawDefaultArgs === 'object' && !Array.isArray(rawDefaultArgs)
+    ? rawDefaultArgs as Record<string, unknown>
+    : (() => { try { return JSON.parse(String(rawDefaultArgs ?? '{}')) as Record<string, unknown>; } catch { return {}; } })();
   return {
     name,
     transport,
@@ -112,6 +117,7 @@ function parseMcpBody(body: Record<string, unknown>): Omit<McpSource, 'id' | 'cr
     url: String(body.url ?? ''),
     headers: JSON.stringify(headers),
     tool_name: String(body.toolName ?? body.tool_name ?? ''),
+    default_args: JSON.stringify(defaultArgs),
     enabled: body.enabled === false ? 0 : 1,
     description: String(body.description ?? ''),
   };

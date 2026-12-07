@@ -170,12 +170,16 @@ export async function queryMcpSource(
         }
         toolName = found.name;
       }
+      // Sources may pin fixed tool arguments (e.g. SAG MCP requires mode=fast because
+      // deep search needs a separately configured decision model). Merge them into
+      // every attempt so query-key probing still works without dropping the pin.
+      const defaults = parseJson<Record<string, unknown>>(source.default_args ?? '{}', {});
       const attempts: Array<Record<string, unknown>> = [
-        { query, limit },
-        { query },
-        { q: query, limit },
-        { q: query },
-        { searchQuery: query, topK: limit },
+        { ...defaults, query, limit },
+        { ...defaults, query },
+        { ...defaults, q: query, limit },
+        { ...defaults, q: query },
+        { ...defaults, searchQuery: query, topK: limit },
       ];
       let lastError = '';
       for (const args of attempts) {
