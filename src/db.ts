@@ -122,6 +122,22 @@ export interface ExternalSnippet {
  */
 export type EpistemicStatus = 'verified_fact' | 'working_hypothesis' | 'contested' | 'rejected';
 
+/** Immutable audit record of one human-AI co-writing action in the manuscript. */
+export interface CowriteLog {
+  id: number;
+  draft_id: number | null;
+  instruction: string;
+  mode: string;
+  selection: string;
+  result: string;
+  epistemic_status: EpistemicStatus;
+  verdict: Verdict;
+  evidence_count: number;
+  model: string;
+  warning: string;
+  created_at: string;
+}
+
 export interface EvidenceCard {
   id: number;
   draft_id: number | null;
@@ -337,6 +353,24 @@ CREATE TABLE IF NOT EXISTS conflict_decisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_decisions_draft ON conflict_decisions(draft_id);
+
+/** Human-AI co-writing audit trail: what instruction produced what text, with which evidence. */
+CREATE TABLE IF NOT EXISTS cowrite_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  draft_id INTEGER REFERENCES drafts(id) ON DELETE SET NULL,
+  instruction TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'replace',
+  selection TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL DEFAULT '',
+  epistemic_status TEXT NOT NULL DEFAULT 'working_hypothesis',
+  verdict TEXT NOT NULL DEFAULT 'unclear',
+  evidence_count INTEGER NOT NULL DEFAULT 0,
+  model TEXT NOT NULL DEFAULT '',
+  warning TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_cowrite_draft ON cowrite_log(draft_id);
 
 CREATE TABLE IF NOT EXISTS usage_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1068,6 +1102,40 @@ export class Store {
 
     const order = new Map(ids.map((id, index) => [id, index]));
     return pointers.sort((a, b) => (order.get(a.passageId) ?? 0) - (order.get(b.passageId) ?? 0));
+  }
+
+  /** Append a co-writing audit record. Never updated or deleted by the application. */
+  addCowriteLog(entry: {
+    draftId?: number | null;
+    instruction: string;
+    mode: string;
+    selection?: string;
+    result?: string;
+    epistemicStatus: EpistemicStatus;
+    verdict: Verdict;
+    evidenceCount?: number;
+    model?: string;
+    warning?: string;
+  }): CowriteLog {
+    const info = this.db.prepare(`
+      INSERT INTO cowrite_log
+        (draft_id, instruction, mode, selection, result, epistemic_status, verdict,
+         evidence_count, model, warning)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      entry.draftId ?? null, entry.instruction, entry.mode, entry.selection ?? '',
+      entry.result ?? '', entry.epistemicStatus, entry.verdict,
+      Math.max(0, Math.floor(entry.evidenceCount ?? 0)), entry.model ?? '', entry.warning ?? ''
+    );
+    return this.db.prepare('SELECT * FROM cowrite_log WHERE id = ?').get(info.lastInsertRowid) as CowriteLog;
+  }
+
+  listCowriteLog(draftId?: number, limit = 50): CowriteLog[] {
+    const rows = draftId === undefined
+      ? this.db.prepare('SELECT * FROM cowrite_log ORDER BY id DESC LIMIT ?').all(Math.max(1, Math.min(500, limit)))
+      : this.db.prepare('SELECT * FROM cowrite_log WHERE draft_id = ? ORDER BY id DESC LIMIT ?')
+          .all(draftId, Math.max(1, Math.min(500, limit)));
+    return rows as CowriteLog[];
   }
 
   recordUsage(event: {

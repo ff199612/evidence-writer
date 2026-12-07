@@ -466,6 +466,19 @@ export function createWebApp(
     res.json(await call('continue_writing', req.body ?? {}));
   }));
 
+  app.post('/api/cowrite', wrap(async (req, res) => {
+    res.json(await call('cowrite', req.body ?? {}));
+  }));
+
+  app.get('/api/cowrite/log', wrap(async (req, res) => {
+    const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
+    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    res.json(await call('list_cowrite_log', {
+      ...(draftId ? { draftId } : {}),
+      limit: Number.isFinite(limit) ? limit : 50,
+    }));
+  }));
+
   app.post('/api/references', wrap(async (req, res) => {
     res.json(await call('parse_references', req.body ?? {}));
   }));

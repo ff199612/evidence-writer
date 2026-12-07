@@ -20,11 +20,13 @@ import { FontSize, FindHighlight, findHighlightKey, findMatches, setFontSize, cl
 import {
   TrackChanges, InsertionMark, DeletionMark, collectRevisions, setRevisionMode,
   acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions,
-  setRevisionAuthor, getRevisionAuthor, type Revision,
+  setRevisionAuthor, getRevisionAuthor, applyCowriteRevision, countAiRevisions,
+  type Revision,
 } from './revisions';
-import { post } from './api';
+import { api, post } from './api';
 import type {
   BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange, Suggestion,
+  TierKey, CowriteMode, CowriteResult, CowriteLogView,
 } from './api';
 import { EvidenceRef } from './EvidenceRef';
 import type { ParagraphMark } from './decoration-data';
@@ -60,6 +62,10 @@ interface EditorProps {
   onClearHighlights: () => void;
   cardAdoption: CardAdoptionRequest | null;
   onCardAdopted: (cardId: number, applied: boolean) => void;
+  /** Human-AI co-writing: project scope and evidence tiers come from the app state. */
+  draftId: number | null;
+  tiers: TierKey[];
+  onCowriteApplied: (result: CowriteResult) => void;
 }
 
 interface MentionState {
@@ -99,7 +105,7 @@ export function Editor({
   onPolish, onContinue, onAutocomplete,
   onAcceptSuggestion, onDismissSuggestion, suggestion, insertion, onInserted, busy, jumpTo,
   verifyMarks, highlightKeywords, onVerifyGutterClick, onClearHighlights,
-  cardAdoption, onCardAdopted,
+  cardAdoption, onCardAdopted, draftId, tiers, onCowriteApplied,
 }: EditorProps) {
   const shellRef = useRef<HTMLElement | null>(null);
   const suggestionRef = useRef(suggestion);
@@ -136,6 +142,18 @@ export function Editor({
   const [ocrRect, setOcrRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [notice, setNotice] = useState('');
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Human-AI co-writing: the selection is captured once, but the text is re-read from the
+  // live editor at submit time so edits the human makes in between are never overwritten.
+  const [cowriteOpen, setCowriteOpen] = useState(false);
+  const [cowriteInstruction, setCowriteInstruction] = useState('');
+  const [cowriteMode, setCowriteMode] = useState<CowriteMode>('replace');
+  const [cowriteRange, setCowriteRange] = useState<EditorRange>({ from: 0, to: 0 });
+  const [cowriteSnapshot, setCowriteSnapshot] = useState('');
+  const [cowriteBusy, setCowriteBusy] = useState(false);
+  const [cowriteResultNote, setCowriteResultNote] = useState('');
+  const [cowriteLogOpen, setCowriteLogOpen] = useState(false);
+  const [cowriteLog, setCowriteLog] = useState<CowriteLogView[]>([]);
 
   useEffect(() => { suggestionRef.current = suggestion; }, [suggestion]);
   useEffect(() => { acceptRef.current = onAcceptSuggestion; }, [onAcceptSuggestion]);
@@ -361,6 +379,110 @@ export function Editor({
     editor.state.doc.content.size,
     '\n'
   );
+
+  const cowriteAt = (target: EditorRange) => {
+    const size = editor.state.doc.content.size;
+    const from = Math.max(0, Math.min(target.from, size));
+    const to = Math.max(from, Math.min(target.to, size));
+    return {
+      from,
+      to,
+      text: editor.state.doc.textBetween(from, to, ' ').trim(),
+      before: editor.state.doc.textBetween(0, from, '\n'),
+      after: editor.state.doc.textBetween(to, size, '\n'),
+    };
+  };
+
+  const openCowrite = (target?: EditorRange) => {
+    const { from, to } = target ?? editor.state.selection;
+    const hasSelection = to > from;
+    const current = cowriteAt({ from, to });
+    setCowriteRange({ from: current.from, to: current.to });
+    setCowriteSnapshot(current.text);
+    setCowriteMode(hasSelection ? 'replace' : 'append');
+    setCowriteResultNote('');
+    setCowriteInstruction('');
+    setCowriteOpen(true);
+  };
+
+  const refreshCowriteLog = async () => {
+    try {
+      const payload = await api<{ entries: CowriteLogView[] }>(
+        `/api/cowrite/log${draftId ? `?draftId=${draftId}` : ''}`
+      );
+      setCowriteLog(payload.entries ?? []);
+    } catch {
+      setCowriteLog([]);
+    }
+  };
+
+  const submitCowrite = async () => {
+    const instruction = cowriteInstruction.trim();
+    if (!instruction) { setNotice('请先写下让 AI 做的具体修改'); return; }
+    setCowriteBusy(true);
+    setCowriteResultNote('');
+    try {
+      // Re-read the live document: anything the human typed after opening the panel is visible here.
+      let target = cowriteRange;
+      let current = cowriteAt(target);
+      if (cowriteMode === 'append') {
+        // The caret may be anywhere (often position 0). Append must always target the document end.
+        const size = editor.state.doc.content.size;
+        current = {
+          from: size,
+          to: size,
+          text: '',
+          before: editor.state.doc.textBetween(0, size, '\n'),
+          after: '',
+        };
+        target = { from: size, to: size };
+      }
+      if (cowriteSnapshot && current.text !== cowriteSnapshot && cowriteMode !== 'append') {
+        const relocated = locateTextRange(editor, cowriteSnapshot);
+        if (relocated) {
+          target = relocated;
+          current = cowriteAt(relocated);
+          setCowriteRange(relocated);
+          setNotice('选区已随手动修改重新定位，AI 按最新版本改写');
+        }
+      }
+      if (cowriteMode === 'replace' && !current.text) {
+        setNotice('选区已被手动清空，请重新选中后再改写');
+        return;
+      }
+      const result = await post<CowriteResult>('/api/cowrite', {
+        instruction,
+        selection: current.text,
+        contextBefore: current.before,
+        contextAfter: current.after,
+        mode: cowriteMode,
+        draftId: draftId ?? undefined,
+        tiers,
+      });
+      if (!result.ok || !result.text) {
+        setNotice(result.error ?? 'AI 改写未成功，正文未改动');
+        return;
+      }
+      applyCowriteRevision(editor, {
+        from: current.from,
+        to: current.to,
+        text: result.text,
+        author: 'AI',
+        mode: cowriteMode,
+      });
+      setCowriteResultNote(result.warning
+        ? `${result.epistemicStatus === 'rejected' ? '已驳回' : '研究假设'} · ${result.warning}`
+        : `可采信事实 · 已通过 ${result.evidenceCards?.length ?? 0} 条本地证据回验`);
+      onCowriteApplied(result);
+      setNotice('AI 改写已作为修订插入（署名 AI），可逐条接受或拒绝');
+      void refreshCowriteLog();
+      setCowriteInstruction('');
+    } catch (error) {
+      setNotice((error as Error).message);
+    } finally {
+      setCowriteBusy(false);
+    }
+  };
 
   /** Keep the ProseMirror selection alive while a bubble-menu button is clicked. */
   const keepSelection = (event: React.MouseEvent) => event.preventDefault();
@@ -633,6 +755,28 @@ export function Editor({
             生成带出处段落
           </button>
         </div>
+        <div className="toolbar-row toolbar-cowrite">
+          <span className="eyebrow">人机双写</span>
+          <button
+            type="button"
+            className="action-btn small"
+            disabled={busy || cowriteBusy}
+            onClick={() => openCowrite()}
+            title="选中文字后下达指令，AI 只改选区；未选中则追加到文末"
+          >
+            ✎ 框选改写 / 文末续写
+          </button>
+          <button
+            type="button"
+            className="action-btn small subtle"
+            disabled={busy || cowriteBusy}
+            onClick={() => { setCowriteLogOpen(!cowriteLogOpen); if (!cowriteLogOpen) void refreshCowriteLog(); }}
+            title="查看每次 AI 改写的指令、证据与认知状态"
+          >
+            双写记录 · {countAiRevisions(editor)} 处 AI 修订
+          </button>
+          <span className="hint">手动输入零 Token；AI 改动一律署名 AI，可逐条接受或拒绝</span>
+        </div>
       </div>
 
       {mention && (
@@ -683,6 +827,15 @@ export function Editor({
           </button>
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onContinue(contextThroughSelection(), contextAfter(), range())}>
             续写
+          </button>
+          <button
+            type="button"
+            onMouseDown={keepSelection}
+            disabled={busy || cowriteBusy}
+            onClick={() => openCowrite(range())}
+            title="用人机双写下达自由指令，AI 只改选区"
+          >
+            改写…
           </button>
           <span className="bubble-sep" />
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onVerifySelection(selection())}>
@@ -841,6 +994,87 @@ export function Editor({
               <button type="button" className="action-btn small subtle" onClick={() => { rejectAllRevisions(editor); refreshRevisions(); }}>全部拒绝</button>
             </div>
           )}
+        </div>
+      )}
+
+      {cowriteOpen && (
+        <div className="cowrite-panel" role="dialog" aria-label="人机双写指令">
+          <div className="mention-head">
+            <span className="eyebrow">HUMAN × AI · 人机双写</span>
+            <button type="button" className="popover-close" onClick={() => setCowriteOpen(false)} aria-label="关闭">×</button>
+          </div>
+          <p className="hint">框选即改：AI 只改选区，选区外一律不动；你的手动修改会被实时读取，且不消耗 Token。</p>
+          {cowriteSnapshot ? (
+            <div className="cowrite-selection">
+              <span className="pill">选区</span>
+              <span>{cowriteSnapshot.length > 200 ? `${cowriteSnapshot.slice(0, 200)}…` : cowriteSnapshot}</span>
+            </div>
+          ) : (
+            <div className="cowrite-selection muted"><span className="pill">未选中</span>AI 将追加到文末</div>
+          )}
+          <div className="cowrite-chips">
+            {['压缩成一句', '补充证据支撑', '改成公文语体', '纠正错别字并统一术语'].map((chip) => (
+              <button key={chip} type="button" onClick={() => setCowriteInstruction(chip)}>{chip}</button>
+            ))}
+          </div>
+          <textarea
+            value={cowriteInstruction}
+            onChange={(event) => setCowriteInstruction(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                void submitCowrite();
+              }
+            }}
+            rows={2}
+            placeholder="例如：把这段压缩成一句，并保留可回验的出处"
+          />
+          <div className="popover-actions">
+            <select
+              className="tool-select"
+              value={cowriteMode}
+              onChange={(event) => setCowriteMode(event.target.value as CowriteMode)}
+            >
+              <option value="replace" disabled={!cowriteSnapshot}>替换选中文字</option>
+              <option value="insert_after" disabled={!cowriteSnapshot}>插到选区之后</option>
+              <option value="insert_before" disabled={!cowriteSnapshot}>插到选区之前</option>
+              <option value="append">追加到文末</option>
+            </select>
+            <button
+              type="button"
+              className="action-btn small"
+              disabled={!cowriteInstruction.trim() || cowriteBusy || busy}
+              onClick={() => void submitCowrite()}
+            >
+              {cowriteBusy ? 'AI 改写中…' : '让 AI 改（Ctrl+Enter）'}
+            </button>
+            <button type="button" className="action-btn small subtle" onClick={() => setCowriteOpen(false)}>关闭</button>
+          </div>
+          {cowriteResultNote && <p className="cowrite-result">{cowriteResultNote}</p>}
+          <p className="hint">AI 产出默认按「研究假设」处理；只有独立本地一手证据回验通过才可能标为可采信事实。</p>
+        </div>
+      )}
+
+      {cowriteLogOpen && (
+        <div className="rich-popover cowrite-log-popover" role="dialog" aria-label="人机双写记录">
+          <div className="mention-head">
+            <span className="eyebrow">COWRITING AUDIT · {cowriteLog.length} 条</span>
+            <button type="button" className="popover-close" onClick={() => setCowriteLogOpen(false)} aria-label="关闭">×</button>
+          </div>
+          {cowriteLog.length === 0 && <p className="muted">暂无双写记录。选中文字点「改写…」即可开始。</p>}
+          <div className="cowrite-log-list">
+            {cowriteLog.map((entry) => (
+              <div key={entry.id} className="cowrite-log-item">
+                <div className="revision-item-head">
+                  <span className="pill">{entry.mode}</span>
+                  <span>{entry.evidence_count} 条证据 · {entry.epistemic_status}</span>
+                </div>
+                <div className="cowrite-log-instruction">指令：{entry.instruction}</div>
+                <div className="cowrite-log-result">{entry.result.slice(0, 160)}</div>
+                {entry.warning && <div className="cowrite-log-warning">{entry.warning}</div>}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

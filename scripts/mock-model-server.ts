@@ -29,17 +29,25 @@ const server = createServer((req, res) => {
     const passageId = Number(firstMatch(user, /passageId:\s*(\d+)/) || 1);
     const quote = firstMatch(user, /text:\n([^\n]+)/).slice(0, 24);
     const isVerifier = system.includes('evidence verifier');
+    const isCowriter = system.includes('inline co-writer');
     const content = JSON.stringify(
-      isVerifier
+      isCowriter
         ? {
-            verdict: 'support',
-            reason: 'mock：原文支持该论断',
-            confidence: 0.82,
-            evidence: [{ passageId, quote }],
+            text: '证据写作必须保留可回验的来源指针，任何论断都应能回溯到原文。',
+            evidence: quote ? [{ passageId, quote }] : [],
+            conditions: '仅依据当前项目知识库的本地片段',
+            note: 'mock：按指令压缩并保留出处',
           }
-        : {
-            paragraphs: [{ text: '证据写作应当可回溯到原文。', evidence: [{ passageId, quote }] }],
-          }
+        : isVerifier
+          ? {
+              verdict: 'support',
+              reason: 'mock：原文支持该论断',
+              confidence: 0.82,
+              evidence: [{ passageId, quote }],
+            }
+          : {
+              paragraphs: [{ text: '证据写作应当可回溯到原文。', evidence: [{ passageId, quote }] }],
+            }
     );
     // OpenAI-compatible mock token accounting, so the local usage ledger is
     // non-zero and can be exercised without a paid model.

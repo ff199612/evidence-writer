@@ -276,6 +276,55 @@ export interface EditorRange {
   to: number;
 }
 
+export type CowriteMode = 'replace' | 'insert_after' | 'insert_before' | 'append';
+export type EpistemicStatus = 'verified_fact' | 'working_hypothesis' | 'contested' | 'rejected';
+
+export interface CowriteRequest {
+  instruction: string;
+  selection?: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  mode: CowriteMode;
+  draftId?: number;
+  tiers?: TierKey[];
+  libraryIds?: number[];
+  includeSag?: boolean;
+  includeWeb?: boolean;
+}
+
+export interface CowriteResult {
+  ok: boolean;
+  applied?: boolean;
+  error?: string;
+  text?: string;
+  mode?: CowriteMode;
+  verdict?: Verdict;
+  epistemicStatus?: EpistemicStatus;
+  conditions?: string;
+  note?: string;
+  warning?: string;
+  evidenceCards?: EvidenceCardView[];
+  rejected?: Array<Record<string, unknown>>;
+  auditId?: number;
+  selfReference?: boolean;
+  model?: Record<string, unknown>;
+}
+
+export interface CowriteLogView {
+  id: number;
+  draft_id: number | null;
+  instruction: string;
+  mode: string;
+  selection: string;
+  result: string;
+  epistemic_status: EpistemicStatus;
+  verdict: Verdict;
+  evidence_count: number;
+  model: string;
+  warning: string;
+  created_at: string;
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,

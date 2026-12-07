@@ -225,6 +225,34 @@ const continueWritingSchema = z.object({
   maxTokens: z.number().int().min(80).max(1200).default(600),
 });
 
+/**
+ * Human-AI co-writing. The selection is the ONLY writable region; contextBefore/contextAfter
+ * are read-only. The client re-reads the live editor state at submit time so manual edits made
+ * after the last AI action are always visible ("人机同区，修改实时同步").
+ */
+const cowriteSchema = z.object({
+  ...evidenceScopeShape,
+  instruction: z.string().min(1).max(2000)
+    .describe('Natural-language instruction from the human author, e.g. 压缩成一句 / 补一段证据支撑 / 改成公文语体'),
+  selection: z.string().max(12_000).default('')
+    .describe('Currently selected manuscript text. When empty the whole document is context only.'),
+  contextBefore: z.string().max(12_000).default('').describe('Read-only text before the selection'),
+  contextAfter: z.string().max(4000).default('').describe('Read-only text after the selection'),
+  mode: z.enum(['replace', 'insert_after', 'insert_before', 'append']).default('replace')
+    .describe('replace only applies when a selection exists; append writes at document end'),
+  passageIds: z.array(z.number().int().positive()).max(12).optional(),
+  query: z.string().min(1).max(2000).optional()
+    .describe('Override the evidence retrieval query; defaults to the selection or instruction'),
+  limit: z.number().int().min(1).max(12).default(6),
+  draftId: z.number().int().positive().optional(),
+  maxTokens: z.number().int().min(64).max(1200).default(500),
+});
+
+const listCowriteLogSchema = z.object({
+  draftId: z.number().int().positive().optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
 const parseReferencesSchema = z.object({
   text: z.string().min(1).max(200_000).describe('Manuscript text containing a References / Bibliography / Works Cited block'),
   query: z.string().max(200).optional().describe('Optional @-picker filter over key, label, authors, year and raw text'),
@@ -834,6 +862,22 @@ Rules:
 - Prefer local library passages. For passages marked tier "mcp" or "web", never claim certainty:
   choose "qualify" and say the excerpt needs independent verification; cite the URL/path as shown.
 - Do not use outside knowledge. Output in Chinese for reason.`;
+
+/**
+ * Co-writing prompt. The model is a proposer, never an authority: the server re-verifies every
+ * citation, and unverified prose is recorded as a working hypothesis with visible provenance.
+ */
+const COWRITE_SYSTEM = `You are an inline co-writer embedded in the author's manuscript. The author gives a natural-language instruction and may select text; you rewrite ONLY that text or append at the document end.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"text":"replacement text in Chinese","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"conditions":"applicability boundary or evidence still needed (<=120 chars, empty if none)","note":"very short explanation of what you changed"}
+Rules:
+- CONTEXT BEFORE and CONTEXT AFTER are READ-ONLY. Never restate them, never claim to have edited them, and never change anything outside the target region.
+- Rewrite ONLY the SELECTED TEXT (or append at the end when the selection is empty). Do not add headings, summaries or commentary the author did not ask for.
+- passageId and quote MUST come from the supplied evidence passages. Never invent either. quote must be copied verbatim.
+- Do NOT put citation markers in the text; the server handles traceability.
+- If the instruction is purely stylistic (typo, tone, compression, formatting), an empty evidence array is acceptable — but then set conditions to indicate the change is editorial, not factual.
+- If you introduce a factual claim not present in the supplied passages, return an empty evidence array and say so in conditions. Never invent facts, numbers, dates or URLs.
+- Preserve the author's voice and technical terms. Output in Chinese.`;
 
 const DRAFT_SYSTEM = `You are an academic writer. Write a coherent Chinese draft using ONLY the numbered evidence passages supplied by the user.
 Return STRICT JSON only, no markdown fences, with this shape:
@@ -2437,6 +2481,132 @@ export const tools: ToolDefinition[] = [
         cards,
         note: '核验包内的 verdict 与结论状态均不采信；此处为基于原文的机械回验结果。',
       };
+    },
+  },
+  {
+    name: 'cowrite',
+    description: 'Human-AI co-writing in the manuscript: rewrite ONLY the selected text (or append at the end) following a natural-language instruction. The client re-reads live editor state so manual edits are always visible. Each action is recorded as an audit log and every citation is re-verified locally.',
+    schema: cowriteSchema,
+    handler: async (args, ctx) => {
+      const parsed = cowriteSchema.parse(args);
+      const selection = parsed.selection.trim();
+      if (parsed.mode === 'replace' && !selection) {
+        return { ok: false, error: '替换模式需要选中文字；未选中时请改用 append / insert_after / insert_before' };
+      }
+      const pointers = await collectEvidence({
+        ...parsed,
+        query: parsed.query ?? (selection || parsed.instruction).slice(0, 300),
+      }, ctx);
+      const selfReference = parsed.draftId ? markSelfReference(pointers, parsed.draftId, ctx) : false;
+
+      const modelStatus = checkModelConfig(ctx.config);
+      if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+      assertQuota(ctx, 'cowrite');
+
+      const userContent = [
+        `INSTRUCTION:\n${parsed.instruction}`,
+        selection
+          ? `SELECTED TEXT (this is the ONLY region you may rewrite):\n${selection}`
+          : 'SELECTED TEXT: (none — append at the document end)',
+        parsed.contextBefore ? `CONTEXT BEFORE (READ-ONLY, never rewrite):\n${parsed.contextBefore.slice(-6000)}` : '',
+        parsed.contextAfter ? `CONTEXT AFTER (READ-ONLY, never rewrite):\n${parsed.contextAfter.slice(0, 2500)}` : '',
+        pointers.length ? `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}` : 'EVIDENCE PASSAGES: (none available — editorial changes only)',
+      ].filter(Boolean).join('\n\n');
+
+      const { data, result } = await chatJson<{
+        text?: string;
+        evidence?: unknown;
+        conditions?: unknown;
+        note?: string;
+      }>(ctx.config, [
+        { role: 'system', content: COWRITE_SYSTEM },
+        { role: 'user', content: userContent },
+      ], { temperature: 0.2, maxTokens: parsed.maxTokens });
+      recordModelUsage(ctx, 'cowrite', result, parsed.draftId);
+
+      const text = typeof data.text === 'string' ? data.text.trim() : '';
+      if (!text) {
+        return { ok: false, error: '模型未返回可用的改写文本，正文未改动', model: modelMeta(result) };
+      }
+
+      const validation = validateCitations(data.evidence, pointers, selection || parsed.instruction);
+      let verdict: Verdict = 'unclear';
+      if (validation.accepted.length > 0) {
+        verdict = downgradeSelfReference('support', validation.accepted, '').verdict;
+      }
+      const hasSelfReference = validation.accepted.some((citation) => citation.pointer.selfReference);
+      const epistemicStatus = classifyEpistemicStatus(verdict, validation.accepted, validation.rejected);
+      const conditions = extractConditions(data.conditions, verdict, hasSelfReference);
+      const warning = epistemicStatus === 'verified_fact'
+        ? ''
+        : `${validation.accepted.length === 0 ? '模型引文未通过本地回验' : '证据尚未达到独立一手事实标准'}，已作为研究假设插入，须人工复核`;
+
+      const cards = validation.accepted.map((citation) => {
+        const card = ctx.store.addEvidenceCard({
+          draft_id: parsed.draftId ?? null,
+          claim: selection || parsed.instruction,
+          verdict,
+          source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
+          source_path: citation.pointer.path,
+          source_file_hash: citation.pointer.fileHash,
+          offset_start: citation.pointer.offsetStart,
+          offset_end: citation.pointer.offsetEnd,
+          page: citation.pointer.page,
+          quote: citation.quote,
+          confidence: 0.8,
+          source_kind: citation.pointer.sourceKind,
+          self_reference: citation.pointer.selfReference,
+          source_heading: citation.pointer.heading,
+          epistemic_status: epistemicStatus,
+          conditions,
+          line_start: citation.pointer.lineStart,
+          line_end: citation.pointer.lineEnd,
+          suggestion: '',
+          suggestion_source: '',
+          suggestion_target: '',
+        });
+        return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
+      });
+
+      const audit = ctx.store.addCowriteLog({
+        draftId: parsed.draftId,
+        instruction: parsed.instruction,
+        mode: parsed.mode,
+        selection,
+        result: text,
+        epistemicStatus,
+        verdict,
+        evidenceCount: validation.accepted.length,
+        model: result.model,
+        warning,
+      });
+
+      return {
+        ok: true,
+        applied: true,
+        text,
+        mode: parsed.mode,
+        verdict,
+        epistemicStatus,
+        conditions,
+        note: typeof data.note === 'string' ? data.note : '',
+        warning,
+        evidenceCards: cards,
+        rejected: validation.rejected,
+        auditId: audit.id,
+        selfReference,
+        model: modelMeta(result),
+      };
+    },
+  },
+  {
+    name: 'list_cowrite_log',
+    description: 'Read-only audit trail of human-AI co-writing actions: instruction, resulting text, evidence count and epistemic status. Nothing is deleted.',
+    schema: listCowriteLogSchema,
+    handler: async (args, ctx) => {
+      const parsed = listCowriteLogSchema.parse(args);
+      const entries = ctx.store.listCowriteLog(parsed.draftId, parsed.limit);
+      return { ok: true, count: entries.length, entries };
     },
   },
 ];

@@ -17,6 +17,8 @@ export interface Revision {
   text: string;
   author: string;
   time: string;
+  /** True when the revision was produced by an AI co-writing action. */
+  ai?: boolean;
 }
 
 export const trackChangesKey = new PluginKey<boolean>('trackChangesEnabled');
@@ -71,6 +73,7 @@ export const InsertionMark = Mark.create({
       'data-revision-id': { default: null },
       'data-author': { default: '' },
       'data-time': { default: '' },
+      'data-ai': { default: '' },
     };
   },
   parseHTML() { return [{ tag: 'ins[data-revision="insertion"]' }]; },
@@ -87,6 +90,7 @@ export const DeletionMark = Mark.create({
       'data-revision-id': { default: null },
       'data-author': { default: '' },
       'data-time': { default: '' },
+      'data-ai': { default: '' },
     };
   },
   parseHTML() { return [{ tag: 'del[data-revision="deletion"]' }]; },
@@ -165,6 +169,69 @@ export function setRevisionMode(editor: Editor, enabled: boolean): void {
   editor.view.dispatch(editor.state.tr.setMeta(trackChangesKey, enabled));
 }
 
+export type CowriteApplyMode = 'replace' | 'insert_after' | 'insert_before' | 'append';
+
+export interface CowriteApply {
+  from: number;
+  to: number;
+  text: string;
+  author: string;
+  mode: CowriteApplyMode;
+}
+
+/**
+ * Apply an AI co-writing result inside the saved selection only. The old text is kept as a
+ * deletion revision and the new text as an insertion revision, both explicitly attributed to
+ * the author string (default "AI"). This works even when manual track-changes mode is off:
+ * AI edits must always be visible and reversible.
+ */
+export function applyCowriteRevision(editor: Editor, edit: CowriteApply): void {
+  const tr = editor.state.tr;
+  const schema = tr.doc.type.schema;
+  const insertionType = schema.marks.insertion;
+  const deletionType = schema.marks.deletion;
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const attrs = (kind: 'insertion' | 'deletion') => ({
+    'data-revision-id': `${kind}-cowrite-${stamp}`,
+    'data-author': edit.author || 'AI',
+    'data-time': new Date().toISOString(),
+    'data-ai': '1',
+  });
+
+  const from = Math.max(0, Math.min(edit.from, tr.doc.content.size));
+  const to = Math.max(from, Math.min(edit.to, tr.doc.content.size));
+  if (edit.mode === 'replace' && to > from && deletionType) {
+    tr.addMark(from, to, deletionType.create(attrs('deletion')));
+  }
+
+  const insertAt = edit.mode === 'insert_before'
+    ? from
+    : edit.mode === 'replace'
+      ? tr.mapping.map(to)
+      : to;
+  const blocks = edit.text.split(/\n{2,}/).map((block) => block.trim()).filter(Boolean);
+  const nodes = blocks.map((block) => {
+    const text = insertionType
+      ? schema.text(block, [insertionType.create(attrs('insertion'))])
+      : schema.text(block);
+    return schema.nodes.paragraph.create(null, text);
+  });
+  if (nodes.length) tr.insert(Math.min(insertAt, tr.doc.content.size), nodes);
+  editor.view.dispatch(tr);
+}
+
+/** Count AI-authored revision spans currently in the document. */
+export function countAiRevisions(editor: Editor): number {
+  let count = 0;
+  editor.state.doc.descendants((node) => {
+    if (!node.isText) return;
+    if (node.marks.some((mark) =>
+      (mark.type.name === 'insertion' || mark.type.name === 'deletion') &&
+      String(mark.attrs['data-ai'] ?? '') === '1')) count += 1;
+  });
+  return count;
+}
+
 export function revisionMode(editor: Editor): boolean {
   return trackChangesKey.getState(editor.state) === true;
 }
@@ -184,6 +251,7 @@ export function collectRevisions(editor: Editor): Revision[] {
         text: node.text ?? '',
         author: String(mark.attrs['data-author'] ?? ''),
         time: String(mark.attrs['data-time'] ?? ''),
+        ai: String(mark.attrs['data-ai'] ?? '') === '1',
       });
     }
   });

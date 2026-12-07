@@ -3,7 +3,7 @@ import {
   api, del, download, patch, post, put,
   type AskMessage, type BatchResult, type BibliographyEntry, type CacheStats, type ConflictAction,
   type ConflictDecision, type ConflictGroup,
-  type CardAdoptionRequest, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
+  type CardAdoptionRequest, type CowriteResult, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
   type LibraryView, type McpSourceView, type ProjectView, type SearchHit, type Status,
   type Suggestion, type TieredResult, type UsageData, type Verdict,
 } from './api';
@@ -702,6 +702,16 @@ export default function App() {
     }
   };
 
+  /** AI co-writing returns verified cards; refresh the evidence panel and usage ledger. */
+  const onCowriteApplied = useCallback((result: CowriteResult) => {
+    if (result.evidenceCards?.length) {
+      setCards((current) => [...result.evidenceCards!, ...current]);
+    }
+    refreshConflicts(draftId);
+    refreshUsage();
+    if (result.warning) setNotice(result.warning);
+  }, [draftId, refreshConflicts, refreshUsage]);
+
   const loadReferences = async (text: string) => {
     setBusy(true);
     try {
@@ -1011,6 +1021,9 @@ export default function App() {
               onClearHighlights={() => setHighlightKeywords([])}
               cardAdoption={cardAdoption}
               onCardAdopted={onCardAdopted}
+              draftId={draftId}
+              tiers={activeTiers}
+              onCowriteApplied={onCowriteApplied}
             />
           </Suspense>
           <BatchPanel batch={batch} onJump={(index) => setJumpTo(index)} />
