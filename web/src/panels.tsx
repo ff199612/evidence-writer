@@ -342,7 +342,7 @@ export function ParagraphInspectPanel({
 
 export function EvidencePanel({
   cards, note, onOpenSource, summary, filter, onFilter, conflicts, onConflictClick,
-  onAdoptSuggestion, onDismissSuggestion, onExportBundle, onImportBundle,
+  onExportBundle, onImportBundle,
 }: {
   cards: EvidenceCardView[];
   note?: string;
@@ -352,11 +352,11 @@ export function EvidencePanel({
   onFilter: (value: Verdict | 'all') => void;
   conflicts: ConflictGroup[];
   onConflictClick: () => void;
-  onAdoptSuggestion: (card: EvidenceCardView) => void;
-  onDismissSuggestion: (card: EvidenceCardView) => void;
   onExportBundle: () => void;
   onImportBundle: (file: File) => void;
 }) {
+  const [expandedCards, setExpandedCards] = useState<number[]>([]);
+  useEffect(() => setExpandedCards([]), [cards]);
   const [sourceFilter, setSourceFilter] = useState<string[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('evidence-writer:card-sources') ?? 'null') as string[] | null;
@@ -385,6 +385,22 @@ export function EvidencePanel({
       localStorage.setItem('evidence-writer:card-sources', JSON.stringify(final));
       return final;
     });
+  };
+  const collapsible = visible.length >= 2;
+  const isExpanded = (id: number) => !collapsible || expandedCards.includes(id);
+  const toggleCard = (id: number) => setExpandedCards((current) => (
+    current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+  ));
+  // Prefer the Chinese heading/title supplied by the source; fall back to a
+  // readable file name or the web host instead of a raw path/URL.
+  const sourceLabel = (card: EvidenceCardView): string => {
+    if (card.sourceHeading?.trim()) return card.sourceHeading.trim();
+    if (card.sourceKind === 'web' && card.url) {
+      try { return new URL(card.url).hostname; } catch { return card.url; }
+    }
+    const base = card.path.split(/[\\/]/).pop() ?? card.path;
+    const readable = base.replace(/\.(pdf|md|markdown|docx?|txt)$/i, '');
+    return card.libraryName ? `${card.libraryName} · ${readable}` : readable;
   };
 
   return (
@@ -477,9 +493,22 @@ export function EvidencePanel({
           const location = isSag
             ? `L${card.lineStart ?? 0}–${card.lineEnd ?? 0}`
             : card.page > 1 ? `p.${card.page}` : '文本';
+          const expanded = isExpanded(card.id);
           return (
-            <article key={card.id} className={`evidence-card ${meta.cls} ${card.stale ? 'stale' : ''}`}>
-              <div className="card-top">
+            <article key={card.id} className={`evidence-card ${meta.cls} ${card.stale ? 'stale' : ''} ${expanded ? '' : 'collapsed'}`}>
+              <div
+                className={`card-top ${collapsible ? 'clickable' : ''}`}
+                role={collapsible ? 'button' : undefined}
+                tabIndex={collapsible ? 0 : undefined}
+                aria-expanded={collapsible ? expanded : undefined}
+                onClick={() => collapsible && toggleCard(card.id)}
+                onKeyDown={(event) => {
+                  if (collapsible && (event.key === 'Enter' || event.key === ' ')) {
+                    event.preventDefault();
+                    toggleCard(card.id);
+                  }
+                }}
+              >
                 <span className={`verdict-badge ${meta.cls}`}>
                   <span className="badge-icon">{meta.icon}</span>{meta.label}
                 </span>
@@ -497,58 +526,32 @@ export function EvidencePanel({
                     {card.reviewStatus === 'accepted' ? '已采纳' : card.reviewStatus === 'superseded' ? '已排除' : '已复核'}
                   </span>
                 )}
+                {collapsible && <span className="card-caret">{expanded ? '▾' : '▸'}</span>}
               </div>
-              {card.selfReference && (
-                <p className="self-ref-warning">同源自证 · 证据来自该稿件自身，不能独立佐证</p>
-              )}
-              <h3>{card.claim}</h3>
-              <blockquote>“{card.quote}”</blockquote>
-              {card.sourceHeading && <p className="card-heading">章节：{card.sourceHeading}</p>}
-              {card.conditions && <p className="card-conditions">适用条件：{card.conditions}</p>}
-              {card.suggestion && card.suggestionStatus !== 'dismissed' && (
-                <div className={`card-suggestion ${card.suggestionStatus === 'accepted' ? 'accepted' : ''}`}>
-                  <span className="eyebrow">
-                    {card.suggestionSource === 'model' ? '模型改写建议 · 需复核' : '规则改写建议 · 需复核'}
-                  </span>
-                  <p>{card.suggestion}</p>
-                  <div className="suggestion-actions">
-                    {card.suggestionStatus === 'accepted' ? (
-                      <span className="accepted-tag">已采纳 · 可继续编辑</span>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="action-btn small adopt-btn"
-                          title={card.epistemicStatus === 'verified_fact'
-                            ? '仅替换正文中对应的论断文字，保留引文标记'
-                            : '该论断尚未被独立证据证实，仅作为候选插入正文，须人工复核'}
-                          onClick={() => onAdoptSuggestion(card)}
-                        >
-                          {card.epistemicStatus === 'verified_fact' ? '一键采纳' : '作为候选插入'}
-                        </button>
-                        <button type="button" className="action-btn small subtle" onClick={() => onDismissSuggestion(card)}>
-                          忽略
-                        </button>
-                      </>
-                    )}
+              {expanded && (
+                <>
+                  {card.selfReference && (
+                    <p className="self-ref-warning">同源自证 · 证据来自该稿件自身，不能独立佐证</p>
+                  )}
+                  <h3>{card.claim}</h3>
+                  <blockquote>“{card.quote}”</blockquote>
+                  <button
+                    type="button"
+                    className="source-link"
+                    title={card.url ?? card.path}
+                    onClick={() => onOpenSource(card)}
+                  >
+                    <span className="doc-icon">▤</span>
+                    <span className="source-label">{sourceLabel(card)}</span>
+                    <span className="pill">{location}</span>
+                    <span className="arrow">↗</span>
+                  </button>
+                  <div className="card-foot">
+                    <span>{isSag ? `MCP 行号引用 L${card.lineStart ?? 0}–${card.lineEnd ?? 0}` : `offset ${card.offsetStart}–${card.offsetEnd}`}</span>
+                    <span>{card.stale ? card.staleReason : card.quoteExact ? '逐字引用' : '片段兜底'}</span>
                   </div>
-                </div>
+                </>
               )}
-              {card.suggestion && card.suggestionStatus === 'dismissed' && (
-                <button type="button" className="suggestion-restore" onClick={() => onDismissSuggestion(card)}>
-                  已忽略建议 · 恢复
-                </button>
-              )}
-              <button type="button" className="source-link" onClick={() => onOpenSource(card)}>
-                <span className="doc-icon">▤</span>
-                <span className="mono">{card.path.split(/[\\/]/).pop()}</span>
-                <span className="pill">{location}</span>
-                <span className="arrow">↗</span>
-              </button>
-              <div className="card-foot">
-                <span>{isSag ? `MCP 行号引用 L${card.lineStart ?? 0}–${card.lineEnd ?? 0}` : `offset ${card.offsetStart}–${card.offsetEnd}`}</span>
-                <span>{card.stale ? card.staleReason : card.quoteExact ? '逐字引用' : '片段兜底'}</span>
-              </div>
             </article>
           );
         })}
@@ -763,31 +766,6 @@ export function AskPanel({ messages, busy, contextCount, selectionText, onAsk, o
             disabled={busy || !question.trim()}
             onClick={() => { onAsk(question.trim()); setQuestion(''); }}
           >提问</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function PolishPanel({ preview, onAccept, onClose }: {
-  preview: { original: string; polished: string; note?: string };
-  onAccept: () => void;
-  onClose: () => void;
-}) {
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal polish-modal" onClick={(event) => event.stopPropagation()}>
-        <div className="modal-head">
-          <div><span className="eyebrow">EVIDENCE-BACKED POLISH</span><h3>证据润色预览</h3></div>
-          <button type="button" className="action-btn small" onClick={onClose}>放弃</button>
-        </div>
-        <div className="polish-compare">
-          <section><h4>原文</h4><p>{preview.original}</p></section>
-          <section><h4>润色后</h4><p>{preview.polished}</p></section>
-        </div>
-        {preview.note && <p className="hint">{preview.note}</p>}
-        <div className="modal-actions">
-          <button type="button" className="action-btn" onClick={onAccept}>替换选中段落</button>
         </div>
       </div>
     </div>

@@ -9,7 +9,7 @@ import {
 } from './api';
 import {
   AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel,
-  ParagraphInspectPanel, PolishPanel, ReferencesPanel, SagPreview,
+  ParagraphInspectPanel, ReferencesPanel, SagPreview,
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
 import type { SettingsTab } from './SettingsCenter';
@@ -76,9 +76,6 @@ export default function App() {
   const [askOpen, setAskOpen] = useState(false);
   const [askMessages, setAskMessages] = useState<AskMessage[]>([]);
   const [askSelection, setAskSelection] = useState('');
-  const [polishPreview, setPolishPreview] = useState<{
-    original: string; polished: string; note?: string; range: EditorRange;
-  } | null>(null);
   const [referencesOpen, setReferencesOpen] = useState(false);
   const [references, setReferences] = useState<BibliographyEntry[]>([]);
   const [usage, setUsage] = useState<UsageData | null>(null);
@@ -523,6 +520,7 @@ export default function App() {
         passageIds: [...selected],
         draftId: draftId ?? undefined,
         tiers: activeTiers,
+        includeWeb: status?.web?.enabled === true,
       });
       const count = result.evidenceCards?.length ?? 0;
       const suffix = count ? `\n\n（可回验证据 ${count} 条${result.rejected?.length ? `，剔除 ${result.rejected.length} 条伪造引用` : ''}）` : '';
@@ -538,51 +536,6 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  };
-
-  const polish = async (text: string, range: EditorRange) => {
-    if (!text.trim()) { setNotice('请先选中需要润色的段落'); return; }
-    setBusy(true);
-    setNotice('正在做证据润色…');
-    try {
-      const result = await post<{
-        applied: boolean;
-        polished: string;
-        note?: string;
-        warning?: string;
-        evidenceCards?: EvidenceCardView[];
-      }>('/api/polish', {
-        text,
-        passageIds: [...selected],
-        instruction: '保持术语与论断范围一致，改善论证衔接与主张校准',
-        draftId: draftId ?? undefined,
-      });
-      if (!result.applied) {
-        setNotice(result.warning ?? '润色未通过证据回验，原文未修改');
-        return;
-      }
-      setPolishPreview({ original: text, polished: result.polished, note: result.note, range });
-      setCards((current) => [...(result.evidenceCards ?? []), ...current]);
-      refreshUsage();
-    } catch (error) {
-      setNotice(String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const acceptPolish = () => {
-    if (!polishPreview) return;
-    setInsertion({
-      html: plainToHtml(polishPreview.polished, {}),
-      mode: 'replace',
-      from: polishPreview.range.from,
-      to: polishPreview.range.to,
-      token: Date.now(),
-    });
-    setPolishPreview(null);
-    refreshCards(draftId);
-    setNotice('已替换选中段落，证据卡片已写入');
   };
 
   const autocomplete = async (before: string, after: string, _range: EditorRange) => {
@@ -1102,7 +1055,6 @@ export default function App() {
               onMentionOpen={loadReferencesForMention}
               onMentionInsert={insertMentionReference}
               references={references}
-              onPolish={polish}
               onContinue={continueWriting}
               onAutocomplete={autocomplete}
               onAcceptSuggestion={acceptSuggestion}
@@ -1135,8 +1087,6 @@ export default function App() {
           onFilter={setFilter}
           conflicts={conflicts}
           onConflictClick={() => setConflictOpen(true)}
-          onAdoptSuggestion={adoptCardSuggestion}
-          onDismissSuggestion={dismissCardSuggestion}
           onExportBundle={exportBundle}
           onImportBundle={importBundle}
         />
@@ -1276,7 +1226,6 @@ export default function App() {
           onClose={() => setAskOpen(false)}
         />
       )}
-      {polishPreview && <PolishPanel preview={polishPreview} onAccept={acceptPolish} onClose={() => setPolishPreview(null)} />}
       {referencesOpen && <ReferencesPanel entries={references} onInsert={insertReference} onClose={() => setReferencesOpen(false)} />}
       {importOpen && (
         <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入导入面板…</div></div>}>

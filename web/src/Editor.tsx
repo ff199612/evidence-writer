@@ -46,7 +46,6 @@ interface EditorProps {
   onMentionOpen: (text: string) => void;
   onMentionInsert: (entry: BibliographyEntry, range: EditorRange) => void;
   references: BibliographyEntry[];
-  onPolish: (text: string, range: EditorRange) => void;
   onContinue: (before: string, after: string, range: EditorRange) => void;
   onAutocomplete: (before: string, after: string, range: EditorRange) => void;
   onAcceptSuggestion: () => void;
@@ -102,7 +101,7 @@ function ToolButton({
 export function Editor({
   content, onChange, onCitationClick, onVerifySelection, onVerifyFull, onGenerate,
   onRecall, onAsk, onReferences, onMentionOpen, onMentionInsert, references,
-  onPolish, onContinue, onAutocomplete,
+  onContinue, onAutocomplete,
   onAcceptSuggestion, onDismissSuggestion, suggestion, insertion, onInserted, busy, jumpTo,
   verifyMarks, highlightKeywords, onVerifyGutterClick, onClearHighlights,
   cardAdoption, onCardAdopted, draftId, tiers, onCowriteApplied,
@@ -763,9 +762,6 @@ export function Editor({
           <button type="button" className="action-btn subtle" disabled={busy} onClick={() => onVerifyFull(editor.getText())}>
             全文核验
           </button>
-          <button type="button" className="action-btn subtle" disabled={busy} onClick={() => onPolish(selection(), range())}>
-            证据润色
-          </button>
           <button type="button" className="action-btn subtle" disabled={busy} onClick={() => onAutocomplete(contextBefore(), contextAfter(), range())}>
             Tab 补全
           </button>
@@ -842,9 +838,6 @@ export function Editor({
         <div className="bubble-menu" role="toolbar" aria-label="划词操作">
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onAsk(selection())}>
             问AI
-          </button>
-          <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onPolish(selection(), range())}>
-            润色
           </button>
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onContinue(contextThroughSelection(), contextAfter(), range())}>
             续写

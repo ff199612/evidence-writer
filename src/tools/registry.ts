@@ -221,6 +221,8 @@ const askWithContextSchema = z.object({
   passageIds: z.array(z.number().int().positive()).max(12).optional(),
   limit: z.number().int().min(1).max(12).default(6),
   draftId: z.number().int().positive().optional(),
+  tiers: z.array(z.enum(['project', 'general', 'mcp', 'sag', 'web'])).optional(),
+  includeWeb: z.boolean().optional().describe('Allow live web lookup when local evidence is insufficient'),
 });
 
 const polishWithEvidenceSchema = z.object({
@@ -345,7 +347,7 @@ function headingFromQuote(quote: string): string | undefined {
 
 /** Resolve a card's source heading from the cited text before falling back to the passage heading. */
 function headingForCitation(pointer: EvidencePointer | undefined, quote: string): string {
-  return headingFromQuote(quote) ?? pointer?.heading ?? '';
+  return headingFromQuote(quote) || pointer?.heading || pointer?.title || '';
 }
 
 /** Find a chapter/article marker inside a long block so its chunks keep a real heading. */
@@ -2443,12 +2445,37 @@ export const tools: ToolDefinition[] = [
     handler: async (args, ctx) => {
       const parsed = askWithContextSchema.parse(args);
       const selection = parsed.selectionText?.trim();
-      // When the writer asks about a selected passage without ticking evidence,
-      // recall automatically from that selection instead of answering from thin air.
-      const recallQuery = parsed.passageIds?.length ? parsed.query : (parsed.query ?? selection);
-      const pointers = await collectEvidence({ ...parsed, query: recallQuery }, ctx);
+      // Combine the selected passage with the question so web lookup can find
+      // facts such as "景元元年 -> 公元 260 年" that local libraries may not hold.
+      const combinedQuery = [selection, parsed.question].filter(Boolean).join(' ').slice(0, 2000);
+      const webAllowed = parsed.includeWeb === true || (parsed.tiers ?? []).includes('web');
+      const recallQuery = parsed.passageIds?.length && !webAllowed
+        ? parsed.query
+        : (parsed.query ?? combinedQuery);
+      const trace: RetrievalTrace = { usedKeywords: [], hops: 0 };
+      const pointers = await collectEvidence({ ...parsed, query: recallQuery, includeWeb: webAllowed }, ctx, trace);
+      if (webAllowed) {
+        // The ladder stops as soon as three local passages match, which can be
+        // irrelevant for a factual question. Always add a web-only pass and
+        // de-duplicate so "景元元年 -> 公元多少年" can actually be answered.
+        const webOnly = await collectEvidence({
+          ...parsed, passageIds: undefined, query: recallQuery,
+          tiers: ['web'], includeWeb: true,
+        }, ctx, trace);
+        const seen = new Set(pointers.map((point) => point.passageId));
+        for (const point of webOnly) {
+          if (!seen.has(point.passageId)) { pointers.push(point); seen.add(point.passageId); }
+        }
+      }
+      const search = {
+        query: recallQuery,
+        keywords: trace.usedKeywords,
+        considered: pointers.map((point) => ({
+          sourceKind: point.sourceKind, title: point.title, path: point.path,
+        })),
+      };
       if (pointers.length === 0) {
-        return { ok: true, answer: '证据不足：当前没有可引用的证据片段。', evidenceCards: [], rejected: [], model: { skipped: true } };
+        return { ok: true, answer: '证据不足：当前没有可引用的证据片段。', evidenceCards: [], rejected: [], search, model: { skipped: true } };
       }
       const modelStatus = checkModelConfig(ctx.config);
       if (!modelStatus.available) return { ok: false, error: modelStatus.message };
@@ -2483,6 +2510,7 @@ export const tools: ToolDefinition[] = [
         }),
         rejected: validation.rejected,
         warning,
+        search,
         model: modelMeta(result),
       };
     },
