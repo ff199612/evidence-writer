@@ -41,8 +41,10 @@ export interface WebSearchConfigView {
 export interface TieredResult {
   query: string;
   count: number;
-  counts: Record<TierKey, number>;
+  counts: Record<TierKey, number> & { derived?: number };
   tiers: Record<TierKey, SearchHit[]>;
+  /** Replayed bundle copies, listed separately so they are never mistaken for independent evidence. */
+  derived?: { count: number; hits: SearchHit[]; note?: string };
   warnings: string[];
   citationNote?: string;
 }

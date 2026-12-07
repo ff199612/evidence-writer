@@ -206,6 +206,15 @@ export function LibraryPanel({
             </div>
           );
         })}
+        {tiered && (tiered.derived?.count ?? 0) > 0 && (
+          <details className="hit-tier tier-derived">
+            <summary className="hit-group-label">
+              派生副本 · {tiered.derived!.count} 条（默认折叠，不计入独立证据）
+              <span className="tier-hint">核验包回放副本</span>
+            </summary>
+            {tiered.derived!.hits.map((hit) => hitCard(hit, 'general'))}
+          </details>
+        )}
         {tiered?.warnings.map((warning, index) => (
           <p key={index} className="warning">{warning}</p>
         ))}

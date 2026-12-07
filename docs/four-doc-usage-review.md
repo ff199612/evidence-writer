@@ -250,3 +250,125 @@
 - 需求文档第二条 `role_type=10000` 仍为 `unclear`：mock 挑到的引文缺关键数字，服务端守卫按新规则正确拒绝。这是守卫生效的证明，不是漏判；真实模型若挑中附录 B 表格行即可通过。
 - 本机 vitest 默认 fork worker 偶发 `Timeout waiting for worker to respond`（资源竞争），用 `npx vitest run --root . --maxWorkers=2` 可稳定通过；与产品代码无关。
 - 最终工程验证：build、typecheck:web、**153 tests / 25 files**（`--maxWorkers=2`）、smoke、build:web、typecheck:addin、build:addin 全过，`npm audit` 0 漏洞。
+
+---
+
+## 10. 最新代码回归实测与优化建议（2026-12-07 11:19 GMT+8）
+
+> 代码基线：`fc5003d`（含第 4.1 节顶栏样式修复与全功能实测修复）。
+> 环境：Web `127.0.0.1:5210`，mock 模型 `127.0.0.1:5211`，全新数据目录 `.tmp-four-docs/data-latest`。
+> 脚本：`.tmp-four-docs/verify-four-latest.mjs`；结果：`.tmp-four-docs/final-latest/four-result.json`；导出核验：`.tmp-four-docs/check-latest-exports.mjs`。
+> 本节**只实测并给建议，未改动产品代码**。
+
+### 10.1 四份文稿结果
+
+| 文稿 | 导入 | passage / 正文结构 | 核验与卡片 | 导出 |
+|---|---|---|---|---|
+| Agent知识库开发需求文档.md | 通过 | 31 passage；H1 1 / H2 16 / H3 37 / 表格 14，30 个 `<p>` | 2 条：1 条 `qualify / working_hypothesis`（同源自证），1 条 `unclear / rejected`（守卫指出「论断中的数字 10000 未出现在引文」） | 30,765 B，14 张表格 |
+| 《示范银行股份有限公司章程》_脱敏.md | 通过 | 74 passage；265 段、H3 40；引文能命中「第十条」「第八条」 | 2 条均 `qualify / working_hypothesis`，引文正确但 **heading 显示为「第五条」** | 49,875 B |
+| Xiaomi 2025 AR_c.pdf | 默认拒绝索引（乱码防护生效） | OCR 兜底：第 1 页自动识别 `chi_tra`，`readableRatio=0.9583`，1 个 passage | 无失败卡片；OCR 警示保留 | 不导出 |
+| 《七星宝刀》.docx | 通过 | 17 passage；198 段 | 1 条 `qualify / working_hypothesis`，引文为「钟会与姜维入府，见邓艾父子已被缚…」 | 25,685 B；手机号 / 学号 / 自定义词全部消失，标记 9 + 2 + 2 处 |
+
+全链路无异常终止。Xiaomi 的 1 个 `failedStep` 是设计内的默认导入拒绝，随后 OCR 路径成功。账本：8 次模型调用 / 20,156 token，缓存 5 条命中 6 次，双写审计 3 条；核验包回放 `stale=0 / unsourced=0`。
+
+### 10.2 新发现（按严重度）
+
+**A. 核验包回放把同源自证「洗」成 `verified_fact`（P0）**
+
+这是本轮最重要的问题。同一论断、同一引文，从当前稿件导出核验包再导入回同一草稿，卡片从 `qualify / working_hypothesis / selfReference=true` 变成 `support / verified_fact / selfReference=false`：
+
+| 草稿 | 原卡片 | 回放卡片 |
+|---|---|---|
+| 需求文档 | #1 `qualify`，同源自证 | #2 `support / verified_fact`，`selfReference=false` |
+| 银行章程 | #4、#5 `qualify`，同源自证 | #6、#7 `support / verified_fact`，`selfReference=false` |
+| 小说 | #9 `qualify`，同源自证 | #10 `support / verified_fact`，`selfReference=false` |
+
+根因在 `import_verification_bundle`：回放时把原文重建到派生库 `bundle://...`，机械回验引文后直接写 `verdict='support'`；重建 passage 不继承原包的 `draftId / sourceHash / selfReference`，`addEvidenceCard` 又没有写入 `self_reference`。回放后审计仍漏判：草稿 1 的 `selfReference.cardIds` 是 `[1,3]`，不含回放卡 #2。更矛盾的是回放卡 `conditions` 写着「未经过模型语义判断，需人工复核」，状态却是 `verified_fact`。
+
+**B. 证据卡 heading 与引文条款不符（P1）**
+
+章程 passage 43 的 `heading=第五条`，但该 passage 实际包含第五条至第十二条。核验「董事长为本行的法定代表人」时，引文是「第十条 董事长为本行的法定代表人。」，卡片来源标题却显示「第五条」。heading 取的是 passage 内第一个条款号，而不是引文所在条款，容易让人按错误条款回查原文。
+
+**C. 派生副本混入通用库检索计数（P1）**
+
+核验包回放后，`tiers=project,general` 检索「注册资本 21,142,984,272」得到 `project=8 / general=8`；general 命中的 8 条 `derived=true`、`independent=false`、`tierLabel=派生／不可独立佐证`，本质是同一批 passage 的副本。虽然 UI 有派生标签，但计数与排序没有把派生副本单列，用户会误以为通用库也有 8 条独立证据。
+
+**D. passage 与引文仍保留行内 Markdown 标记（P2）**
+
+需求文档卡片引文为：`系统必须同时支持三种知识库形态，对应 IMA 的 \`KnowledgeBaseType\` 枚举：**本地（MINE）/`。`cleanChunkText` 只剥离了行首 `#`、`---` 等块级标记，未处理反引号、`**` 等行内标记。结果虽能通过逐字回验，但展示脏、且真实模型若输出清洗后的引文会被误拒。
+
+**E. OCR 质量判据在小样本上偏乐观（P2）**
+
+小米年报第 1 页 OCR 仅 133 字符，质量样本 72 字符，`readableRatio=0.9583` 被判可读；但 heading 中「1810」被识别成「81810」。短样本比例不足以支撑「可引用」结论，应增加最小字符数与人工复核标记。
+
+**F. 已知边界（非缺陷）**
+
+需求文档 `role_type=10000` 仍为 `unclear`：mock 挑中的引文缺关键数字，服务端守卫按设计拒绝。真实模型若挑中附录 B 对应表格行即可通过，这属于 mock 夹具能力上限，不是守卫误判。
+
+### 10.3 优化建议
+
+| 优先级 | 建议 | 具体落点 | 验收标准 |
+|---|---|---|---|
+| **P0** | 核验包回放不得提升证据等级 | `import_verification_bundle` 读取包的 `draftId / sourceHash`；若与当前草稿相同，或引文命中该草稿已有同源自证卡片，则回放卡强制 `self_reference=1`、`verdict=qualify`、`epistemic_status=working_hypothesis`；`conditions` 与状态不得矛盾 | 本轮 A 表三组回放卡全部保持 `qualify`；回放后审计 `selfReference.cardIds` 包含回放卡 |
+| P1 | 证据卡来源标题按引文所在条款定位 | 在 `validateCitations` / 卡片落库前，若 quote 含「第X条 / 第X章」，用该标识覆盖 `sourceHeading`；或按条款边界进一步切分 passage | 章程两条卡片 heading 分别为「第十条」「第八条」，不再显示「第五条」 |
+| P1 | 派生副本单列，不混入通用库 | `search_tiered` 按 `derived` 分组：`counts` 增加 `derived` 字段，general 计数只算独立副本；UI 默认折叠派生命中 | 「注册资本」检索显示 `project=8 / general=0 / derived=8`，不再误读为 16 条独立证据 |
+| P2 | 清洗行内 Markdown 标记 | `cleanChunkText` 去除反引号、`**`、`*` 等行内标记，保留纯文本；沿用 `rawLength` 维护原始偏移 | 需求文档卡片引文不再出现反引号与 `**`；原文切片清洗后仍与 passage 完全一致 |
+| P2 | OCR 短样本降权 | `textQuality` 增加 `totalChars` 下限（如 200）；低于下限只标「预览／需人工复核」，不自动进入可引用证据 | 小米年报第 1 页仍可查看，但卡片状态为 `qualify` 且提示样本过短；误识「81810」被显式标注 |
+
+### 10.4 本轮确认有效的部分
+
+- Markdown 结构化保真：需求文档 14 张表、H1/H2/H3 齐全，导出 DOCX 仍保留 14 张表。
+- 章程长文切块与条款守卫：74 passage，两条论断都挑中正确条款的逐字句；数字守卫拦下 `role_type=10000` 的弱引文。
+- 乱码防护与 OCR 兜底：年报默认拒绝索引，显式 OCR 后自动识别 `chi_tra`，不再静默建立假证据。
+- 脱敏导出：手机号、学号、自定义词在小说 DOCX 中全部消失。
+- 本地优先级与缓存：项目库命中优先、派生副本被标记、缓存 5 条命中 6 次、双写审计 3 条完整。
+- 核验包回放不再出现 `stale / unsourced`，但证据等级提升问题见 10.2-A。
+
+**未验证边界**：仍是 mock 模型而非真实云/本地大模型；联网核查、外部 MCP、真实 Word 插件交互本轮未开启。
+
+---
+
+## 11. 五项修复后的真实模型复验（2026-12-07 11:46 GMT+8）
+
+> 代码基线：第 10 节 5 项修复 + 本轮真实模型适配修复（工作区未提交）。
+> 模型：与 WorkBuddy 相同的 `deepseek-flash`（DeepSeek-V4.1-Flash）。配置来自 `~/.workbuddy/models.json`，写入被 Git 忽略的 `.tmp-real-model/data4/model.json`，API Key 未进入仓库、未写入报告。
+> 端点：OpenAI-compatible `https://api.deepseek.com/v1/chat/completions`；`reasoningEffort=low`；联网核查、外部 MCP 仍关闭。
+> 脚本：`.tmp-four-docs/verify-four-real4.mjs`；结果：`.tmp-real-model/final-real4/four-result.json`。
+
+### 11.1 第 10 节五项建议的落地与验收
+
+| 建议 | 修复落点 | 真实模型复验结果 |
+|---|---|---|
+| P0 核验包回放不得提权 | 导出包携带 `draftId/sourceHash/selfReference`；回放继承草稿身份，同草稿强制 `qualify / working_hypothesis`，审计识别回放卡 | 三份可导出文稿回放 2 / 2 / 1 张卡，verdict **全部 `qualify`**；需求文档审计 `selfReference.cardIds=[1,2]` 已含回放卡；`stale=0`、`unsourced=0` |
+| P1 heading 按引文条款覆盖 | 卡片落库时用引文内「第X条 / 第X章」覆盖 `sourceHeading` | 章程两张卡 heading 分别为 **「第十条」「第八条」**，不再是「第五条」 |
+| P1 派生副本单列 | `search_tiered` 返回独立 `derived` 组与 `counts.derived`，UI 分组展示 | 「注册资本」检索 `project=8 / general=0 / derived=8`；小说同类查询为 `project=8 / general=8 / derived=8`，派生副本不再混入独立证据计数 |
+| P2 清洗行内 Markdown | `cleanChunkText` 去反引号、`**` 等行内标记，并用 `rawLength` 维护原始偏移 | 需求文档卡片引文为「对应 IMA 的 KnowledgeBaseType 枚举：本地（M…）」，`literalBold=false`；表格 14 张保持不变 |
+| P2 OCR 短样本降权 | passage 增加 `previewOnly`；低字符样本只标「预览／需人工复核」，核验强制 `qualify` | 小米年报第 1 页仍可查看，警示写明「样本仅 72 字符（低于 200）…核验卡片会强制 qualify」，并提示长数字可能多识一位 |
+
+### 11.2 四份文稿真实模型结果
+
+| 文稿 | 导入 / 结构 | 核验 | 双写 | 导出 |
+|---|---|---|---|---|
+| 需求文档 MD | 31 passage；H1 1 / H2 16 / H3 37 / 表 14；无行内 Markdown 残留 | 第一条 `qualify`，2 张卡且均为同源自证；第二条 `unclear`，0 卡——真实模型也只找到「本地库 role_type=10000 为创建者」，未越界断言共享库角色 | `qualify / working_hypothesis`，1 张卡 | 30,674 B，14 张表 |
+| 银行章程 MD | 74 passage；265 段、H3 40 | 两条均 `qualify`，heading 为第十条 / 第八条，引文逐字准确 | `qualify / working_hypothesis`，1 张卡 | 50,022 B |
+| 小米年报 PDF | 默认导入按乱码防护拒绝；OCR 第 1 页 1 个 passage，标记预览 | 未生成卡片（按设计，短样本不得当可引用证据） | 未运行 | 不导出 |
+| 《七星宝刀》DOCX | 17 passage；198 段 | 1 条 `qualify`，引文「钟会与姜维入府，见邓艾父子已被缚」 | 重试后成功，`qualify`，1 张卡 | 25,723 B；手机号 / 学号 / 自定义词全部消失，标记 9 / 2 / 2 处 |
+
+四份文稿**无异常失败步骤**（小米的 `import failedStep` 是设计内拒绝）。账本：8 次真实模型调用 / 20,345 token（核验 10,454 / 双写 9,891），缓存 5 条命中 6 次，双写审计 3 条。
+
+### 11.3 仅真实模型暴露并已修复的问题
+
+**推理模型把 `max_tokens` 吃光导致双写空响应。** 首轮真实运行时，小说双写返回 `Model returned an empty response`。调试日志显示 `finish_reason=length`、`completion_tokens=500` 且全部计为 `reasoning_tokens`，正文 `content=""`：不是网络错误，也不是提示词问题。修复：
+
+1. `AppConfig.model.reasoningEffort` / `MODEL_REASONING_EFFORT` 可配置，请求中发送 `reasoning.effort`；供应商不支持时自动去掉该字段重试。
+2. 对 `finish_reason=length` 统一按「截断」处理，**先于空内容判断**，自动加倍 `max_tokens` 重试（上限 4,000）；reasoning 吃光预算的空响应因此也能恢复。
+3. 新增 3 项回归测试，本地 mock 覆盖「reasoning 字段不支持」「截断后加倍预算」「空正文但截断」三条路径。
+
+修复后小说双写成功：`qualify / working_hypothesis`，1 张证据卡。
+
+### 11.4 复验与边界
+
+- 工程复验：**161 tests / 26 files**、`build`、`typecheck:web`、`smoke`、双 Agent smoke、`test:full` **143/143**、`npm audit` 0 漏洞，全部通过。
+- 需求文档 `role_type=10000` 在真实模型下仍为 `unclear`：证据只说明本地库该值为「创建者」，附录 B 未给角色含义；守卫拒绝越界推断，属于正确行为。
+- 本轮仍未开启联网核查、外部 MCP 与真实 Word 插件交互；模型输出质量以可回验、不提权、不越界为验收标准，不做文学性主观评分。
+- API Key 仅保存在被 Git 忽略的 `.tmp-real-model/data*/model.json`；代码、报告与提交记录中均不含明文。

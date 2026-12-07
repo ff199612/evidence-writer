@@ -73,7 +73,7 @@ export function checkModelConfig(config: AppConfig): ModelStatus {
 }
 
 interface CompletionPayload {
-  choices?: Array<{ message?: { content?: unknown } }>;
+  choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }>;
   model?: string;
   usage?: {
     prompt_tokens?: number;
@@ -96,11 +96,16 @@ function extractContent(data: CompletionPayload): string {
 
 function isJsonFormatUnsupported(status: number, message: string): boolean {
   if (status !== 400 && status !== 422) return false;
-  return /response_format|json_object|json schema|unsupported parameter|not supported/i.test(message);
+  return /response_format|json_object|json schema/i.test(message);
 }
 
 function isRetryable(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
+}
+
+function isReasoningUnsupported(status: number, message: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return /reasoning|effort|unsupported parameter|not supported/i.test(message);
 }
 
 async function postCompletion(
@@ -163,8 +168,9 @@ export async function chatComplete(
     messages,
     temperature: options.temperature ?? 0,
   };
-  if (options.maxTokens !== undefined) baseBody.max_tokens = options.maxTokens;
 
+  let maxTokens = options.maxTokens;
+  let includeReasoning = Boolean(config.model.reasoningEffort);
   const retries = Math.max(0, Math.min(5, config.model.maxRetries));
   let lastError: unknown;
   let jsonModeFallback = false;
@@ -172,11 +178,20 @@ export async function chatComplete(
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const useJson = Boolean(options.json) && !jsonModeFallback;
     const body: Record<string, unknown> = { ...baseBody };
+    if (maxTokens !== undefined) body.max_tokens = maxTokens;
     if (useJson) body.response_format = { type: 'json_object' };
+    if (includeReasoning && config.model.reasoningEffort) {
+      body.reasoning = { effort: config.model.reasoningEffort };
+    }
 
     try {
       const { payload } = await postCompletion(status.endpoint, config.model.apiKey, body, config.model.timeoutMs);
       const content = extractContent(payload);
+      // A reasoning model can spend the entire token budget before emitting any content.
+      // Treat that as truncation first so the retry gets a larger budget.
+      if (payload.choices?.[0]?.finish_reason === 'length') {
+        throw new ModelError('Model output was truncated by the provider token limit', { code: 'truncated' });
+      }
       if (!content.trim()) throw new ModelError('Model returned an empty response', { code: 'empty' });
       return {
         content,
@@ -194,6 +209,14 @@ export async function chatComplete(
       lastError = error;
       if (error instanceof ModelError && isJsonFormatUnsupported(error.status ?? 0, error.message)) {
         jsonModeFallback = true;
+        continue;
+      }
+      if (error instanceof ModelError && includeReasoning && isReasoningUnsupported(error.status ?? 0, error.message)) {
+        includeReasoning = false;
+        continue;
+      }
+      if (error instanceof ModelError && error.code === 'truncated' && maxTokens !== undefined && maxTokens < 4000) {
+        maxTokens = Math.min(4000, maxTokens * 2);
         continue;
       }
       if (error instanceof ModelError && error.code !== 'network' && error.code !== 'timeout' && !isRetryable(error.status ?? 0)) {

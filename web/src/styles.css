@@ -557,6 +557,9 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* --- tiered comparison --- */
 .hit-tier { margin-bottom: 4px; }
+.hit-tier.tier-derived { border-left: 2px dashed var(--muted); padding-left: 8px; }
+.hit-tier.tier-derived > summary { cursor: pointer; }
+.hit-tier.tier-derived .hit-card { opacity: 0.78; }
 .tier-hint { float: right; font-size: 9px; letter-spacing: 0; font-weight: 400; color: var(--muted); }
 .pill.tier-project { background: var(--green-soft); color: var(--green); }
 .pill.tier-general { background: var(--purple-soft); color: var(--purple); }

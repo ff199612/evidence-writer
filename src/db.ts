@@ -57,6 +57,7 @@ export interface Passage {
   text: string;
   heading: string;
   page: number;
+  preview_only?: number;
 }
 
 export interface Draft {
@@ -258,6 +259,8 @@ CREATE TABLE IF NOT EXISTS passages (
   text TEXT NOT NULL,
   heading TEXT NOT NULL DEFAULT '',
   page INTEGER NOT NULL DEFAULT 1,
+  /** OCR sample too short to be independently citable; preview and human review only. */
+  preview_only INTEGER NOT NULL DEFAULT 0,
   UNIQUE(document_id, chunk_index)
 );
 
@@ -448,6 +451,9 @@ export class Store {
     const columns = this.db.prepare('PRAGMA table_info(passages)').all() as Array<{ name: string }>;
     if (!columns.some((c) => c.name === 'page')) {
       this.db.exec('ALTER TABLE passages ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!columns.some((c) => c.name === 'preview_only')) {
+      this.db.exec('ALTER TABLE passages ADD COLUMN preview_only INTEGER NOT NULL DEFAULT 0');
     }
     const draftColumns = this.db.prepare('PRAGMA table_info(drafts)').all() as Array<{ name: string }>;
     if (!draftColumns.some((c) => c.name === 'source_path')) {
@@ -727,13 +733,13 @@ export class Store {
     return this.db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as Document | undefined;
   }
 
-  insertPassages(documentId: number, passages: Array<Omit<Passage, 'id' | 'document_id'> & { page?: number }>): void {
+  insertPassages(documentId: number, passages: Array<Omit<Passage, 'id' | 'document_id'> & { page?: number; previewOnly?: boolean }>): void {
     const stmt = this.db.prepare(
-      'INSERT OR REPLACE INTO passages (document_id, chunk_index, offset_start, offset_end, text, heading, page) VALUES (?,?,?,?,?,?,?)'
+      'INSERT OR REPLACE INTO passages (document_id, chunk_index, offset_start, offset_end, text, heading, page, preview_only) VALUES (?,?,?,?,?,?,?,?)'
     );
     this.db.transaction(() => {
       for (const p of passages) {
-        stmt.run(documentId, p.chunk_index, p.offset_start, p.offset_end, p.text, p.heading, p.page ?? 1);
+        stmt.run(documentId, p.chunk_index, p.offset_start, p.offset_end, p.text, p.heading, p.page ?? 1, p.previewOnly ? 1 : 0);
       }
     })();
   }
@@ -1071,7 +1077,7 @@ export class Store {
       const rows = this.db.prepare(`
         SELECT p.id AS passageId, p.document_id AS documentId, d.path, d.file_hash AS fileHash,
                d.title, p.heading, p.page, p.offset_start AS offsetStart,
-               p.offset_end AS offsetEnd, p.text
+               p.offset_end AS offsetEnd, p.text, p.preview_only AS previewOnly
         FROM passages p JOIN documents d ON d.id = p.document_id
         WHERE p.id IN (${placeholders})
       `).all(...localIds) as Array<Omit<EvidencePointer, 'sourceKind' | 'lineStart' | 'lineEnd'>>;

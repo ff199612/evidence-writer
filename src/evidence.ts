@@ -14,6 +14,8 @@ export interface EvidencePointer {
   sourceKind: 'local' | 'sag' | 'mcp' | 'web';
   /** Evidence comes from the draft's own imported source: cannot independently support a claim. */
   selfReference?: boolean;
+  /** Short OCR preview: readable but too little text to support a citable claim without review. */
+  previewOnly?: boolean;
   url?: string;
   fetchedAt?: string;
 }

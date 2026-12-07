@@ -78,6 +78,84 @@ describe('model layer', () => {
     }
   });
 
+  it('sends reasoning effort when configured and retries without it if rejected', async () => {
+    let call = 0;
+    const mock = await startMockModel((req) => {
+      call += 1;
+      if (call === 1) {
+        expect(req.body.reasoning).toEqual({ effort: 'low' });
+        return { status: 400, payload: { error: { message: 'reasoning effort is not supported' } } };
+      }
+      expect(req.body.reasoning).toBeUndefined();
+      return completion('ok');
+    });
+    try {
+      const config = makeConfig({
+        model: { baseUrl: mock.baseUrl, apiKey: '', model: 'mock-model', timeoutMs: 5000, maxRetries: 2, reasoningEffort: 'low' },
+      });
+      const result = await chatComplete(config, [{ role: 'user', content: 'hi' }]);
+      expect(result.content).toBe('ok');
+      expect(mock.requests).toHaveLength(2);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it('retries a truncated completion with a larger token budget', async () => {
+    let call = 0;
+    const mock = await startMockModel((req) => {
+      call += 1;
+      if (call === 1) {
+        expect(req.body.max_tokens).toBe(64);
+        return {
+          payload: {
+            choices: [{ message: { role: 'assistant', content: '{"text":' }, finish_reason: 'length' }],
+          },
+        };
+      }
+      expect(req.body.max_tokens).toBe(128);
+      return completion('{"ok":true}');
+    });
+    try {
+      const config = makeConfig({
+        model: { baseUrl: mock.baseUrl, apiKey: '', model: 'mock-model', timeoutMs: 5000, maxRetries: 2 },
+      });
+      const { data } = await chatJson<{ ok: boolean }>(config, [{ role: 'user', content: 'return json' }], { maxTokens: 64 });
+      expect(data.ok).toBe(true);
+      expect(mock.requests).toHaveLength(2);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it('retries when reasoning consumes the whole token budget before any content', async () => {
+    let call = 0;
+    const mock = await startMockModel((req) => {
+      call += 1;
+      if (call === 1) {
+        expect(req.body.max_tokens).toBe(64);
+        return {
+          payload: {
+            choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'length' }],
+            usage: { completion_tokens: 64, total_tokens: 64 },
+          },
+        };
+      }
+      expect(req.body.max_tokens).toBe(128);
+      return completion('{"ok":true}');
+    });
+    try {
+      const config = makeConfig({
+        model: { baseUrl: mock.baseUrl, apiKey: '', model: 'mock-model', timeoutMs: 5000, maxRetries: 2 },
+      });
+      const { data } = await chatJson<{ ok: boolean }>(config, [{ role: 'user', content: 'return json' }], { maxTokens: 64 });
+      expect(data.ok).toBe(true);
+      expect(mock.requests).toHaveLength(2);
+    } finally {
+      await mock.close();
+    }
+  });
+
   it('probes /models without spending a completion', async () => {
     const mock = await startMockModel(() => completion('should not be called'));
     try {

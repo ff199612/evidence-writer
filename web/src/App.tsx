@@ -244,7 +244,7 @@ export default function App() {
         .map((hit) => hit.passageId!);
       setSelected(new Set(auto));
       const counts = result.counts;
-      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${counts.mcp} / SAG ${counts.sag} / 联网 ${counts.web ?? 0}，已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
+      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${counts.mcp} / SAG ${counts.sag} / 联网 ${counts.web ?? 0} / 派生副本 ${counts.derived ?? 0}（不计入独立证据），已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -366,7 +366,9 @@ export default function App() {
   }, []);
 
   /** Flat view of the four tiers, used when jumping from a citation card to its source. */
-  const hits = useMemo<SearchHit[]>(() => tiered ? Object.values(tiered.tiers).flat() : [], [tiered]);
+  const hits = useMemo<SearchHit[]>(() => tiered
+    ? [...Object.values(tiered.tiers).flat(), ...(tiered.derived?.hits ?? [])]
+    : [], [tiered]);
 
   const flushDraft = () => {
     if (!saveTimer.current) return;

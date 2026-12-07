@@ -15,7 +15,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] 全文逐段核验、判定冲突告警与人工裁定写回、引用失效标记
 - [x] GB/T 9704 版式 DOCX 导出 + 浏览器打印式 PDF 导出
 - [x] 前端按需加载：首屏 JS 45.53 KB（导入面板 7.42 KB、知识源面板 5.33 KB 独立 chunk）
-- [x] tests（154 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 全功能实测
+- [x] tests（161 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 全功能实测
 - [x] P4-1: WorkBuddy / DeepSeek Harness 多 Agent 联调
 - [x] P4-2: 对标 Flowing 的上下文工作流（召回 / Ask / 润色 / 补全 / 续写 / 参考文献 / 本地用量）
 - [x] P4-3: `@` 文献 picker + 冲突裁定工作流（采纳/保留/忽略/撤销，写回证据集）
@@ -285,7 +285,9 @@ page          PDF 页码（纯文本恒为 1）
 # DeepSeek（云端）
 export OPENAI_BASE_URL=https://api.deepseek.com/v1
 export OPENAI_API_KEY=sk-xxxxxxxx
-export OPENAI_MODEL=deepseek-chat
+export OPENAI_MODEL=deepseek-flash
+# 可选：推理模型建议低档，避免 reasoning 吃满 max_tokens
+export MODEL_REASONING_EFFORT=low
 
 # Kimi / Moonshot（云端）
 export OPENAI_BASE_URL=https://api.moonshot.cn/v1
@@ -300,6 +302,8 @@ export OPENAI_MODEL=qwen2.5:14b-instruct
 export OPENAI_BASE_URL=http://127.0.0.1:8000/v1
 export OPENAI_MODEL=your-local-model
 ```
+
+对会先输出大段 reasoning 的模型（如 DeepSeek-V4），可在数据目录 `model.json` 里写 `"reasoningEffort": "low"`，或用上面的环境变量；服务端会把 `reasoning.effort` 随请求发出。若供应商不支持该参数，会自动去掉后重试；若输出因 token 上限被截断（包括 reasoning 把预算吃光、正文为空），会自动加倍 `max_tokens` 重试一次。
 
 `doctor` 会调用 `/models` 做只读探测（不消耗 token），确认端点可达：
 
@@ -343,7 +347,8 @@ npx tsx src/index.ts doctor
 | `OPENAI_API_KEY` | 空 | 云端模型必填；本地模型可留空 |
 | `OPENAI_MODEL` | 空 | 模型 ID |
 | `MODEL_TIMEOUT_MS` | `120000` | 单次模型调用超时 |
-| `MODEL_MAX_RETRIES` | `2` | 网络错误/429/5xx 重试次数（401 不重试） |
+| `MODEL_MAX_RETRIES` | `2` | 网络错误/429/5xx 重试次数（401 不重试）；输出截断加倍预算也占用重试次数 |
+| `MODEL_REASONING_EFFORT` | 空 | 可选 `low` / `medium` / `high` / `max`；仅对支持 reasoning.effort 的供应商发送 |
 | `EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA` | `0` | 本地月度 token 上限；0 表示不限量，用于替代商业套餐额度 |
 | `EVIDENCE_WRITER_WEB_SEARCH` | `false` | 设为 `1` / `true` 启用联网核查（默认关闭）；`1` 表示允许检索词出网 |
 | `WEB_SEARCH_PROVIDER` | `duckduckgo` | `duckduckgo` / `tavily` / `serper` / `brave` |

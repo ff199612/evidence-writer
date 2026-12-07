@@ -26,6 +26,8 @@ export interface AppConfig {
     model: string;
     timeoutMs: number;
     maxRetries: number;
+    /** Reasoning effort for providers that expose it (e.g. DeepSeek-V4); omitted for others. */
+    reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
   };
   /** 0 means unlimited. Local quota replaces Flowing's paid-capacity shell without billing. */
   usage?: {
@@ -92,7 +94,7 @@ export function loadRuntimeModel(config: AppConfig): void {
   if (!existsSync(path)) return;
   try {
     const saved = JSON.parse(readFileSync(path, 'utf8')) as Partial<AppConfig['model']>;
-    for (const key of ['baseUrl', 'apiKey', 'model', 'timeoutMs', 'maxRetries'] as const) {
+    for (const key of ['baseUrl', 'apiKey', 'model', 'timeoutMs', 'maxRetries', 'reasoningEffort'] as const) {
       const value = saved[key];
       if (value !== undefined && value !== null) {
         (config.model[key] as string | number) = value as string | number;
@@ -146,6 +148,9 @@ export function loadConfig(): AppConfig {
       model: process.env.OPENAI_MODEL ?? '',
       timeoutMs: Number(process.env.MODEL_TIMEOUT_MS ?? 120_000),
       maxRetries: Number(process.env.MODEL_MAX_RETRIES ?? 2),
+      reasoningEffort: (['low', 'medium', 'high', 'max'].includes(process.env.MODEL_REASONING_EFFORT ?? '')
+        ? process.env.MODEL_REASONING_EFFORT
+        : undefined) as AppConfig['model']['reasoningEffort'],
     },
     usage: {
       monthlyTokenQuota: Number(process.env.EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA ?? 0),

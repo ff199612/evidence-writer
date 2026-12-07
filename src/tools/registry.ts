@@ -85,6 +85,8 @@ const createLibrarySchema = z.object({
  * project > general > external MCP (live) > web (live, opt-in). SAG is an independent local tier.
  */
 const TIER_VALUES = ['project', 'general', 'mcp', 'sag', 'web'] as const;
+/** Below this length an OCR page is a preview, not a citable evidence source. */
+const MIN_RELIABLE_OCR_CHARS = 200;
 const evidenceScopeShape = {
   tiers: z.array(z.enum(TIER_VALUES)).max(5).optional()
     .describe('Evidence tiers to search/verify, in priority order: project > general > mcp > web. SAG is a separate local tier.'),
@@ -304,13 +306,39 @@ const auditLibrarySchema = z.object({
     .describe('CJK bigram Jaccard threshold for near-duplicate passages'),
 });
 
-/** Strip Markdown block markers from passage text while keeping source offsets intact. */
+/**
+ * Strip Markdown markers from passage text while keeping source offsets intact.
+ * Inline markers are removed too: a model quoting the rendered text must not be
+ * rejected just because the stored passage still carries `**` or backticks.
+ * Callers keep the ORIGINAL slice length separately, so offsets stay aligned.
+ */
 function cleanChunkText(text: string): string {
   return text.split('\n')
-    .map((line) => line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/^\s*>\s?/, ''))
+    .map((line) => line
+      .replace(/^\s{0,3}#{1,6}\s+/, '')
+      .replace(/^\s*>\s?/, '')
+      .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+      .replace(/__([^_\n]+)__/g, '$1')
+      .replace(/~~([^~\n]+)~~/g, '$1')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1'))
     .filter((line) => !/^\s*(?:---+|\*{3,}|_{3,})\s*$/.test(line))
     .join('\n')
     .trim();
+}
+
+/**
+ * An evidence card must point at the clause the quote actually came from.
+ * Long passages can span many 第X条 clauses; the passage heading only names the first one.
+ */
+function headingFromQuote(quote: string): string | undefined {
+  const match = /(第[一二三四五六七八九十百千零〇\d]+[章节条款篇部])/.exec(quote);
+  return match?.[1];
+}
+
+/** Resolve a card's source heading from the cited text before falling back to the passage heading. */
+function headingForCitation(pointer: EvidencePointer | undefined, quote: string): string {
+  return headingFromQuote(quote) ?? pointer?.heading ?? '';
 }
 
 /** Find a chapter/article marker inside a long block so its chunks keep a real heading. */
@@ -741,16 +769,21 @@ function markSelfReference(pointers: EvidencePointer[], draftId: number | undefi
   return any;
 }
 
-/** A support verdict built only from the manuscript's own source must not count as green. */
+/** A support verdict built only from weak sources (own manuscript or OCR preview) must not count as green. */
 function downgradeSelfReference(verdict: Verdict, accepted: ValidatedCitation[], reason: string): {
   verdict: Verdict; reason: string; selfReference: boolean;
 } {
-  const self = accepted.length > 0 && accepted.every((citation) => citation.pointer.selfReference);
-  if (!self) return { verdict, reason, selfReference: false };
+  if (accepted.length === 0) return { verdict, reason, selfReference: false };
+  const self = accepted.every((citation) => citation.pointer.selfReference);
+  const previewOnly = accepted.every((citation) => citation.pointer.previewOnly);
+  if (!self && !previewOnly) return { verdict, reason, selfReference: false };
+  const notes: string[] = [];
+  if (self) notes.push('同源自证：证据来自当前稿件导入的原文，不能独立佐证该论断，需外部证据复核');
+  if (previewOnly) notes.push('OCR 预览样本过短：仅可查看，不得作为可引用证据，需人工复核');
   return {
     verdict: verdict === 'support' ? 'qualify' : verdict,
-    reason: `${reason}【同源自证：证据来自当前稿件导入的原文，不能独立佐证该论断，需外部证据复核】`.trim(),
-    selfReference: true,
+    reason: `${reason}【${notes.join('；')}】`.trim(),
+    selfReference: self,
   };
 }
 
@@ -812,7 +845,8 @@ export function classifyEpistemicStatus(
   contested = false
 ): EpistemicStatus {
   if (contested) return 'contested';
-  const independent = accepted.filter((citation) => !citation.pointer.selfReference && !citation.lowRelevance);
+  const independent = accepted.filter((citation) => !citation.pointer.selfReference
+    && !citation.pointer.previewOnly && !citation.lowRelevance);
   if (verdict === 'contradict') return 'rejected';
   if (accepted.length === 0 && rejected.length > 0) return 'rejected';
   if (verdict === 'support' && independent.length > 0) {
@@ -929,7 +963,7 @@ function cardsFromCitations(
       confidence: options.confidence ?? (citation.quoteExact ? 1 : 0.6),
       source_kind: citation.pointer.sourceKind,
       self_reference: citation.pointer.selfReference,
-      source_heading: citation.pointer.heading,
+      source_heading: headingForCitation(citation.pointer, citation.quote),
       epistemic_status: classifyEpistemicStatus(
         options.verdict, [citation], options.rejected ?? []
       ),
@@ -1177,7 +1211,9 @@ export const tools: ToolDefinition[] = [
         );
       }
 
-      const chunks = chunkPdfPages(pages, { targetSize: parsed.targetChunkSize });
+      const ocrPreviewOnly = ocrUsed.length > 0 && readableAfter.totalChars < MIN_RELIABLE_OCR_CHARS;
+      const chunks = chunkPdfPages(pages, { targetSize: parsed.targetChunkSize })
+        .map((chunk) => ({ ...chunk, previewOnly: ocrPreviewOnly }));
       // Offsets are relative to this exact string, keeping citation verification consistent.
       const searchableText = chunksToSearchText(chunks);
       const title = parsed.title ?? basename(parsed.path);
@@ -1200,9 +1236,13 @@ export const tools: ToolDefinition[] = [
         ocrLanguage: ocrUsed.length ? ocrLanguage : undefined,
         ocrLanguageDetected: ocrUsed.length ? detectedLanguage : undefined,
         indexedPages: pages.map((page) => page.page),
-        warning: ocrUsed.length
-          ? '所选页由本地 OCR 重建，OCR 结果可能存在识别误差，引用前请人工复核。'
-          : 'PDF 硬换行已按段落合并，页码与目录点线已过滤；证据偏移指向归一化后的文本。',
+        ocrPreviewOnly,
+        suspiciousNumbers: [...new Set((pages.map((page) => page.text).join(' ').match(/\d{5,}/g) ?? []))].slice(0, 10),
+        warning: ocrPreviewOnly
+          ? `所选页由本地 OCR 重建，但样本仅 ${readableAfter.totalChars} 字符（低于 ${MIN_RELIABLE_OCR_CHARS}），只标记为「预览／需人工复核」，不得直接引用；核验卡片会强制 qualify。长数字可能多识一位（对照原图逐字核对）。`
+          : ocrUsed.length
+            ? '所选页由本地 OCR 重建，OCR 结果可能存在识别误差，引用前请人工复核。'
+            : 'PDF 硬换行已按段落合并，页码与目录点线已过滤；证据偏移指向归一化后的文本。',
       };
     },
   },
@@ -1292,6 +1332,9 @@ export const tools: ToolDefinition[] = [
       const tiers: Record<EvidenceTier, Array<Record<string, unknown>>> = {
         project: [], general: [], mcp: [], sag: [], web: [],
       };
+      // Replayed bundle passages are copies of the same source. Keep them out of
+      // the general count so 8 copies cannot look like 16 independent witnesses.
+      const derivedHits: Array<Record<string, unknown>> = [];
       const warnings: string[] = [];
       const ftsQuery = escapeFtsQuery(parsed.query);
 
@@ -1307,7 +1350,7 @@ export const tools: ToolDefinition[] = [
         try {
           const rows = ctx.store.searchPassages(ftsQuery, parsed.limit, { libraryId: library.id });
           for (const row of rows) {
-            tiers[tier].push({
+            const hit = {
               source: 'local',
               tier,
               derived: Boolean(library.derived),
@@ -1326,7 +1369,9 @@ export const tools: ToolDefinition[] = [
               page: row.page,
               text: row.text,
               rank: row.rank,
-            });
+            };
+            if (library.derived) derivedHits.push(hit);
+            else tiers[tier].push(hit);
           }
         } catch (error) {
           warnings.push(`本地库「${library.name}」检索失败：${(error as Error).message}`);
@@ -1401,16 +1446,22 @@ export const tools: ToolDefinition[] = [
       for (const key of TIER_VALUES) {
         tiers[key] = tiers[key].slice(0, parsed.limit);
       }
+      const derived = derivedHits.slice(0, parsed.limit);
       const counts = Object.fromEntries(
-        TIER_VALUES.map((key) => [key, tiers[key].length]),
+        [...TIER_VALUES.map((key) => [key, tiers[key].length] as const), ['derived', derived.length] as const],
       );
       return {
         query: parsed.query,
         count: Object.values(counts).reduce((sum, value) => sum + value, 0),
         counts,
         tiers,
+        derived: {
+          count: derived.length,
+          hits: derived,
+          note: '核验包回放产生的派生副本，与来源 passage 内容重合，不得计为独立证据。',
+        },
         warnings,
-        priority: 'project > general > mcp > web (SAG is an independent local tier)',
+        priority: 'project > general > mcp > web (SAG is an independent local tier; derived copies never count as independent)',
         citationNote: 'Project/general/SAG hits are verifiable. MCP and web hits are external: they need human review and must not be treated as authoritative citations.',
       };
     },
@@ -1526,7 +1577,7 @@ export const tools: ToolDefinition[] = [
           confidence: validation.accepted.length ? confidence : 0,
           source_kind: citation.pointer.sourceKind,
           self_reference: citation.pointer.selfReference,
-          source_heading: citation.pointer.heading,
+          source_heading: headingForCitation(citation.pointer, citation.quote),
           epistemic_status: epistemicStatus,
           conditions,
           line_start: citation.pointer.lineStart,
@@ -1652,7 +1703,7 @@ export const tools: ToolDefinition[] = [
             confidence: citation.quoteExact ? 1 : 0.6,
             source_kind: citation.pointer.sourceKind,
             self_reference: citation.pointer.selfReference,
-            source_heading: citation.pointer.heading,
+            source_heading: headingForCitation(citation.pointer, citation.quote),
             line_start: citation.pointer.lineStart,
             line_end: citation.pointer.lineEnd,
             suggestion: suggestion.text,
@@ -1791,7 +1842,7 @@ export const tools: ToolDefinition[] = [
               page: citation.pointer.page,
               source_kind: citation.pointer.sourceKind,
               self_reference: citation.pointer.selfReference,
-              source_heading: citation.pointer.heading,
+              source_heading: headingForCitation(citation.pointer, citation.quote),
               epistemic_status: epistemicStatus,
               conditions,
               line_start: citation.pointer.lineStart,
@@ -2549,6 +2600,7 @@ export const tools: ToolDefinition[] = [
       const requested = ctx.store.getEvidencePointers(parsed.passageIds);
       if (requested.length === 0) return { ok: false, error: 'No passages found for the supplied IDs' };
       const cards = parsed.draftId ? ctx.store.listEvidenceCards(parsed.draftId) : [];
+      const exportDraft = parsed.draftId ? ctx.store.getDraft(parsed.draftId) : undefined;
       // A replayable bundle must be self-contained: include the source passage behind every
       // historical card, not only the passages explicitly selected by the caller. Otherwise
       // replay cannot anchor those cards and writes bundle://missing.
@@ -2568,6 +2620,10 @@ export const tools: ToolDefinition[] = [
         version: 1,
         exportedAt: new Date().toISOString(),
         claim: parsed.claim ?? '',
+        // Identity is exported so replay can detect a same-draft round trip. Verdicts are not trusted.
+        draftId: exportDraft?.id ?? parsed.draftId ?? null,
+        draftSourceHash: exportDraft?.source_hash ?? '',
+        draftSourcePath: exportDraft?.source_path ?? '',
         evidence: pointers.map((p) => ({
           passageId: p.passageId,
           path: p.path,
@@ -2596,6 +2652,9 @@ export const tools: ToolDefinition[] = [
             epistemicStatus: c.epistemic_status,
             conditions: c.conditions,
             reviewStatus: c.review_status,
+            selfReference: Boolean(c.self_reference),
+            sourceFileHash: c.source_file_hash,
+            sourceHeading: c.source_heading,
           };
         }),
         trusted: { verdict: false, epistemicStatus: false, sourceText: true },
@@ -2682,6 +2741,19 @@ export const tools: ToolDefinition[] = [
       const historical = Array.isArray(bundle.historicalCards)
         ? bundle.historicalCards as Array<Record<string, unknown>>
         : [];
+      // A bundle exported from this draft and replayed into it is a round trip, not
+      // independent corroboration. Detect it from the exported identity so replay can
+      // never promote a self-certifying card to verified_fact.
+      const targetDraft = parsed.draftId ? ctx.store.getDraft(parsed.draftId) : undefined;
+      const bundleDraftId = Number(bundle.draftId) || undefined;
+      const sameDraftRoundTrip = Boolean(bundleDraftId && parsed.draftId && bundleDraftId === parsed.draftId);
+      const normalizeSource = (value: unknown) => String(value ?? '').replace(/\\/g, '/').toLowerCase();
+      const sameSource = Boolean(
+        (String(bundle.draftSourceHash ?? '') && targetDraft?.source_hash
+          && String(bundle.draftSourceHash) === targetDraft.source_hash)
+        || (normalizeSource(bundle.draftSourcePath) && normalizeSource(targetDraft?.source_path)
+          && normalizeSource(bundle.draftSourcePath) === normalizeSource(targetDraft?.source_path))
+      );
       const results: Array<Record<string, unknown>> = [];
       const cards: Array<Record<string, unknown>> = [];
       for (const item of historical) {
@@ -2692,12 +2764,27 @@ export const tools: ToolDefinition[] = [
         const validation = newId
           ? validateCitations([{ passageId: newId, quote }], pointers, claim || undefined)
           : { accepted: [], rejected: [{ passageId: item.passageId, quote, reason: '原文片段未随包提供' }] };
-        // Mechanical replay: a quote matching the rebuilt source is support; the model is not consulted.
-        const verdict: Verdict = validation.accepted.length > 0 ? 'support' : 'unclear';
-        const status = classifyEpistemicStatus(verdict, validation.accepted, validation.rejected);
-        const conditions = validation.accepted.length === 0
+        const replaySelfReference = sameDraftRoundTrip || sameSource || Boolean(item.selfReference);
+        // Mechanical replay never audits meaning. An accepted quote is at most
+        // working_hypothesis; a weaker historical verdict is never upgraded.
+        const mechanical: Verdict = validation.accepted.length > 0 ? 'support' : 'unclear';
+        const originalVerdict = item.verdict;
+        let verdict: Verdict = mechanical;
+        if (replaySelfReference) verdict = 'qualify';
+        else if (originalVerdict === 'qualify' || originalVerdict === 'unclear' || originalVerdict === 'contradict') {
+          verdict = originalVerdict as Verdict;
+        }
+        const status: EpistemicStatus = replaySelfReference
+          ? 'working_hypothesis'
+          : verdict === 'support'
+            ? 'working_hypothesis'
+            : classifyEpistemicStatus(verdict, validation.accepted, validation.rejected);
+        const baseConditions = validation.accepted.length === 0
           ? '核验包引文与原文不匹配，需人工复核'
           : '由核验包原文机械回验，未经过模型语义判断，需人工复核';
+        const conditions = replaySelfReference
+          ? `${baseConditions}；同草稿/同源自证需补充独立于本稿件的外部证据`
+          : baseConditions;
         const first = validation.accepted[0];
         // Always point at the rebuilt passage, even when the quote failed validation.
         // A mismatch is a citation problem, not a deleted source file.
@@ -2715,13 +2802,15 @@ export const tools: ToolDefinition[] = [
           offset_end: anchor?.offsetEnd ?? 0,
           page: anchor?.page ?? 1,
           quote: first?.quote ?? quote,
-          confidence: first ? 1 : 0,
+          confidence: first ? 0.6 : 0,
           source_kind: 'local',
           line_start: anchor?.lineStart ?? 0,
           line_end: anchor?.lineEnd ?? 0,
           suggestion: '',
           suggestion_source: '',
           suggestion_target: '',
+          self_reference: replaySelfReference,
+          source_heading: headingForCitation(anchor, first?.quote ?? quote),
           epistemic_status: status,
           conditions,
           citation_invalid: citationInvalid,
@@ -2734,6 +2823,7 @@ export const tools: ToolDefinition[] = [
           originalStatus: item.epistemicStatus ?? null,
           reVerifiedVerdict: verdict,
           reVerifiedStatus: status,
+          selfReference: replaySelfReference,
           changed: item.verdict !== verdict || item.epistemicStatus !== status,
           citationInvalid,
           sourceMissing,
@@ -2749,7 +2839,7 @@ export const tools: ToolDefinition[] = [
         changed: results.filter((item) => item.changed).length,
         results,
         cards,
-        note: '核验包内的 verdict 与结论状态均不采信；此处为基于原文的机械回验结果。',
+        note: '核验包内的 verdict 与结论状态均不采信；此处为基于原文的机械回验。同草稿/同源自证强制 qualify / working_hypothesis，不得视为独立证据。',
       };
     },
   },
@@ -2829,7 +2919,7 @@ export const tools: ToolDefinition[] = [
           confidence: 0.8,
           source_kind: citation.pointer.sourceKind,
           self_reference: citation.pointer.selfReference,
-          source_heading: citation.pointer.heading,
+          source_heading: headingForCitation(citation.pointer, citation.quote),
           epistemic_status: epistemicStatus,
           conditions,
           line_start: citation.pointer.lineStart,
