@@ -65,6 +65,8 @@ export interface Draft {
   /** Source document this draft was imported from; used to detect self-referential evidence. */
   source_path: string;
   source_hash: string;
+  /** Last local DOCX export time; drives the final step of the project workflow. */
+  exported_at: string;
 }
 
 /** A project is an editable draft plus exactly one bound project-scoped library. */
@@ -73,6 +75,11 @@ export interface ProjectView extends Draft {
   libraryName: string;
   documentCount: number;
   passageCount: number;
+  /** Workflow progress derived from existing local data, not a separate state machine. */
+  cardCount: number;
+  verifiedCount: number;
+  contentLength: number;
+  exportedAt: string;
 }
 
 export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
@@ -108,6 +115,13 @@ export interface ExternalSnippet {
   created_at: string;
 }
 
+/**
+ * Epistemic status is orthogonal to `verdict`: verdict says how strongly a passage
+ * supports a claim, status says whether the claim itself may be treated as fact.
+ * A model-generated but unverified claim must never silently become a fact.
+ */
+export type EpistemicStatus = 'verified_fact' | 'working_hypothesis' | 'contested' | 'rejected';
+
 export interface EvidenceCard {
   id: number;
   draft_id: number | null;
@@ -128,6 +142,9 @@ export interface EvidenceCard {
   /** True when the cited passage comes from the draft's own imported source (self-certification). */
   self_reference: number;
   source_heading: string;
+  epistemic_status: EpistemicStatus;
+  /** Applicability boundary / evidence still needed before the claim can be relied on. */
+  conditions: string;
   review_status: ReviewStatus;
   decision_id: number | null;
   suggestion: string;
@@ -273,6 +290,7 @@ CREATE TABLE IF NOT EXISTS drafts (
   content TEXT NOT NULL DEFAULT '',
   source_path TEXT NOT NULL DEFAULT '',
   source_hash TEXT NOT NULL DEFAULT '',
+  exported_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -294,6 +312,8 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
   self_reference INTEGER NOT NULL DEFAULT 0,
   source_heading TEXT NOT NULL DEFAULT '',
+  epistemic_status TEXT NOT NULL DEFAULT 'working_hypothesis',
+  conditions TEXT NOT NULL DEFAULT '',
   review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
   decision_id INTEGER,
   suggestion TEXT NOT NULL DEFAULT '',
@@ -393,6 +413,9 @@ export class Store {
     if (!draftColumns.some((c) => c.name === 'source_hash')) {
       this.db.exec("ALTER TABLE drafts ADD COLUMN source_hash TEXT NOT NULL DEFAULT ''");
     }
+    if (!draftColumns.some((c) => c.name === 'exported_at')) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN exported_at TEXT NOT NULL DEFAULT ''");
+    }
     const cardColumns = this.db.prepare('PRAGMA table_info(evidence_cards)').all() as Array<{ name: string }>;
     if (!cardColumns.some((c) => c.name === 'page')) {
       this.db.exec('ALTER TABLE evidence_cards ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
@@ -427,6 +450,12 @@ export class Store {
     if (!cardColumns.some((c) => c.name === 'source_heading')) {
       this.db.exec("ALTER TABLE evidence_cards ADD COLUMN source_heading TEXT NOT NULL DEFAULT ''");
     }
+    if (!cardColumns.some((c) => c.name === 'epistemic_status')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN epistemic_status TEXT NOT NULL DEFAULT 'working_hypothesis'");
+    }
+    if (!cardColumns.some((c) => c.name === 'conditions')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN conditions TEXT NOT NULL DEFAULT ''");
+    }
     // SQLite cannot ALTER a CHECK constraint: rebuild once so mcp/web cards can be stored.
     const cardTable = this.db.prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evidence_cards'"
@@ -453,6 +482,8 @@ export class Store {
           source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
           self_reference INTEGER NOT NULL DEFAULT 0,
           source_heading TEXT NOT NULL DEFAULT '',
+          epistemic_status TEXT NOT NULL DEFAULT 'working_hypothesis',
+          conditions TEXT NOT NULL DEFAULT '',
           review_status TEXT NOT NULL DEFAULT 'pending' CHECK(review_status IN ('pending','accepted','superseded','reviewed')),
           decision_id INTEGER,
           suggestion TEXT NOT NULL DEFAULT '',
@@ -463,12 +494,15 @@ export class Store {
         );
         INSERT INTO evidence_cards_v2 (id, draft_id, claim, verdict, source_document_id, source_path,
           source_file_hash, offset_start, offset_end, page, line_start, line_end, quote, confidence,
-          source_kind, self_reference, source_heading, review_status, decision_id, suggestion,
-          suggestion_source, suggestion_target, suggestion_status, created_at)
+          source_kind, self_reference, source_heading, epistemic_status, conditions,
+          review_status, decision_id, suggestion, suggestion_source, suggestion_target,
+          suggestion_status, created_at)
         SELECT id, draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
           offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
-          COALESCE(self_reference, 0), COALESCE(source_heading, ''), review_status, decision_id,
-          suggestion, suggestion_source, suggestion_target, suggestion_status, created_at
+          COALESCE(self_reference, 0), COALESCE(source_heading, ''),
+          COALESCE(epistemic_status, 'working_hypothesis'), COALESCE(conditions, ''),
+          review_status, decision_id, suggestion, suggestion_source, suggestion_target,
+          suggestion_status, created_at
         FROM evidence_cards;
         DROP TABLE evidence_cards;
         ALTER TABLE evidence_cards_v2 RENAME TO evidence_cards;
@@ -718,7 +752,7 @@ export class Store {
   addEvidenceCard(card: Omit<EvidenceCard,
     'id' | 'created_at' | 'line_start' | 'line_end' | 'review_status' | 'decision_id'
     | 'suggestion' | 'suggestion_source' | 'suggestion_target' | 'suggestion_status'
-    | 'self_reference' | 'source_heading'
+    | 'self_reference' | 'source_heading' | 'epistemic_status' | 'conditions'
   > & {
     line_start?: number;
     line_end?: number;
@@ -727,19 +761,23 @@ export class Store {
     suggestion_target?: string;
     self_reference?: boolean;
     source_heading?: string;
+    epistemic_status?: EpistemicStatus;
+    conditions?: string;
   }): EvidenceCard {
     const info = this.db.prepare(`
       INSERT INTO evidence_cards
         (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
          offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
-         self_reference, source_heading, suggestion, suggestion_source, suggestion_target)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         self_reference, source_heading, epistemic_status, conditions,
+         suggestion, suggestion_source, suggestion_target)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       card.draft_id, card.claim, card.verdict, card.source_document_id, card.source_path,
       card.source_file_hash, card.offset_start, card.offset_end, card.page,
       card.line_start ?? 0, card.line_end ?? 0, card.quote,
       card.confidence, card.source_kind,
       card.self_reference ? 1 : 0, card.source_heading ?? '',
+      card.epistemic_status ?? 'working_hypothesis', card.conditions ?? '',
       card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? ''
     );
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(Number(info.lastInsertRowid)) as EvidenceCard;
@@ -753,6 +791,16 @@ export class Store {
     ).run(status, cardId);
     if (!result.changes) return undefined;
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(cardId) as EvidenceCard;
+  }
+
+  /** Update the epistemic status after conflict detection or a human ruling. */
+  setEpistemicStatus(cardId: number, status: EpistemicStatus): EvidenceCard | undefined {
+    if (!['verified_fact', 'working_hypothesis', 'contested', 'rejected'].includes(status)) return undefined;
+    const result = this.db.prepare(
+      'UPDATE evidence_cards SET epistemic_status = ? WHERE id = ?'
+    ).run(status, cardId);
+    if (!result.changes) return undefined;
+    return this.getEvidenceCard(cardId);
   }
 
   getEvidenceCard(id: number): EvidenceCard | undefined {
@@ -853,6 +901,15 @@ export class Store {
     return this.getDraft(id);
   }
 
+  /** Record a successful local export so the project workflow can show its final step. */
+  markDraftExported(id: number): Draft | undefined {
+    const result = this.db.prepare(
+      "UPDATE drafts SET exported_at = datetime('now') WHERE id = ?"
+    ).run(id);
+    if (!result.changes) return undefined;
+    return this.getDraft(id);
+  }
+
   listDrafts(limit = 50): Draft[] {
     return this.db.prepare('SELECT * FROM drafts ORDER BY updated_at DESC LIMIT ?').all(limit) as Draft[];
   }
@@ -863,12 +920,17 @@ export class Store {
     if (!draft) return undefined;
     const library = this.ensureProjectLibrary(id);
     const stats = this.getLibraryStats()[library.id] ?? { documents: 0, passages: 0 };
+    const cards = this.listEvidenceCards(id);
     return {
       ...draft,
       libraryId: library.id,
       libraryName: library.name,
       documentCount: stats.documents,
       passageCount: stats.passages,
+      cardCount: cards.length,
+      verifiedCount: cards.filter((card) => card.epistemic_status === 'verified_fact').length,
+      contentLength: draft.content.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length,
+      exportedAt: draft.exported_at ?? '',
     };
   }
 
@@ -877,12 +939,17 @@ export class Store {
     return this.listDrafts(limit).map((draft) => {
       const library = this.ensureProjectLibrary(draft.id);
       const counter = stats[library.id] ?? { documents: 0, passages: 0 };
+      const cards = this.listEvidenceCards(draft.id);
       return {
         ...draft,
         libraryId: library.id,
         libraryName: library.name,
         documentCount: counter.documents,
         passageCount: counter.passages,
+        cardCount: cards.length,
+        verifiedCount: cards.filter((card) => card.epistemic_status === 'verified_fact').length,
+        contentLength: draft.content.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length,
+        exportedAt: draft.exported_at ?? '',
       };
     });
   }

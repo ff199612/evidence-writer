@@ -1,12 +1,12 @@
 import { z } from 'zod';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { Store } from '../db.js';
 import { sagSearch, checkSagAvailable } from '../sag.js';
 import { extractPdf, checkPdfExtractor } from '../pdf.js';
 import { chunkPdfPages } from '../chunk.js';
 import { fileHash } from '../db.js';
-import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus } from '../db.js';
+import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus, EpistemicStatus } from '../db.js';
 import { EXTERNAL_ID_BASE, SAG_ID_BASE } from '../db.js';
 import { chatJson, checkModelConfig, type ChatResult } from '../model.js';
 import { defaultWebSearchConfig, searchWeb, type WebSearchConfig } from '../web-search.js';
@@ -17,6 +17,8 @@ function webConfig(ctx: ToolContext): WebSearchConfig {
 }
 import {
   validateCitations,
+  claimQuoteRelevance,
+  LOW_RELEVANCE_THRESHOLD,
   validateParagraphs,
   renderDraft,
   detectConflicts,
@@ -226,10 +228,34 @@ const continueWritingSchema = z.object({
 const parseReferencesSchema = z.object({
   text: z.string().min(1).max(200_000).describe('Manuscript text containing a References / Bibliography / Works Cited block'),
   query: z.string().max(200).optional().describe('Optional @-picker filter over key, label, authors, year and raw text'),
+  resolveDoi: z.boolean().default(false)
+    .describe('Opt-in only: resolve DOI metadata via Crossref. Requires web tier enabled; never happens by default.'),
 });
 
 const getUsageSchema = z.object({
   since: z.string().optional().describe('SQLite datetime lower bound; defaults to the current UTC month start'),
+});
+
+const exportVerificationBundleSchema = z.object({
+  passageIds: z.array(z.number().int().positive()).min(1).max(12)
+    .describe('Passage IDs whose original text will be embedded in the bundle'),
+  claim: z.string().max(4000).optional().describe('Claim being verified'),
+  draftId: z.number().int().positive().optional()
+    .describe('Include this draft\'s evidence cards as unverified historical records'),
+});
+
+const importVerificationBundleSchema = z.object({
+  bundle: z.string().min(1).max(2_000_000).describe('JSON string produced by export_verification_bundle'),
+  targetLibraryId: z.number().int().positive().optional()
+    .describe('General library to rebuild source passages in; a dedicated library is created when omitted'),
+  draftId: z.number().int().positive().optional().describe('Attach re-verified cards to this draft'),
+});
+
+const auditLibrarySchema = z.object({
+  libraryId: z.number().int().positive().optional().describe('Limit the passage scan to one library'),
+  draftId: z.number().int().positive().optional().describe('Limit the card scan to one draft'),
+  duplicateThreshold: z.number().min(0.5).max(1).default(0.85)
+    .describe('CJK bigram Jaccard threshold for near-duplicate passages'),
 });
 
 /** Split text at paragraph/sentence boundaries, never in the middle of a short paragraph. */
@@ -567,6 +593,85 @@ function downgradeSelfReference(verdict: Verdict, accepted: ValidatedCitation[],
   };
 }
 
+/** Offline metadata extraction from a bibliography entry; no network involved. */
+function extractReferenceMetadata(raw: string): {
+  doi?: string; journal?: string; volume?: string; issue?: string; pages?: string;
+} {
+  const doi = raw.match(/10\.\d{4,9}\/[^\s;，,）)]+/i)?.[0]?.replace(/[.,;]$/, '');
+  const journal = raw.match(/《([^》]{2,80})》/)?.[1];
+  const volumeIssue = raw.match(/(?:第\s*)?(\d{1,3})\s*卷\s*(?:第\s*)?(\d{1,2})\s*期/)
+    ?? raw.match(/(\d{1,3})\s*[（(]\s*(\d{1,2})\s*[）)]/);
+  const pages = raw.match(/(?:pp?\.?|页码?|：|:)\s*(\d+)\s*[-–—]\s*(\d+)/i)?.[0]
+    ?? raw.match(/\b(\d{2,4})\s*[-–—]\s*(\d{2,4})\b/)?.[0];
+  return {
+    doi,
+    journal,
+    volume: volumeIssue?.[1],
+    issue: volumeIssue?.[2],
+    pages: pages?.replace(/^(?:pp?\.?|页码?|：|:)\s*/i, '').trim(),
+  };
+}
+
+interface CitationMarker {
+  raw: string;
+  key: string;
+  kind: 'numeric' | 'citeKey' | 'authorYear';
+  author?: string;
+  year?: string;
+}
+
+/** Best-effort in-text citation markers; heuristic by design and always surfaced for review. */
+function extractCitationMarkers(body: string): CitationMarker[] {
+  const markers: CitationMarker[] = [];
+  const seen = new Set<string>();
+  const pattern = /\\cite\{([^}]+)\}|\[(R?\d+)\]|[（(]([^（）()"',，]{2,30})\s*[,，]\s*((?:19|20)\d{2}[a-z]?)\s*[）)]/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(body)) !== null) {
+    const marker: CitationMarker = match[1]
+      ? { raw: match[0], key: match[1], kind: 'citeKey' }
+      : match[2]
+        ? { raw: match[0], key: match[2], kind: 'numeric' }
+        : { raw: match[0], key: `${match[3]}-${match[4]}`, kind: 'authorYear', author: match[3].trim(), year: match[4] };
+    if (seen.has(marker.key)) continue;
+    seen.add(marker.key);
+    markers.push(marker);
+  }
+  return markers;
+}
+
+/**
+ * Verdict measures how strongly a passage supports a claim; epistemic status decides
+ * whether the claim may be treated as fact. Model output alone is never a fact.
+ * A verified fact additionally requires an independent, first-hand local passage.
+ */
+export function classifyEpistemicStatus(
+  verdict: Verdict,
+  accepted: ValidatedCitation[],
+  rejected: Array<{ reason: string }>,
+  contested = false
+): EpistemicStatus {
+  if (contested) return 'contested';
+  const independent = accepted.filter((citation) => !citation.pointer.selfReference && !citation.lowRelevance);
+  if (verdict === 'contradict') return 'rejected';
+  if (accepted.length === 0 && rejected.length > 0) return 'rejected';
+  if (verdict === 'support' && independent.length > 0) {
+    return independent.some((citation) => citation.pointer.sourceKind === 'local')
+      ? 'verified_fact'
+      : 'working_hypothesis';
+  }
+  return 'working_hypothesis';
+}
+
+/** Applicability boundary / open evidence needs, drawn from the model plus deterministic rules. */
+function extractConditions(raw: unknown, verdict: Verdict, selfReference: boolean): string {
+  const parts: string[] = [];
+  if (typeof raw === 'string' && raw.trim()) parts.push(raw.trim().slice(0, 300));
+  if (verdict === 'qualify') parts.push('证据仅部分支持，适用边界需人工确认');
+  if (verdict === 'unclear') parts.push('证据不足，暂不得作为结论引用');
+  if (selfReference) parts.push('需补充独立于本稿件的外部证据');
+  return parts.join('；').slice(0, 500);
+}
+
 function evidenceBlock(pointers: EvidencePointer[]): string {
   return pointers.map((p, i) => {
     const page = p.page > 1 ? `, page ${p.page}` : '';
@@ -632,7 +737,15 @@ function recordModelUsage(ctx: ToolContext, tool: string, result: ChatResult, dr
 function cardsFromCitations(
   citations: ValidatedCitation[],
   ctx: ToolContext,
-  options: { claim: string; verdict: 'support' | 'qualify'; draftId?: number; confidence?: number; modelSuggestion?: unknown }
+  options: {
+    claim: string;
+    verdict: 'support' | 'qualify';
+    draftId?: number;
+    confidence?: number;
+    modelSuggestion?: unknown;
+    conditions?: string;
+    rejected?: Array<{ reason: string }>;
+  }
 ): Array<Record<string, unknown>> {
   return citations.map((citation) => {
     const suggestion = buildCardSuggestion({
@@ -656,6 +769,10 @@ function cardsFromCitations(
       source_kind: citation.pointer.sourceKind,
       self_reference: citation.pointer.selfReference,
       source_heading: citation.pointer.heading,
+      epistemic_status: classifyEpistemicStatus(
+        options.verdict, [citation], options.rejected ?? []
+      ),
+      conditions: options.conditions ?? '',
       line_start: citation.pointer.lineStart,
       line_end: citation.pointer.lineEnd,
       suggestion: suggestion.text,
@@ -681,6 +798,8 @@ function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unk
     sourceKind: card.source_kind,
     selfReference: Boolean(card.self_reference),
     sourceHeading: card.source_heading,
+    epistemicStatus: card.epistemic_status,
+    conditions: card.conditions,
     tier: card.source_kind === 'web' ? 'web'
       : card.source_kind === 'mcp' ? 'mcp'
         : card.source_kind === 'sag' ? 'sag' : undefined,
@@ -702,9 +821,10 @@ function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unk
 
 const VERIFY_SYSTEM = `You are a strict evidence verifier. Judge the claim ONLY against the numbered evidence passages supplied by the user.
 Return STRICT JSON only, no markdown fences, with this shape:
-{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"one short Chinese rewrite of the claim (<=120 chars)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
+{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"one short Chinese rewrite of the claim (<=120 chars)","conditions":"applicability boundary and/or evidence still needed (<=120 chars, empty if none)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
 Rules:
 - suggestion must be a concrete but cautious rewrite grounded ONLY in the supplied passages; no new facts, numbers, URLs or citation markers. It is a draft for human review, not a verified claim.
+- conditions must state when the claim does NOT hold or what extra evidence is still required; never invent facts.
 - If the claim is fully supported, the suggestion may say to keep the wording and add the source pointer.
 - passageId MUST be one of the IDs listed in the evidence block. Never invent or guess an ID.
 - quote MUST be copied verbatim from that passage. Do not paraphrase.
@@ -1122,6 +1242,7 @@ export const tools: ToolDefinition[] = [
         reason?: string;
         confidence?: number;
         suggestion?: unknown;
+        conditions?: unknown;
         evidence?: unknown;
       }>(ctx.config, [
         { role: 'system', content: VERIFY_SYSTEM },
@@ -1136,6 +1257,8 @@ export const tools: ToolDefinition[] = [
       const rawReason = typeof data.reason === 'string' ? data.reason : '';
       const graded = downgradeSelfReference(verdict, validation.accepted, rawReason);
       verdict = graded.verdict;
+      const epistemicStatus = classifyEpistemicStatus(verdict, validation.accepted, validation.rejected);
+      const conditions = extractConditions(data.conditions, verdict, graded.selfReference);
 
       const confidence = typeof data.confidence === 'number'
         ? Math.max(0, Math.min(1, data.confidence))
@@ -1162,6 +1285,8 @@ export const tools: ToolDefinition[] = [
           source_kind: citation.pointer.sourceKind,
           self_reference: citation.pointer.selfReference,
           source_heading: citation.pointer.heading,
+          epistemic_status: epistemicStatus,
+          conditions,
           line_start: citation.pointer.lineStart,
           line_end: citation.pointer.lineEnd,
           suggestion: suggestion.text,
@@ -1175,6 +1300,8 @@ export const tools: ToolDefinition[] = [
         ok: true,
         claim: parsed.claim,
         verdict,
+        epistemicStatus,
+        conditions,
         reason: graded.reason,
         selfReference: graded.selfReference,
         confidence,
@@ -1381,6 +1508,7 @@ export const tools: ToolDefinition[] = [
             reason?: string;
             confidence?: number;
             suggestion?: unknown;
+            conditions?: unknown;
             evidence?: unknown;
           }>(ctx.config, [
             { role: 'system', content: VERIFY_SYSTEM },
@@ -1397,6 +1525,8 @@ export const tools: ToolDefinition[] = [
             verdict, validation.accepted, typeof data.reason === 'string' ? data.reason : ''
           );
           verdict = graded.verdict;
+          const epistemicStatus = classifyEpistemicStatus(verdict, validation.accepted, validation.rejected);
+          const conditions = extractConditions(data.conditions, verdict, graded.selfReference);
           const confidence = typeof data.confidence === 'number' ? Math.max(0, Math.min(1, data.confidence)) : 0;
           const suggestion = buildCardSuggestion({
             claim: text,
@@ -1419,6 +1549,8 @@ export const tools: ToolDefinition[] = [
               source_kind: citation.pointer.sourceKind,
               self_reference: citation.pointer.selfReference,
               source_heading: citation.pointer.heading,
+              epistemic_status: epistemicStatus,
+              conditions,
               line_start: citation.pointer.lineStart,
               line_end: citation.pointer.lineEnd,
               quote: citation.quote,
@@ -1436,6 +1568,8 @@ export const tools: ToolDefinition[] = [
             index: index + 1,
             text,
             verdict,
+            epistemicStatus,
+            conditions,
             reason,
             selfReference: graded.selfReference,
             confidence,
@@ -1463,13 +1597,18 @@ export const tools: ToolDefinition[] = [
       }
 
       const allCards = results.flatMap((r) => (r.evidenceCards ?? []) as Array<Parameters<typeof detectConflicts>[0][number]>);
+      const conflicts = detectConflicts(allCards);
+      // Disagreeing evidence makes the claim contested until a human rules on it.
+      for (const group of conflicts) {
+        for (const card of group.cards) ctx.store.setEpistemicStatus(card.id, 'contested');
+      }
       const value = {
         ok: true,
         total: paragraphs.length,
         distribution,
         paragraphs: results,
         problemParagraphs: problems,
-        conflicts: detectConflicts(allCards),
+        conflicts,
         model: lastModel,
         cache: { hit: false },
       };
@@ -1498,6 +1637,9 @@ export const tools: ToolDefinition[] = [
       const decisions = ctx.store.listConflictDecisions(parsed.draftId);
       const resolvedKeys = parsed.includeResolved ? undefined : new Set(decisions.map((d) => d.claim_key));
       const conflicts = detectConflicts(cards, resolvedKeys);
+      for (const group of conflicts) {
+        for (const card of group.cards) ctx.store.setEpistemicStatus(card.id, 'contested');
+      }
       return {
         ok: true,
         scanned: cards.length,
@@ -1537,6 +1679,14 @@ export const tools: ToolDefinition[] = [
         statuses[card.id] = target
           ? (card.verdict === target ? 'accepted' : 'superseded')
           : 'reviewed';
+      }
+      if (target) {
+        for (const card of group.cards) {
+          const next: EpistemicStatus = statuses[card.id] === 'accepted' && card.verdict === 'support'
+            ? 'verified_fact'
+            : 'working_hypothesis';
+          ctx.store.setEpistemicStatus(card.id, next);
+        }
       }
       const decision = ctx.store.resolveConflict({
         draftId: parsed.draftId,
@@ -1901,17 +2051,106 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'parse_references',
-    description: 'Parse the first References / Bibliography / Works Cited block into structured entries for a references sidebar.',
+    description: 'Parse the References block into structured entries with DOI/journal/volume metadata, and check in-text citation markers against the bibliography. DOI resolution is opt-in and sends only the DOI, never manuscript text.',
     schema: parseReferencesSchema,
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const parsed = parseReferencesSchema.parse(args);
       const all = parseBibliography(parsed.text);
       const query = parsed.query?.trim().toLowerCase();
+      const enriched = all.map((entry) => ({
+        ...entry,
+        metadata: extractReferenceMetadata(entry.raw),
+      }));
       const entries = query
-        ? all.filter((entry) => [entry.key, entry.label, entry.authors, entry.year, entry.raw]
+        ? enriched.filter((entry) => [entry.key, entry.label, entry.authors, entry.year, entry.raw]
             .some((value) => value?.toLowerCase().includes(query)))
-        : all;
-      return { ok: true, count: entries.length, total: all.length, entries };
+        : enriched;
+
+      const lines = parsed.text.split(/\r?\n/);
+      const headingIndex = lines.findIndex((line) =>
+        /^(?:references|bibliography|works cited|参考文献|引用文献)\s*[:：]?\s*$/i.test(line.trim()));
+      const body = headingIndex >= 0 ? lines.slice(0, headingIndex).join('\n') : '';
+      const markers = body ? extractCitationMarkers(body) : [];
+      const known = new Set(all.flatMap((entry) => [entry.key.toLowerCase(), entry.label.toLowerCase()]));
+      const cited = new Set<string>();
+      const inconsistencies: Array<Record<string, unknown>> = [];
+      for (const marker of markers) {
+        if (marker.kind === 'authorYear') {
+          const matched = all.some((entry) =>
+            entry.year === marker.year && Boolean(entry.authors?.includes(marker.author ?? '')));
+          if (!matched) {
+            inconsistencies.push({
+              marker: marker.raw,
+              reason: `正文引用「${marker.author}，${marker.year}」未在参考文献表中找到同作者同年份条目`,
+              suggestion: '补齐参考文献条目或修正正文中的作者/年份',
+            });
+          } else cited.add(marker.key);
+          continue;
+        }
+        if (known.has(marker.key.toLowerCase())) cited.add(marker.key.toLowerCase());
+        else inconsistencies.push({
+          marker: marker.raw,
+          reason: `正文引用 ${marker.raw} 在参考文献表中没有对应编号`,
+          suggestion: '核对编号，或在参考文献表中补入该条目',
+        });
+      }
+      const bibliographyOnly = all
+        .filter((entry) => !cited.has(entry.key.toLowerCase()) && !cited.has(entry.label.toLowerCase()))
+        .map((entry) => ({ key: entry.key, label: entry.label, raw: entry.raw.slice(0, 160) }));
+
+      let doiResolution: Record<string, unknown> | null = null;
+      if (parsed.resolveDoi) {
+        if (!webConfig(ctx).enabled) {
+          doiResolution = { enabled: false, reason: '联网核查未启用；DOI 元数据未解析，正文未外发' };
+        } else {
+          const resolved: Array<Record<string, unknown>> = [];
+          for (const entry of all) {
+            const doi = extractReferenceMetadata(entry.raw).doi;
+            if (!doi) continue;
+            try {
+              const response = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
+                headers: { 'User-Agent': 'evidence-writer/0.1 (local-first; DOI only)' },
+                signal: AbortSignal.timeout(8000),
+              });
+              if (!response.ok) continue;
+              const payload = await response.json() as {
+                message?: { title?: string[]; publisher?: string; published?: { 'date-parts'?: number[][] } };
+              };
+              resolved.push({
+                key: entry.key,
+                doi,
+                title: payload.message?.title?.[0] ?? '',
+                publisher: payload.message?.publisher ?? '',
+                year: payload.message?.published?.['date-parts']?.[0]?.[0] ?? null,
+              });
+            } catch {
+              // Metadata enrichment is best-effort and must never break parsing.
+            }
+          }
+          doiResolution = {
+            enabled: true,
+            resolved,
+            note: '仅向 Crossref 发送 DOI 标识符，不发送正文或引文内容',
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        count: entries.length,
+        total: all.length,
+        entries,
+        citationCheck: {
+          available: Boolean(body),
+          markers,
+          inconsistencies,
+          bibliographyOnly,
+          note: body
+            ? '启发式检查，结果需人工复核；编号不匹配不等于引用错误。'
+            : '未找到明确的参考文献标题，无法区分正文与文献表，跳过一致性检查。',
+        },
+        doiResolution,
+      };
     },
   },
   {
@@ -1935,6 +2174,268 @@ export const tools: ToolDefinition[] = [
           remaining: quota > 0 ? Math.max(0, quota - summary.totalTokens) : null,
         },
         summary,
+      };
+    },
+  },
+  {
+    name: 'audit_library',
+    description: 'Read-only health check: near-duplicate passages, self-referential evidence, low-relevance quotes, stale and unsourced cards. Never mutates data; cleanup requires separate explicit actions.',
+    schema: auditLibrarySchema,
+    handler: async (args, ctx) => {
+      const parsed = auditLibrarySchema.parse(args);
+      const rows = ctx.store.db.prepare(`
+        SELECT p.id, p.document_id AS documentId, p.text, p.heading, d.library_id AS libraryId,
+               d.path AS documentPath
+        FROM passages p JOIN documents d ON d.id = p.document_id
+        ${parsed.libraryId ? 'WHERE d.library_id = ?' : ''}
+        ORDER BY p.id LIMIT 500
+      `).all(...(parsed.libraryId ? [parsed.libraryId] : [])) as Array<{
+        id: number; documentId: number; text: string; heading: string; libraryId: number; documentPath: string;
+      }>;
+      const grams = rows.map((row) => {
+        const cleaned = row.text.toLowerCase().replace(/[\s\u3000]+/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+        const set = new Set<string>();
+        for (let i = 0; i + 1 < cleaned.length; i += 1) set.add(cleaned.slice(i, i + 2));
+        return set;
+      });
+      const duplicates: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < rows.length; i += 1) {
+        for (let j = i + 1; j < rows.length; j += 1) {
+          const a = grams[i];
+          const b = grams[j];
+          if (a.size === 0 || b.size === 0) continue;
+          let shared = 0;
+          for (const gram of a) if (b.has(gram)) shared += 1;
+          const similarity = shared / (a.size + b.size - shared);
+          if (similarity >= parsed.duplicateThreshold) {
+            duplicates.push({
+              passageA: rows[i].id,
+              passageB: rows[j].id,
+              similarity: Number(similarity.toFixed(3)),
+              previewA: rows[i].text.slice(0, 80),
+              previewB: rows[j].text.slice(0, 80),
+              suggestion: '两段高度重合，建议人工确认后合并为一个来源指针',
+            });
+          }
+        }
+      }
+
+      const cards = ctx.store.listEvidenceCardsWithStatus(parsed.draftId);
+      const selfRefs = cards.filter((card) => Boolean(card.self_reference));
+      const lowRelevance = cards
+        .map((card) => ({ card, relevance: claimQuoteRelevance(card.claim, card.quote) }))
+        .filter((entry) => typeof entry.relevance === 'number' && entry.relevance < LOW_RELEVANCE_THRESHOLD)
+        .map((entry) => ({
+          cardId: entry.card.id,
+          claim: entry.card.claim,
+          quote: entry.card.quote,
+          relevance: Number(entry.relevance!.toFixed(3)),
+          suggestion: '引文与论断的字面关联很弱，建议重新定位逐字引文',
+        }));
+      const stale = cards.filter((card) => card.stale).map((card) => ({
+        cardId: card.id, reason: card.staleReason, claim: card.claim,
+        suggestion: '来源已变更或消失，需重新导入并核验',
+      }));
+      const unsourced = cards
+        .filter((card) => card.source_kind === 'local' && (!card.source_document_id || !existsSync(card.source_path)))
+        .map((card) => ({
+          cardId: card.id, claim: card.claim, path: card.source_path,
+          suggestion: '卡片没有可回验的本地来源文档，不得作为结论依据',
+        }));
+
+      return {
+        ok: true,
+        readonly: true,
+        scope: {
+          libraryId: parsed.libraryId ?? null,
+          draftId: parsed.draftId ?? null,
+          passagesScanned: rows.length,
+          cardsScanned: cards.length,
+          duplicateThreshold: parsed.duplicateThreshold,
+        },
+        issues: {
+          duplicates,
+          selfReference: {
+            count: selfRefs.length,
+            ratio: cards.length ? Number((selfRefs.length / cards.length).toFixed(3)) : 0,
+            cardIds: selfRefs.map((card) => card.id),
+            suggestion: '同源自证不能独立佐证论断，建议补充外部证据',
+          },
+          lowRelevance,
+          stale,
+          unsourced,
+        },
+        issueCount: duplicates.length + lowRelevance.length + stale.length + unsourced.length
+          + (selfRefs.length > 0 ? 1 : 0),
+        note: '本报告只读；任何合并、删除或重验都需要另行显式确认。',
+      };
+    },
+  },
+  {
+    name: 'export_verification_bundle',
+    description: 'Export a replayable verification bundle: original passage text plus historical card records. Bundle verdicts are never trusted on import; only the embedded source text is.',
+    schema: exportVerificationBundleSchema,
+    handler: async (args, ctx) => {
+      const parsed = exportVerificationBundleSchema.parse(args);
+      const pointers = ctx.store.getEvidencePointers(parsed.passageIds);
+      if (pointers.length === 0) return { ok: false, error: 'No passages found for the supplied IDs' };
+      const cards = parsed.draftId ? ctx.store.listEvidenceCards(parsed.draftId) : [];
+      const bundle = {
+        format: 'evidence-writer/verification-bundle',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        claim: parsed.claim ?? '',
+        evidence: pointers.map((p) => ({
+          passageId: p.passageId,
+          path: p.path,
+          fileHash: p.fileHash,
+          title: p.title,
+          heading: p.heading,
+          page: p.page,
+          offsetStart: p.offsetStart,
+          offsetEnd: p.offsetEnd,
+          lineStart: p.lineStart,
+          lineEnd: p.lineEnd,
+          sourceKind: p.sourceKind,
+          text: p.text,
+        })),
+        historicalCards: cards.map((c) => {
+          const pointer = pointers.find((p) => p.path === c.source_path && p.offsetStart === c.offset_start);
+          return {
+            passageId: pointer?.passageId ?? null,
+            claim: c.claim,
+            quote: c.quote,
+            verdict: c.verdict,
+            epistemicStatus: c.epistemic_status,
+            conditions: c.conditions,
+            reviewStatus: c.review_status,
+          };
+        }),
+        trusted: { verdict: false, epistemicStatus: false, sourceText: true },
+        note: '导入时只重建 evidence 中的原文 passage；所有结论按引文与原文重新回验，不采信包内 verdict。',
+      };
+      return {
+        ok: true,
+        bundle,
+        json: JSON.stringify(bundle),
+        passageCount: pointers.length,
+        cardCount: cards.length,
+      };
+    },
+  },
+  {
+    name: 'import_verification_bundle',
+    description: 'Replay a verification bundle locally. Source passages are rebuilt in a local library; every card is re-validated against that text instead of trusting the bundle verdict.',
+    schema: importVerificationBundleSchema,
+    handler: async (args, ctx) => {
+      const parsed = importVerificationBundleSchema.parse(args);
+      let bundle: Record<string, unknown>;
+      try {
+        bundle = JSON.parse(parsed.bundle) as Record<string, unknown>;
+      } catch {
+        return { ok: false, error: '核验包不是合法 JSON' };
+      }
+      if (bundle.format !== 'evidence-writer/verification-bundle' || bundle.version !== 1) {
+        return { ok: false, error: '不支持的核验包格式或版本' };
+      }
+      const evidence = Array.isArray(bundle.evidence)
+        ? bundle.evidence as Array<Record<string, unknown>>
+        : [];
+      if (evidence.length === 0) return { ok: false, error: '核验包没有可重建的原文片段' };
+
+      let libraryId = parsed.targetLibraryId;
+      if (!libraryId || !ctx.store.getLibrary(libraryId)) {
+        const existing = ctx.store.listLibraries('general').find((lib) => lib.name === '核验包导入');
+        libraryId = (existing ?? ctx.store.createLibrary('核验包导入')).id;
+      }
+      const stamp = String(bundle.exportedAt ?? Date.now()).replace(/[^\w-]/g, '_');
+      const idMap = new Map<number, number>();
+      for (const item of evidence) {
+        const text = typeof item.text === 'string' ? item.text : '';
+        if (!text.trim()) continue;
+        const originalId = Number(item.passageId);
+        const path = `bundle://${stamp}/${originalId}.txt`;
+        const doc = ctx.store.upsertDocument(libraryId, path, String(item.title ?? '核验包证据'), text);
+        ctx.store.insertPassages(doc.id, [{
+          chunk_index: 0,
+          offset_start: Number(item.offsetStart) || 0,
+          offset_end: Number(item.offsetEnd) || text.length,
+          text,
+          heading: String(item.heading ?? ''),
+          page: Number(item.page) || 1,
+        }]);
+        const rows = ctx.store.db.prepare(
+          'SELECT id FROM passages WHERE document_id = ? ORDER BY id'
+        ).all(doc.id) as Array<{ id: number }>;
+        const newest = rows[rows.length - 1];
+        if (newest) idMap.set(originalId, newest.id);
+      }
+      if (idMap.size === 0) return { ok: false, error: '核验包中的原文片段为空' };
+
+      const pointers = ctx.store.getEvidencePointers([...idMap.values()]);
+      const claimFallback = typeof bundle.claim === 'string' ? bundle.claim : '';
+      const historical = Array.isArray(bundle.historicalCards)
+        ? bundle.historicalCards as Array<Record<string, unknown>>
+        : [];
+      const results: Array<Record<string, unknown>> = [];
+      const cards: Array<Record<string, unknown>> = [];
+      for (const item of historical) {
+        const claim = String(item.claim ?? claimFallback).slice(0, 500);
+        const quote = String(item.quote ?? '');
+        const newId = idMap.get(Number(item.passageId));
+        const validation = newId
+          ? validateCitations([{ passageId: newId, quote }], pointers, claim || undefined)
+          : { accepted: [], rejected: [{ passageId: item.passageId, quote, reason: '原文片段未随包提供' }] };
+        // Mechanical replay: a quote matching the rebuilt source is support; the model is not consulted.
+        const verdict: Verdict = validation.accepted.length > 0 ? 'support' : 'unclear';
+        const status = classifyEpistemicStatus(verdict, validation.accepted, validation.rejected);
+        const conditions = validation.accepted.length === 0
+          ? '核验包引文与原文不匹配，需人工复核'
+          : '由核验包原文机械回验，未经过模型语义判断，需人工复核';
+        const first = validation.accepted[0];
+        const card = ctx.store.addEvidenceCard({
+          draft_id: parsed.draftId ?? null,
+          claim: claim || '（未提供论断）',
+          verdict,
+          source_document_id: first?.pointer.documentId ?? null,
+          source_path: first?.pointer.path ?? 'bundle://missing',
+          source_file_hash: first?.pointer.fileHash ?? '',
+          offset_start: first?.pointer.offsetStart ?? 0,
+          offset_end: first?.pointer.offsetEnd ?? 0,
+          page: first?.pointer.page ?? 1,
+          quote: first?.quote ?? quote,
+          confidence: first ? 1 : 0,
+          source_kind: 'local',
+          line_start: first?.pointer.lineStart ?? 0,
+          line_end: first?.pointer.lineEnd ?? 0,
+          suggestion: '',
+          suggestion_source: '',
+          suggestion_target: '',
+          epistemic_status: status,
+          conditions,
+        });
+        cards.push(publicCard(card, Boolean(first?.quoteExact)));
+        results.push({
+          claim,
+          quote,
+          originalVerdict: item.verdict ?? null,
+          originalStatus: item.epistemicStatus ?? null,
+          reVerifiedVerdict: verdict,
+          reVerifiedStatus: status,
+          changed: item.verdict !== verdict || item.epistemicStatus !== status,
+          conditions,
+          rejected: validation.rejected,
+        });
+      }
+      return {
+        ok: true,
+        libraryId,
+        rebuiltPassages: idMap.size,
+        replayed: results.length,
+        changed: results.filter((item) => item.changed).length,
+        results,
+        cards,
+        note: '核验包内的 verdict 与结论状态均不采信；此处为基于原文的机械回验结果。',
       };
     },
   },

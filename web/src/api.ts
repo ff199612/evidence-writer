@@ -92,6 +92,8 @@ export interface EvidenceCardView {
   sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
   selfReference?: boolean;
   sourceHeading?: string;
+  epistemicStatus?: 'verified_fact' | 'working_hypothesis' | 'contested' | 'rejected';
+  conditions?: string;
   tier?: TierKey;
   url?: string;
   libraryId?: number | null;
@@ -186,6 +188,10 @@ export interface ProjectView extends Draft {
   libraryName: string;
   documentCount: number;
   passageCount: number;
+  cardCount: number;
+  verifiedCount: number;
+  contentLength: number;
+  exportedAt: string;
 }
 
 export interface Status {

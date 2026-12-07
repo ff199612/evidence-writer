@@ -21,6 +21,14 @@ const verdictMeta: Record<Verdict, { label: string; icon: string; cls: string }>
   unclear: { label: 'Unclear', icon: '?', cls: 'unclear' },
 };
 
+/** Verdict says how evidence bears on the claim; status says whether the claim is safe to use. */
+const epistemicMeta: Record<NonNullable<EvidenceCardView['epistemicStatus']>, { label: string; cls: string }> = {
+  verified_fact: { label: '可采信事实', cls: 'fact' },
+  working_hypothesis: { label: '研究假设', cls: 'hypothesis' },
+  contested: { label: '证据冲突', cls: 'contested' },
+  rejected: { label: '已驳回', cls: 'rejected' },
+};
+
 export function LibraryPanel({
   libraries, mcpSources, activeLibraryId, projectLibraryId,
   onSelect, query, onQuery, onSearch, tiered,
@@ -311,7 +319,7 @@ export function ParagraphInspectPanel({
 
 export function EvidencePanel({
   cards, onOpenSource, summary, filter, onFilter, conflicts, onConflictClick,
-  onAdoptSuggestion, onDismissSuggestion,
+  onAdoptSuggestion, onDismissSuggestion, onExportBundle, onImportBundle,
 }: {
   cards: EvidenceCardView[];
   onOpenSource: (card: EvidenceCardView) => void;
@@ -322,6 +330,8 @@ export function EvidencePanel({
   onConflictClick: () => void;
   onAdoptSuggestion: (card: EvidenceCardView) => void;
   onDismissSuggestion: (card: EvidenceCardView) => void;
+  onExportBundle: () => void;
+  onImportBundle: (file: File) => void;
 }) {
   const visible = filter === 'all' ? cards : cards.filter((card) => card.verdict === filter);
   const staleCount = cards.filter((card) => card.stale).length;
@@ -331,6 +341,23 @@ export function EvidencePanel({
       <div className="panel-head">
         <span className="eyebrow">EVIDENCE CARDS</span>
         <h2>证据卡片 <span className="head-count">{cards.length}</span></h2>
+      </div>
+
+      <div className="bundle-actions">
+        <button type="button" className="action-btn small subtle" onClick={onExportBundle} disabled={cards.length === 0}>
+          导出核验包
+        </button>
+        <label className="action-btn small subtle bundle-import">
+          导入核验包
+          <input
+            type="file" accept="application/json,.json" hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) onImportBundle(file);
+              event.target.value = '';
+            }}
+          />
+        </label>
       </div>
 
       {conflicts.length > 0 && (
@@ -386,6 +413,11 @@ export function EvidencePanel({
                   {card.tier === 'project' ? '项目库' : card.tier === 'general' ? '通用库' : card.tier === 'mcp' ? '外部 MCP' : card.tier === 'web' ? '联网核查' : 'SAG'}
                 </span>
                 <span className="confidence">{card.stale ? '失效' : `${Math.round(card.confidence * 100)}%`}</span>
+                {card.epistemicStatus && (
+                  <span className={`epistemic-pill ${epistemicMeta[card.epistemicStatus].cls}`}>
+                    {epistemicMeta[card.epistemicStatus].label}
+                  </span>
+                )}
                 {card.reviewStatus && card.reviewStatus !== 'pending' && (
                   <span className={`review-pill ${card.reviewStatus}`}>
                     {card.reviewStatus === 'accepted' ? '已采纳' : card.reviewStatus === 'superseded' ? '已排除' : '已复核'}
@@ -398,6 +430,7 @@ export function EvidencePanel({
               <h3>{card.claim}</h3>
               <blockquote>“{card.quote}”</blockquote>
               {card.sourceHeading && <p className="card-heading">章节：{card.sourceHeading}</p>}
+              {card.conditions && <p className="card-conditions">适用条件：{card.conditions}</p>}
               {card.suggestion && card.suggestionStatus !== 'dismissed' && (
                 <div className={`card-suggestion ${card.suggestionStatus === 'accepted' ? 'accepted' : ''}`}>
                   <span className="eyebrow">
@@ -412,10 +445,12 @@ export function EvidencePanel({
                         <button
                           type="button"
                           className="action-btn small adopt-btn"
-                          title="仅替换正文中对应的论断文字，保留引文标记"
+                          title={card.epistemicStatus === 'verified_fact'
+                            ? '仅替换正文中对应的论断文字，保留引文标记'
+                            : '该论断尚未被独立证据证实，仅作为候选插入正文，须人工复核'}
                           onClick={() => onAdoptSuggestion(card)}
                         >
-                          一键采纳
+                          {card.epistemicStatus === 'verified_fact' ? '一键采纳' : '作为候选插入'}
                         </button>
                         <button type="button" className="action-btn small subtle" onClick={() => onDismissSuggestion(card)}>
                           忽略

@@ -1,6 +1,31 @@
 import { useMemo, useState } from 'react';
 import type { Draft, LibraryView, McpSourceView, SearchHit } from './api';
+import { post } from './api';
 import SourcesPanel from './SourcesPanel';
+
+interface AuditIssue {
+  cardId?: number;
+  passageA?: number;
+  passageB?: number;
+  similarity?: number;
+  reason?: string;
+  claim?: string;
+  suggestion: string;
+}
+interface AuditReport {
+  ok: boolean;
+  readonly: boolean;
+  issueCount: number;
+  scope: { passagesScanned: number; cardsScanned: number };
+  issues: {
+    duplicates: AuditIssue[];
+    selfReference: { count: number; ratio: number; cardIds: number[]; suggestion: string };
+    lowRelevance: AuditIssue[];
+    stale: AuditIssue[];
+    unsourced: AuditIssue[];
+  };
+  note: string;
+}
 
 type ManagerTab = 'project' | 'general' | 'mcp';
 
@@ -46,6 +71,7 @@ export default function LibraryManager({
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [busy, setBusy] = useState(false);
+  const [audit, setAudit] = useState<AuditReport | null>(null);
 
   const counts = useMemo(() => ({
     project: libraries.filter((lib) => lib.scope === 'project').length,
@@ -96,6 +122,25 @@ export default function LibraryManager({
     await run(async () => { await onDeleteLibrary(lib.id); });
   };
 
+  const runAudit = async () => {
+    setBusy(true);
+    try {
+      const report = await post<AuditReport>('/api/library/audit', {
+        libraryId: tab === 'mcp' ? undefined : activeLibraryId ?? undefined,
+      });
+      setAudit(report);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const auditGroups = audit ? [
+    { label: '高度重合片段', items: audit.issues.duplicates },
+    { label: '低相关引文', items: audit.issues.lowRelevance },
+    { label: '引用失效', items: audit.issues.stale },
+    { label: '无本地来源', items: audit.issues.unsourced },
+  ] : [];
+
   const activeTab = tabMeta.find((item) => item.key === tab)!;
 
   return (
@@ -106,7 +151,12 @@ export default function LibraryManager({
           <h2>证据库管理</h2>
           <p>统一管理项目级、通用级与外部 MCP 知识源；写作台只保留召回与勾选，不再承担库管理。</p>
         </div>
-        <button type="button" className="action-btn" onClick={onBack}>← 返回写作台</button>
+        <div className="manager-hero-actions">
+          <button type="button" className="action-btn small" disabled={busy} onClick={() => void runAudit()}>
+            健康检查
+          </button>
+          <button type="button" className="action-btn" onClick={onBack}>← 返回写作台</button>
+        </div>
       </div>
 
       <div className="manager-stats">
@@ -155,6 +205,35 @@ export default function LibraryManager({
         <span className={`pill tier-${tab}`}>{activeTab.eyebrow}</span>
         <span>{activeTab.hint}</span>
       </div>
+
+      {audit && (
+        <section className="audit-report">
+          <header>
+            <span className="eyebrow">READ-ONLY HEALTH CHECK</span>
+            <strong>健康检查：{audit.issueCount} 项待处理</strong>
+            <small>扫描 {audit.scope.passagesScanned} 个片段 / {audit.scope.cardsScanned} 张卡片 · {audit.note}</small>
+            <button type="button" className="action-btn small subtle" onClick={() => setAudit(null)}>关闭</button>
+          </header>
+          <div className="audit-groups">
+            {auditGroups.map((group) => (
+              <div key={group.label} className="audit-group">
+                <strong>{group.label} · {group.items.length}</strong>
+                {group.items.length === 0 ? <span className="audit-clean">无</span> : group.items.slice(0, 5).map((item, index) => (
+                  <p key={`${group.label}-${item.cardId ?? item.passageA ?? index}`}>
+                    {item.claim || item.reason || `片段 #${item.passageA} ↔ #${item.passageB}`}
+                    {typeof item.similarity === 'number' ? `（相似度 ${item.similarity}）` : ''}
+                    <small>{item.suggestion}</small>
+                  </p>
+                ))}
+              </div>
+            ))}
+            <div className="audit-group">
+              <strong>同源自证 · {audit.issues.selfReference.count}</strong>
+              <p>占比 {Math.round(audit.issues.selfReference.ratio * 100)}%<small>{audit.issues.selfReference.suggestion}</small></p>
+            </div>
+          </div>
+        </section>
+      )}
 
       {tab === 'mcp' ? (
         <SourcesPanel

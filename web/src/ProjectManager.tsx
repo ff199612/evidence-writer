@@ -13,6 +13,38 @@ interface ProjectManagerProps {
   onChanged: () => void | Promise<unknown>;
 }
 
+/** Six-stage workflow derived from local data; each step jumps to the relevant surface. */
+function workflowSteps(
+  project: ProjectView,
+  openWriter: () => void,
+  openEvidence: () => void,
+  addReference: () => void,
+): Array<{ key: string; label: string; done: boolean; hint: string; onClick: () => void }> {
+  return [
+    { key: 'topic', label: '选题', done: Boolean(project.title?.trim()), hint: project.title, onClick: openWriter },
+    {
+      key: 'retrieve', label: '检索', done: project.passageCount > 0,
+      hint: `${project.passageCount} 个可回验片段`, onClick: addReference,
+    },
+    {
+      key: 'claim', label: '论断', done: project.cardCount > 0,
+      hint: `${project.cardCount} 张证据卡片`, onClick: openWriter,
+    },
+    {
+      key: 'verify', label: '核验', done: project.verifiedCount > 0,
+      hint: `${project.verifiedCount} 条可采信事实`, onClick: openWriter,
+    },
+    {
+      key: 'write', label: '写作', done: project.contentLength >= 80,
+      hint: `${project.contentLength} 字正文`, onClick: openWriter,
+    },
+    {
+      key: 'export', label: '导出', done: Boolean(project.exportedAt),
+      hint: project.exportedAt ? `导出于 ${whenLabel(project.exportedAt)}` : '尚未导出 DOCX', onClick: openWriter,
+    },
+  ];
+}
+
 function whenLabel(value: string): string {
   const time = new Date(value.replace(' ', 'T'));
   return Number.isNaN(time.getTime()) ? value : time.toLocaleString('zh-CN', {
@@ -210,6 +242,28 @@ export default function ProjectManager({
                   <span>{project.documentCount} 份参考文件</span>
                   <span>{project.passageCount} 个片段</span>
                   <span>更新于 {whenLabel(project.updated_at)}</span>
+                </div>
+
+                <div className="workflow-steps" role="list" aria-label="项目工作流">
+                  {workflowSteps(
+                    project,
+                    () => void onOpenProject(project.id),
+                    () => onOpenEvidence(project.libraryId),
+                    () => onAddReference(project.libraryId),
+                  ).map((step, index) => (
+                    <button
+                      key={step.key}
+                      type="button"
+                      role="listitem"
+                      className={`workflow-step ${step.done ? 'done' : ''}`}
+                      onClick={step.onClick}
+                      title={`${step.label}：${step.hint}`}
+                    >
+                      <span className="step-index">{step.done ? '✓' : index + 1}</span>
+                      <span className="step-label">{step.label}</span>
+                      <small>{step.hint}</small>
+                    </button>
+                  ))}
                 </div>
 
                 <div className="project-actions">

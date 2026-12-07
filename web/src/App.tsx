@@ -558,6 +558,56 @@ export default function App() {
     setNotice('补全已插入；可继续核验该段');
   };
 
+  const exportBundle = async () => {
+    const passageIds = [...new Set(
+      cards.map((card) => card.passageId).filter((id): id is number => typeof id === 'number')
+    )].slice(0, 12);
+    if (passageIds.length === 0) {
+      setNotice('当前卡片没有可回验的 passageId，无法导出核验包');
+      return;
+    }
+    try {
+      const result = await post<{ ok: boolean; json?: string; error?: string; passageCount?: number }>(
+        '/api/verification-bundle/export',
+        { passageIds, claim: cards[0]?.claim, draftId: draftId ?? undefined }
+      );
+      if (!result.ok || !result.json) {
+        setNotice(result.error ?? '核验包导出失败');
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([result.json], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `verification-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      setNotice(`核验包已导出：${result.passageCount ?? passageIds.length} 个原文片段；包内结论不会被导入方采信`);
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
+  const importBundle = async (file: File) => {
+    try {
+      const bundle = await file.text();
+      const result = await post<{
+        ok: boolean; error?: string; rebuiltPassages?: number; replayed?: number; changed?: number;
+      }>('/api/verification-bundle/import', { bundle, draftId: draftId ?? undefined });
+      if (!result.ok) {
+        setNotice(result.error ?? '核验包导入失败');
+        return;
+      }
+      setNotice(
+        `核验包已复跑：重建 ${result.rebuiltPassages ?? 0} 个片段、复验 ${result.replayed ?? 0} 张卡片，` +
+        `其中 ${result.changed ?? 0} 张结论发生变化（包内 verdict 未被采信）`
+      );
+      refreshCards(draftId);
+      refreshConflicts(draftId);
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
   const adoptCardSuggestion = (card: EvidenceCardView) => {
     if (!card.suggestion || !card.suggestionTarget) {
       setNotice('该卡片没有可采纳的修改建议');
@@ -572,7 +622,9 @@ export default function App() {
         .then(() => setCards((current) => current.map((item) => item.id === card.id
           ? { ...item, suggestionStatus: 'accepted' } : item)))
         .catch((error) => setNotice(`建议已插入正文，但采纳状态未保存：${String(error)}`));
-      setNotice('正文中未找到该论断，建议已作为新段落插入，请人工复核');
+      setNotice(card.epistemicStatus === 'verified_fact'
+        ? '正文中未找到该论断，建议已作为新段落插入，请人工复核'
+        : '该论断尚未被独立证据证实，已作为候选段落插入，请人工复核后再作为结论引用');
       return;
     }
     setCardAdoption({
@@ -599,8 +651,11 @@ export default function App() {
     setBatch(null);
     setInspectParagraph(null);
     refreshConflicts(draftId);
-    setNotice('已采纳建议并替换正文；引文标记保留，建议重新核验该段');
-  }, [draftId, refreshConflicts]);
+    const adopted = cards.find((card) => card.id === cardId);
+    setNotice(adopted?.epistemicStatus === 'verified_fact'
+      ? '已采纳建议并替换正文；引文标记保留，建议重新核验该段'
+      : '该论断尚未被独立证据证实，已作为候选写入正文，请人工复核后再作为结论引用');
+  }, [cards, draftId, refreshConflicts]);
 
   const dismissCardSuggestion = (card: EvidenceCardView) => {
     const next = card.suggestionStatus === 'dismissed' ? 'pending' : 'dismissed';
@@ -786,11 +841,19 @@ export default function App() {
     return value;
   }, [cards]);
 
+  const [redactExport, setRedactExport] = useState(false);
+
   const exportDocx = async () => {
     if (!draftId) return;
     try {
-      await download('/api/export/docx', { draftId, title: draftTitle, includeEvidence: true }, `${draftTitle || 'draft'}.docx`);
-      setNotice('DOCX 已导出（GB/T 9704 版式）');
+      await download(
+        '/api/export/docx',
+        { draftId, title: draftTitle, includeEvidence: true, redact: redactExport },
+        `${draftTitle || 'draft'}.docx`
+      );
+      setNotice(redactExport
+        ? 'DOCX 已导出并完成本地规则脱敏；脱敏仅供参考，不能替代保密审查'
+        : 'DOCX 已导出（GB/T 9704 版式）');
     } catch (error) {
       setNotice(String(error));
     }
@@ -819,6 +882,10 @@ export default function App() {
               <button type="button" className="action-btn small subtle" onClick={() => setSourcesOpen(true)}>知识源</button>
               <button type="button" className="action-btn small subtle" onClick={() => { setAskSelection(''); setAskMessages([]); setAskOpen(true); }}>Ask</button>
               <button type="button" className="action-btn small subtle" onClick={() => window.print()}>导出 PDF</button>
+              <label className="redact-toggle" title="本地规则脱敏：手机号、证件号、账号、邮箱、机构分支、姓名；不联网">
+                <input type="checkbox" checked={redactExport} onChange={(event) => setRedactExport(event.target.checked)} />
+                脱敏
+              </label>
               <button type="button" className="action-btn small subtle" onClick={exportDocx}>导出 DOCX</button>
             </>
           )}
@@ -959,6 +1026,8 @@ export default function App() {
           onConflictClick={() => setConflictOpen(true)}
           onAdoptSuggestion={adoptCardSuggestion}
           onDismissSuggestion={dismissCardSuggestion}
+          onExportBundle={exportBundle}
+          onImportBundle={importBundle}
         />
       </main>
       ) : page === 'projects' ? (

@@ -43,6 +43,8 @@ function cardView(card: EvidenceCardStatus) {
     sourceKind: card.source_kind,
     selfReference: Boolean(card.self_reference),
     sourceHeading: card.source_heading,
+    epistemicStatus: card.epistemic_status,
+    conditions: card.conditions,
     tier: card.tier,
     libraryId: card.libraryId,
     libraryName: card.libraryName,
@@ -406,6 +408,18 @@ export function createWebApp(
     res.json(await call('verify_claim', req.body ?? {}));
   }));
 
+  app.post('/api/library/audit', wrap(async (req, res) => {
+    res.json(await call('audit_library', req.body ?? {}));
+  }));
+
+  app.post('/api/verification-bundle/export', wrap(async (req, res) => {
+    res.json(await call('export_verification_bundle', req.body ?? {}));
+  }));
+
+  app.post('/api/verification-bundle/import', wrap(async (req, res) => {
+    res.json(await call('import_verification_bundle', req.body ?? {}));
+  }));
+
   app.post('/api/draft', wrap(async (req, res) => {
     res.json(await call('draft_with_evidence', req.body ?? {}));
   }));
@@ -624,6 +638,7 @@ export function createWebApp(
     }
     const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
       includeEvidence: req.body?.includeEvidence !== false,
+      redact: req.body?.redact === true,
       title: typeof req.body?.title === 'string' ? req.body.title : draft.title,
       imageResolver: (src: string) => {
         const match = /^\/api\/image\/([A-Za-z0-9._-]+)$/.exec(src);
@@ -634,6 +649,7 @@ export function createWebApp(
         return { data: new Uint8Array(image.buffer), type };
       },
     });
+    store.markDraftExported(draft.id);
     const filename = encodeURIComponent(`${draft.title || 'draft'}.docx`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${filename}`);

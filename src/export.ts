@@ -26,6 +26,40 @@ export interface ExportOptions {
   title?: string;
   /** Resolves draft <img src> to binary for embedding; omitted = skip images. */
   imageResolver?: ImageResolver;
+  /** Local-only rule-based redaction. Never calls a network service. */
+  redact?: boolean;
+}
+
+/** Conservative local patterns only; never a substitute for a human confidentiality review. */
+const REDACTION_RULES: Array<{ pattern: RegExp; replacement: string }> = [
+  // Longer identifiers first: an 18-digit ID contains a substring that looks like a phone number.
+  { pattern: /\b\d{17}[\dXx]\b/g, replacement: '[证件号已脱敏]' },
+  { pattern: /\b\d{16,19}\b/g, replacement: '[账号已脱敏]' },
+  { pattern: /1[3-9]\d{9}/g, replacement: '[手机号已脱敏]' },
+  { pattern: /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/g, replacement: '[邮箱已脱敏]' },
+  {
+    pattern: /([\u4e00-\u9fa5]{2,12}(?:银行|公司|集团|研究院|大学))([\u4e00-\u9fa5]{2,10}(?:分行|支行|营业部|分公司))/g,
+    replacement: '[机构已脱敏]',
+  },
+  { pattern: /([\u4e00-\u9fa5]{1,4})(先生|女士|同志)/g, replacement: '[姓名已脱敏]$2' },
+  {
+    pattern: /((?:联系人|经办人|负责人|签字人)[:：]\s*)([\u4e00-\u9fa5]{2,4})/g,
+    replacement: '$1[姓名已脱敏]',
+  },
+];
+
+export function redactText(value: string): string {
+  return REDACTION_RULES.reduce(
+    (text, rule) => text.replace(rule.pattern, rule.replacement),
+    value
+  );
+}
+
+/** Apply redaction to text nodes only, leaving HTML tags and attributes intact. */
+function redactHtml(html: string): string {
+  return html.split(/(<[^>]+>)/g)
+    .map((part) => part.startsWith('<') ? part : redactText(part))
+    .join('');
 }
 
 function mm(value: number): number {
@@ -115,7 +149,10 @@ export async function buildDocx(
   cards: EvidenceCardStatus[],
   options: ExportOptions = {}
 ): Promise<Buffer> {
-  const title = options.title?.trim() || draft.title || '未命名草稿';
+  const redact = options.redact === true;
+  const rawTitle = options.title?.trim() || draft.title || '未命名草稿';
+  const title = redact ? redactText(rawTitle) : rawTitle;
+  const appendix = (text: string): Paragraph => appendixParagraph(redact ? redactText(text) : text);
 
   const children: Array<Paragraph | Table> = [
     new Paragraph({
@@ -123,7 +160,7 @@ export async function buildDocx(
       spacing: { line: 720, lineRule: LineRuleType.EXACT, after: 240 },
       children: [new TextRun({ text: title, font: '方正小标宋简体', size: 44, bold: false })],
     }),
-    ...htmlToDocxChildren(draft.content, options.imageResolver),
+    ...htmlToDocxChildren(redact ? redactHtml(draft.content) : draft.content, options.imageResolver),
   ];
 
   if (options.includeEvidence !== false) {
@@ -137,21 +174,29 @@ export async function buildDocx(
     const active = cards.filter((card) => !card.stale);
     const stale = cards.filter((card) => card.stale);
     if (active.length === 0 && stale.length === 0) {
-      children.push(appendixParagraph('（无证据卡片）'));
+      children.push(appendix('（无证据卡片）'));
     }
     for (const group of groupCards(active)) {
-      children.push(appendixParagraph(`来源：${group.label}（${group.cards.length} 条）`));
+      children.push(appendix(`来源：${group.label}（${group.cards.length} 条）`));
       for (const card of group.cards) {
         const selfRef = card.self_reference ? '，同源自证' : '';
-        children.push(appendixParagraph(
-          `  [${card.verdict}] ${card.claim}\n    引文：“${card.quote}”\n    位置：${cardLocation(card)}${selfRef}`
+        const statusLabel: Record<string, string> = {
+          verified_fact: '可采信事实',
+          working_hypothesis: '研究假设',
+          contested: '证据冲突',
+          rejected: '已驳回',
+        };
+        const status = statusLabel[card.epistemic_status] ?? '研究假设';
+        const conditions = card.conditions ? `\n    适用条件：${card.conditions}` : '';
+        children.push(appendix(
+          `  [${card.verdict} · ${status}] ${card.claim}\n    引文：“${card.quote}”\n    位置：${cardLocation(card)}${selfRef}${conditions}`
         ));
       }
     }
     for (const group of groupCards(stale)) {
-      children.push(appendixParagraph(`来源：${group.label}（引用失效 ${group.cards.length} 条）`));
+      children.push(appendix(`来源：${group.label}（引用失效 ${group.cards.length} 条）`));
       for (const card of group.cards) {
-        children.push(appendixParagraph(
+        children.push(appendix(
           `  [引用失效·${card.verdict}] ${card.claim}\n    原因：${card.staleReason}`
         ));
       }
