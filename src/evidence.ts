@@ -151,6 +151,22 @@ export function claimQuoteAlignment(
   return winner;
 }
 
+/**
+ * A web snippet can verbatim name two or more of a claim's key entities while
+ * sharing few bigrams with the (much longer) claim — e.g. a snippet about 钟会
+ * visiting 嵇康 corroborates the "与嵇康…同游" clause of a 60-char sentence.
+ * Raw bigram overlap misses this. Require TWO distinct identifying entities
+ * (2-4 chars) plus a substantive excerpt, which keeps unrelated snippets out.
+ * Only used for external tiers, which stay qualify-only downstream.
+ */
+function properNounAnchor(claim: string, quote: string): boolean {
+  const cjkChars = (quote.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  if (cjkChars < 8) return false;
+  const entities = extractProperNouns(claim, 10).filter((term) => term.length >= 2 && term.length <= 4);
+  const hits = entities.filter((term) => quote.includes(term));
+  return hits.length >= 2;
+}
+
 function singleAlignment(claim: string, quote: string, relaxed: boolean): ClaimQuoteAlignment {
   const relevance = claimQuoteRelevance(claim, quote);
   // External tiers (web/MCP) may corroborate only PART of a claim: their
@@ -168,6 +184,11 @@ function singleAlignment(claim: string, quote: string, relaxed: boolean): ClaimQ
   }
   const floor = relaxed ? LOW_RELEVANCE_THRESHOLD * 0.5 : LOW_RELEVANCE_THRESHOLD;
   if (relevance !== undefined && relevance < floor) {
+    // Two+ shared identifying entities in a substantive external snippet are a
+    // genuine partial hit even when bigram overlap is structurally tiny.
+    if (relaxed && properNounAnchor(claim, quote)) {
+      return { aligned: true, relevance, reason: '外部引文命中多个关键实体，部分印证' };
+    }
     return { aligned: false, relevance, reason: `字关联过弱 (${relevance.toFixed(3)})` };
   }
   return { aligned: true, relevance };

@@ -602,6 +602,36 @@ function queryKeywords(query: string): string[] {
     .slice(0, 10);
 }
 
+/**
+ * Build one FTS query per clause of a complex claim so each sub-proposition can
+ * recall its own material. A single OR of all keywords lets the高频 proper nouns
+ * dominate BM25 and pushes the evidence for secondary clauses (e.g. "望其网罗
+ * 天下贤才") out of the top-N, which reads as "long sentences cannot be found".
+ * Deterministic and local; no model or network call.
+ */
+export function clauseScopedFts(query: string): string[] {
+  const clauses = splitClaimClauses(query);
+  if (clauses.length < 2) return [];
+  const seen = new Set<string>();
+  const queries: string[] = [];
+  for (const clause of clauses) {
+    // Per-clause proper nouns keep identifying names; the generic terms cover
+    // clauses made of common words. Cap breadth so a clause cannot dilute itself.
+    const terms = [...extractProperNouns(clause, 5), ...extractKeywords(clause, 3)]
+      .map((term) => term.trim())
+      .filter((term) => term.length >= 2);
+    const unique = terms.filter((term) => {
+      const key = term.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (unique.length === 0) continue;
+    queries.push(escapeFtsQuery(unique.join(' ')));
+  }
+  return queries;
+}
+
 interface RetrievalTrace {
   usedKeywords: string[];
   /** Number of SAG2-style multi-hop expansion rounds actually executed. */
@@ -738,6 +768,22 @@ async function collectEvidence(
               }
             }
           }
+          // Multi-clause long claims: retrieve each sub-proposition separately, then
+          // merge. Without this, one OR query is ranked by the loudest names and the
+          // evidence for secondary clauses never enters the top-N — the exact shape
+          // of "long sentences cannot be found" the user reported.
+          const clauseFts = clauseScopedFts(query);
+          if (clauseFts.length > 0) {
+            for (const scope of localTiersInOrder) {
+              const scopedIds = localIdsFor(scope);
+              if (scopedIds.length === 0) continue;
+              for (const ftsQuery of clauseFts) {
+                for (const row of ctx.store.searchPassages(ftsQuery, needed, { libraryIds: scopedIds })) {
+                  if (!ids.includes(row.id)) ids.push(row.id);
+                }
+              }
+            }
+          }
           if (trace && ids.length > 0 && ids.length < enough && !input.passageIds?.length) {
             const localIds = ids.filter((id) => id < EXTERNAL_ID_BASE && id < SAG_ID_BASE);
             if (localIds.length > 0) {
@@ -781,6 +827,13 @@ async function collectEvidence(
   return ctx.store.getEvidencePointers(ids).slice(0, 12);
 }
 
+/**
+ * Bump this whenever the verification prompt, citation guards or retrieval logic
+ * change. It invalidates stored results so an algorithm upgrade is actually visible
+ * instead of being masked by a cached verdict from the old code.
+ */
+const VERIFICATION_ALGO_VERSION = '2026-12-07-clause-anchor-v2';
+
 function verificationCacheKey(
   tool: 'verify_claim' | 'verify_document',
   input: Record<string, unknown>,
@@ -804,6 +857,7 @@ function verificationCacheKey(
   }));
   return fileHash(JSON.stringify({
     tool,
+    algoVersion: VERIFICATION_ALGO_VERSION,
     target: tool === 'verify_document' ? input.text : input.claim,
     scope: {
       draftId: input.draftId ?? null,
@@ -1157,9 +1211,15 @@ Rules:
 - If the claim is fully supported, the suggestion may say to keep the wording and add the source pointer.
 - passageId MUST be one of the IDs listed in the evidence block. Never invent or guess an ID.
 - quote MUST be copied verbatim from that passage. Do not paraphrase.
-- support = the passage directly confirms the claim; contradict = the passage states the opposite;
-  qualify = the passage confirms only part of it or adds an important limitation; unclear = insufficient evidence.
-- If evidence is insufficient, return verdict "unclear" and an empty evidence array.
+- support = the passage directly confirms the WHOLE claim; contradict = the passage states the opposite;
+  qualify = the passage confirms only PART of the claim or adds an important limitation; unclear = no passage addresses the claim at all.
+- IMPORTANT for long multi-clause claims: if a passage verbatim corroborates even ONE clause
+  (a named person, place, event or relationship), that is partial corroboration. Return verdict
+  "qualify", include that passage's verbatim quote in evidence, and use "conditions" to spell out
+  exactly which clauses are NOT yet supported. Do NOT call this "unclear" — an empty evidence array
+  is only correct when no supplied passage touches any part of the claim.
+- For passages that restate the claim's own source, name the gap in "conditions" (e.g. 该细节为文学
+  创作/未见于可查史料，需独立史料核实) so the author sees why it is not treated as confirmed.
 - Prefer local library passages. For passages marked tier "mcp" or "web", never claim certainty:
   choose "qualify" and say the excerpt needs independent verification; cite the URL/path as shown.
 - Do not use outside knowledge. Output in Chinese for reason.`;
@@ -1664,7 +1724,12 @@ export const tools: ToolDefinition[] = [
       // verification-bundle replay) instead of requiring every pointer to be weak:
       // a single bundle replay passage must not suppress the web fallback.
       const independentCount = pointers.filter(isIndependentEvidence).length;
-      if (webAllowed && independentCount < 2) {
+      // A complex multi-clause claim needs broader independent coverage: local hits
+      // usually come from the draft the sentence was copied from, so even 2-3
+      // "independent" passages can all echo one clause. Widen the net for those.
+      const complexClaim = searchQuery.length > 40 || splitClaimClauses(searchQuery).length > 1;
+      const needWeb = independentCount < 2 || (complexClaim && independentCount < 4);
+      if (webAllowed && needWeb) {
         // Chinese full sentences retrieve poorly from general web engines: they
         // tokenize into common single characters (e.g. "中") instead of the
         // era/person/office names that actually identify the claim. Always

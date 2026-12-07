@@ -64,4 +64,24 @@ describe('clause-level citation alignment', () => {
     const result = claimQuoteAlignment(SIMPLE_CLAIM, '今天适合出去散步和喝茶聊天。', true);
     expect(result.aligned).toBe(false);
   });
+
+  it('accepts an external snippet naming two key entities as partial corroboration', () => {
+    // Bigram overlap is only 0.047 but the snippet verbatim covers 钟会 + 嵇康,
+    // both identifying entities of the claim's "与嵇康…同游" clause.
+    const snippet = '钟会得重用后，因崇拜嵇康，前去拜访。当时嵇康正与向秀锻铁，旁若无人，钟会等了许久不见有人作答，故拂袖而去。';
+    const result = claimQuoteAlignment(COMPLEX_CLAIM, snippet, true);
+    expect(result.aligned).toBe(true);
+  });
+
+  it('still rejects an external snippet with no key entity even if long', () => {
+    const snippet = '曹操挟天子以令诸侯，后来统一北方。' + '这是一段无关的历史叙述。'.repeat(3);
+    const result = claimQuoteAlignment(COMPLEX_CLAIM, snippet, true);
+    expect(result.aligned).toBe(false);
+  });
+
+  it('does not apply the entity anchor to local (non-relaxed) evidence', () => {
+    const snippet = '钟会得重用后，因崇拜嵇康，前去拜访。当时嵇康正与向秀锻铁，旁若无人，钟会等了许久不见有人作答，故拂袖而去。';
+    const result = claimQuoteAlignment(COMPLEX_CLAIM, snippet, false);
+    expect(result.aligned).toBe(false);
+  });
 });
