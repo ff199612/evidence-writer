@@ -298,7 +298,10 @@ export default function App() {
         tiers: verifyTiers,
         includeWeb: webOn,
       });
-      refreshCards(draftId);
+      // The panel must show only the cards produced by THIS verification.
+      // Re-fetching every card for the draft (refreshCards) leaked in cards
+      // from previously verified sentences, which cannot support the new claim.
+      setCards(result.evidenceCards);
       refreshConflicts(draftId);
       refreshUsage();
       const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
@@ -334,7 +337,9 @@ export default function App() {
       setBatch(result);
       setVerifyMarks(paragraphMarksFromBatch(result));
       setConflicts(result.conflicts ?? []);
-      refreshCards(draftId);
+      // Keep the panel scoped to this run as well: only cards produced by this
+      // full-text verification, never leftovers from earlier verifications.
+      setCards((result.paragraphs ?? []).flatMap((paragraph) => paragraph.evidenceCards ?? []));
       refreshUsage();
       const distribution = result.distribution ?? {};
       const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
