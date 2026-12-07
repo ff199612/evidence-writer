@@ -273,9 +273,12 @@ export default function App() {
 
   const verifySelection = async (text: string) => {
     if (!text) { setNotice('请先在编辑器中选中一句话'); return; }
-    if (selected.size === 0) { setNotice('请先检索并勾选证据片段'); return; }
     setBusy(true);
-    setNotice('核验中…');
+    // No evidence is required up front: verify_claim auto-retrieves with the claim as query.
+    // Explicitly checked passages remain an optional narrowing of that retrieval.
+    setNotice(selected.size === 0
+      ? '核验中…未勾选证据片段，已自动按选中文字从项目/通用/SAG 分级召回'
+      : '核验中…');
     try {
       const result = await post<{
         verdict: Verdict;
@@ -284,7 +287,9 @@ export default function App() {
         rejected: unknown[];
         cache?: { hit: boolean };
       }>('/api/verify', {
-        claim: text, passageIds: [...selected], draftId: draftId ?? undefined,
+        claim: text,
+        passageIds: selected.size > 0 ? [...selected] : undefined,
+        draftId: draftId ?? undefined,
         tiers: activeTiers,
       });
       refreshCards(draftId);
@@ -301,12 +306,13 @@ export default function App() {
 
   const verifyFull = async (text: string) => {
     if (!text.trim()) { setNotice('正文为空，无法核验'); return; }
-    if (selected.size === 0) { setNotice('请先检索并勾选证据片段'); return; }
     setBusy(true);
     setNotice('全文逐段核验中，段落较多时需要一点时间…');
     try {
       const result = await post<BatchResult & { cache?: { hit: boolean } }>('/api/verify-document', {
-        text, passageIds: [...selected], maxParagraphs: 20, draftId: draftId ?? undefined,
+        text,
+        passageIds: selected.size > 0 ? [...selected] : undefined,
+        maxParagraphs: 20, draftId: draftId ?? undefined,
         tiers: activeTiers,
       });
       if (!result.ok) { setNotice(result.error ?? '核验失败'); return; }
@@ -327,9 +333,8 @@ export default function App() {
 
   const generate = async (text: string) => {
     if (!activeLibraryId) { setNotice('先选择一个证据库'); return; }
-    if (selected.size === 0) { setNotice('请先检索并勾选证据片段'); return; }
     setBusy(true);
-    setNotice('生成中…');
+    setNotice('生成中…未勾选证据时将按主题自动召回');
     try {
       const result = await post<{
         draftId: number;
@@ -340,7 +345,7 @@ export default function App() {
       }>('/api/draft', {
         topic: text || query || '证据写作',
         instruction: '中文学术写作，简洁严谨，不超出所给证据',
-        passageIds: [...selected],
+        passageIds: selected.size > 0 ? [...selected] : undefined,
         draftId: draftId ?? undefined,
       });
       const html = plainToHtml(result.content, result.markerMap ?? {});
@@ -482,7 +487,6 @@ export default function App() {
 
   const polish = async (text: string, range: EditorRange) => {
     if (!text.trim()) { setNotice('请先选中需要润色的段落'); return; }
-    if (selected.size === 0) { setNotice('请先召回并勾选证据片段'); return; }
     setBusy(true);
     setNotice('正在做证据润色…');
     try {
@@ -528,7 +532,6 @@ export default function App() {
 
   const autocomplete = async (before: string, after: string, _range: EditorRange) => {
     setSuggestion(null);
-    if (selected.size === 0) { setNotice('请先召回并勾选证据片段'); return; }
     setBusy(true);
     try {
       const result = await post<{
@@ -669,7 +672,6 @@ export default function App() {
   };
 
   const continueWriting = async (before: string, after: string, range: EditorRange) => {
-    if (selected.size === 0) { setNotice('请先召回并勾选证据片段'); return; }
     setBusy(true);
     setNotice('正在基于证据续写…');
     try {
