@@ -214,6 +214,17 @@ export interface Status {
   pdf: { available: boolean; message: string };
   web?: WebSearchConfigView;
   retrieval?: { tierOrder: RetrievalTier[]; configuredInUi: boolean };
+  semantic?: {
+    enabled: boolean;
+    model: string;
+    configuredInUi: boolean;
+    loaded: boolean;
+    modelPath: string;
+    endpoint: string;
+    message: string;
+    dim: number;
+    stats?: { indexed: number; total: number };
+  };
   exportLayout?: { layout: ExportLayoutView; configuredInUi: boolean };
 }
 

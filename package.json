@@ -22,6 +22,7 @@
     "inspect": "npx @modelcontextprotocol/inspector tsx src/index.ts serve"
   },
   "dependencies": {
+    "@huggingface/transformers": "^3.7.5",
     "@modelcontextprotocol/sdk": "^1.22.0",
     "@tesseract.js-data/chi_sim": "^1.0.0",
     "@tesseract.js-data/chi_tra": "^1.0.0",

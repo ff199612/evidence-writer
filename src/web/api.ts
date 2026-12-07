@@ -8,7 +8,9 @@ import {
   runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb,
   publicRetrievalConfig, saveRuntimeRetrieval,
   publicExportLayout, saveRuntimeExportLayout,
+  publicSemanticConfig, saveRuntimeSemantic,
 } from '../config.js';
+import { embeddingStatus, EMBEDDING_DIM } from '../embedding.js';
 import { findTool } from '../tools/registry.js';
 import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
@@ -212,6 +214,7 @@ export function createWebApp(
       pdf: checkPdfExtractor(config),
       web: publicWebConfig(config),
       retrieval: publicRetrievalConfig(config),
+      semantic: { ...publicSemanticConfig(config), ...embeddingStatus(config), dim: EMBEDDING_DIM },
       exportLayout: publicExportLayout(config),
     });
   }));
@@ -812,6 +815,54 @@ export function createWebApp(
   app.put('/api/retrieval', wrap(async (req, res) => {
     const tierOrder = saveRuntimeRetrieval(config, req.body?.tierOrder);
     res.json({ ok: true, tierOrder, message: '核查顺序已保存，无需重启' });
+  }));
+
+  app.get('/api/semantic', wrap(async (_req, res) => {
+    const pub = publicSemanticConfig(config);
+    const status = embeddingStatus(config);
+    const stats = store.embeddingStats(pub.model);
+    res.json({ ok: true, ...pub, ...status, dim: EMBEDDING_DIM, stats });
+  }));
+
+  app.put('/api/semantic', wrap(async (req, res) => {
+    const next = saveRuntimeSemantic(config, req.body?.enabled, req.body?.model);
+    res.json({
+      ok: true,
+      ...next,
+      message: next.enabled
+        ? '语义检索已启用；首次使用会下载约 24MB 量化中文模型（经 hf-mirror），请稍候'
+        : '语义检索已关闭，核查仍使用字面检索',
+    });
+  }));
+
+  // Build/backfill the vector index on demand so the first verification is fast.
+  app.post('/api/semantic/index', wrap(async (req, res) => {
+    if (config.semantic?.enabled !== true) {
+      res.status(400).json({ ok: false, error: '请先启用语义检索' });
+      return;
+    }
+    const model = config.semantic?.model || publicSemanticConfig(config).model;
+    try {
+      const { embedBatch } = await import('../embedding.js');
+      const rows = store.db.prepare(`
+        SELECT p.id, p.text FROM passages p
+        WHERE p.preview_only = 0 AND length(trim(p.text)) >= 8
+      `).all() as Array<{ id: number; text: string }>;
+      const missing = rows.filter((row) => !store.readEmbedding(row.id, model));
+      const BATCH = 32;
+      let done = 0;
+      for (let i = 0; i < missing.length; i += BATCH) {
+        const chunk = missing.slice(i, i + BATCH);
+        const vectors = await embedBatch(chunk.map((row) => row.text), config);
+        for (let j = 0; j < chunk.length; j += 1) {
+          if (vectors[j]) { store.writeEmbedding(chunk[j].id, model, vectors[j]!); done += 1; }
+        }
+      }
+      const stats = store.embeddingStats(model);
+      res.json({ ok: true, built: done, ...stats, message: `向量索引已更新，新增 ${done} 条` });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: `索引构建失败：${String(error)}（请检查网络能否访问 hf-mirror.com）` });
+    }
   }));
 
   app.post('/api/web-search/test', wrap(async (req, res) => {

@@ -47,6 +47,8 @@ export interface AppConfig {
   web: WebSearchConfig;
   /** User-configurable evidence-tier priority order. SAG stays an independent dimension. Optional for backward compatibility. */
   retrieval?: { tierOrder: RetrievalTier[] };
+  /** Local semantic (vector) retrieval. Off by default; no model download until enabled. */
+  semantic?: { enabled: boolean; model: string };
   /** DOCX export layout used when no original file is available. Optional for backward compatibility. */
   exportLayout?: ExportLayout;
 }
@@ -107,6 +109,46 @@ export function publicRetrievalConfig(config: AppConfig): { tierOrder: Retrieval
   return {
     tierOrder: [...(config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER)],
     configuredInUi: existsSync(runtimeRetrievalPath(config)),
+  };
+}
+
+/** Kept here (not imported from embedding.ts) to avoid a config→embedding cycle. */
+const DEFAULT_SEMANTIC_MODEL = 'Xenova/bge-small-zh-v1.5';
+
+export function runtimeSemanticPath(config: AppConfig): string {
+  return join(config.dataDir, 'semantic.json');
+}
+
+/** Semantic retrieval is opt-in; a broken config file never blocks startup. */
+export function loadRuntimeSemantic(config: AppConfig): void {
+  const path = runtimeSemanticPath(config);
+  if (!existsSync(path)) return;
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as { enabled?: unknown; model?: unknown };
+    config.semantic = {
+      enabled: saved.enabled === true,
+      model: typeof saved.model === 'string' && saved.model.trim() ? saved.model.trim() : DEFAULT_SEMANTIC_MODEL,
+    };
+  } catch {
+    // ignore malformed config
+  }
+}
+
+export function saveRuntimeSemantic(config: AppConfig, enabled: unknown, model?: unknown): { enabled: boolean; model: string } {
+  const next = {
+    enabled: enabled === true,
+    model: typeof model === 'string' && model.trim() ? model.trim() : (config.semantic?.model || DEFAULT_SEMANTIC_MODEL),
+  };
+  writeFileSync(runtimeSemanticPath(config), JSON.stringify(next, null, 2), 'utf8');
+  config.semantic = next;
+  return next;
+}
+
+export function publicSemanticConfig(config: AppConfig): { enabled: boolean; model: string; configuredInUi: boolean } {
+  return {
+    enabled: config.semantic?.enabled === true,
+    model: config.semantic?.model || DEFAULT_SEMANTIC_MODEL,
+    configuredInUi: existsSync(runtimeSemanticPath(config)),
   };
 }
 
@@ -249,10 +291,16 @@ export function loadConfig(): AppConfig {
         ? process.env.RETRIEVAL_TIER_ORDER.split(',')
         : DEFAULT_TIER_ORDER),
     },
+    semantic: {
+      enabled: (process.env.EVIDENCE_WRITER_SEMANTIC ?? '').toLowerCase() === '1'
+        || (process.env.EVIDENCE_WRITER_SEMANTIC ?? '').toLowerCase() === 'true',
+      model: process.env.EMBED_MODEL?.trim() || DEFAULT_SEMANTIC_MODEL,
+    },
   };
   loadRuntimeModel(config);
   loadRuntimeWeb(config);
   loadRuntimeRetrieval(config);
+  loadRuntimeSemantic(config);
   loadRuntimeExportLayout(config);
   return config;
 }

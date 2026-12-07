@@ -292,7 +292,7 @@ export default function App() {
         evidenceCards: EvidenceCardView[];
         rejected: unknown[];
         passagesConsidered?: Array<{ sourceKind?: string; selfReference?: boolean }>;
-        search?: { query: string; keywords: string[]; hops?: number };
+        search?: { query: string; keywords: string[]; hops?: number; rewritten?: string[]; semanticHits?: number };
         cache?: { hit: boolean };
       }>('/api/verify', {
         claim: text,
@@ -315,6 +315,13 @@ export default function App() {
       const searchTag = result.search?.keywords?.length
         ? ` · 检索词：${result.search.keywords.slice(0, 8).join(' / ')}`
         : '';
+      const rewritten = result.search?.rewritten ?? [];
+      const rewriteTag = rewritten.length
+        ? ` · 多角度改写：${rewritten.slice(0, 4).join(' / ')}`
+        : '';
+      const semanticTag = result.search?.semanticHits
+        ? ` · 语义召回 ${result.search.semanticHits} 条`
+        : '';
       // Show what the retrieval actually consulted even when the model accepted no
       // citation (e.g. a fictional claim): otherwise an empty card panel reads as
       // "nothing was checked". Web hits are counted separately so the user can see
@@ -324,7 +331,7 @@ export default function App() {
       const recallTag = considered.length
         ? ` · 已查资料 ${considered.length} 条${webHits ? `（联网 ${webHits}）` : ''}`
         : '';
-      setNotice(`${result.verdict} · 独立证据 ${independentCount} 条 · 丢弃 ${result.rejected?.length ?? 0} 条${selfRefTag}${recallTag}${searchTag} · ${result.reason}${cacheTag}`);
+      setNotice(`${result.verdict} · 独立证据 ${independentCount} 条 · 丢弃 ${result.rejected?.length ?? 0} 条${selfRefTag}${recallTag}${rewriteTag}${semanticTag}${searchTag} · ${result.reason}${cacheTag}`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -1296,6 +1303,7 @@ export default function App() {
             onModelSave={async (patch) => { await put('/api/model', patch); refreshStatus(); }}
             onWebChanged={refreshStatus}
             onTierOrderChanged={refreshStatus}
+            onSemanticChanged={refreshStatus}
             onExportLayoutChanged={refreshStatus}
             mcpSources={mcpSources}
             onAdd={async (body) => { await post('/api/mcp-sources', body); refreshLibraries(); }}

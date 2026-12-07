@@ -416,6 +416,15 @@ CREATE TABLE IF NOT EXISTS verification_cache (
   last_used_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+/** Local semantic embedding vectors. One row per passage per model; BLOB is Float32 little-endian. */
+CREATE TABLE IF NOT EXISTS passage_embeddings (
+  passage_id INTEGER NOT NULL REFERENCES passages(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (passage_id, model)
+);
 CREATE INDEX IF NOT EXISTS idx_documents_library ON documents(library_id);
 CREATE INDEX IF NOT EXISTS idx_passages_document ON passages(document_id);
 CREATE INDEX IF NOT EXISTS idx_cards_draft ON evidence_cards(draft_id);
@@ -839,6 +848,51 @@ export class Store {
 
   readPassage(passageId: number): Passage | undefined {
     return this.db.prepare('SELECT * FROM passages WHERE id = ?').get(passageId) as Passage | undefined;
+  }
+
+  // ---- Local semantic embeddings (opt-in; see src/embedding.ts) ----
+
+  /** Read one passage embedding. Returns undefined when not indexed for this model. */
+  readEmbedding(passageId: number, model: string): number[] | undefined {
+    const row = this.db.prepare('SELECT vector FROM passage_embeddings WHERE passage_id = ? AND model = ?')
+      .get(passageId, model) as { vector: Buffer } | undefined;
+    if (!row) return undefined;
+    const buf = row.vector;
+    const out = new Array<number>(Math.floor(buf.length / 4));
+    for (let i = 0; i < out.length; i += 1) out[i] = buf.readFloatLE(i * 4);
+    return out;
+  }
+
+  /** Persist a passage embedding, replacing any prior vector for the same model. */
+  writeEmbedding(passageId: number, model: string, vector: number[]): void {
+    const buf = Buffer.alloc(vector.length * 4);
+    for (let i = 0; i < vector.length; i += 1) buf.writeFloatLE(vector[i], i * 4);
+    this.db.prepare(`
+      INSERT INTO passage_embeddings(passage_id, model, dim, vector)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(passage_id, model) DO UPDATE SET dim = excluded.dim, vector = excluded.vector, created_at = datetime('now')
+    `).run(passageId, model, vector.length, buf);
+  }
+
+  /** Passage IDs indexed for a model (optionally restricted to a set of libraries). */
+  indexedEmbeddingIds(model: string, libraryIds?: number[]): number[] {
+    let sql = 'SELECT e.passage_id AS id FROM passage_embeddings e';
+    const params: unknown[] = [model];
+    if (libraryIds && libraryIds.length > 0) {
+      sql += ' JOIN passages p ON p.id = e.passage_id JOIN documents d ON d.id = p.document_id';
+      sql += ` WHERE e.model = ? AND d.library_id IN (${libraryIds.map(() => '?').join(',')})`;
+      params.push(...libraryIds);
+    } else {
+      sql += ' WHERE e.model = ?';
+    }
+    return (this.db.prepare(sql).all(...params) as Array<{ id: number }>).map((row) => row.id);
+  }
+
+  /** Count of indexed passages and total passages, for UI status. */
+  embeddingStats(model: string): { indexed: number; total: number } {
+    const indexed = (this.db.prepare('SELECT count(*) AS n FROM passage_embeddings WHERE model = ?').get(model) as { n: number }).n;
+    const total = (this.db.prepare('SELECT count(*) AS n FROM passages').get() as { n: number }).n;
+    return { indexed, total };
   }
 
   addEvidenceCard(card: Omit<EvidenceCard,

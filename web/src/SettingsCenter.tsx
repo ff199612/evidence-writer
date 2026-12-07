@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import SourcesPanel from './SourcesPanel';
 import TierOrderSettings from './TierOrderSettings';
 import ExportLayoutSettings from './ExportLayoutSettings';
+import SemanticSettings from './SemanticSettings';
 import { ModelSettings, WebSearchSettings } from './panels';
 import type {
   CacheStats, McpSourceView, SearchHit, Status, UsageData,
 } from './api';
 
-export type SettingsTab = 'model' | 'web' | 'mcp' | 'tiers' | 'layout' | 'system';
+export type SettingsTab = 'model' | 'web' | 'mcp' | 'tiers' | 'semantic' | 'layout' | 'system';
 
 interface SettingsCenterProps {
   status: Status | null;
@@ -16,6 +17,7 @@ interface SettingsCenterProps {
   onModelSave: (patch: { baseUrl: string; model: string; apiKey?: string }) => Promise<void>;
   onWebChanged: () => void;
   onTierOrderChanged: () => void;
+  onSemanticChanged: () => void;
   onExportLayoutChanged: () => void;
   mcpSources: McpSourceView[];
   onAdd: (body: Record<string, unknown>) => Promise<void>;
@@ -33,12 +35,13 @@ const TABS: Array<{ key: SettingsTab; label: string; hint: string; icon: string 
   { key: 'web', label: '联网核查', hint: '最低优先级 · 默认关闭', icon: 'W' },
   { key: 'mcp', label: 'MCP 知识源', hint: '外部知识库', icon: 'S' },
   { key: 'tiers', label: '核查顺序', hint: '四级优先级', icon: '⇅' },
+  { key: 'semantic', label: '语义检索', hint: '向量召回 · 换说法可找', icon: '∿' },
   { key: 'layout', label: '导出版式', hint: '字体 · 行距 · 页边距', icon: 'T' },
   { key: 'system', label: '系统与用量', hint: '状态 · 缓存 · 额度', icon: '≡' },
 ];
 
 export default function SettingsCenter({
-  status, initialTab = 'model', onClose, onModelSave, onWebChanged, onTierOrderChanged, onExportLayoutChanged,
+  status, initialTab = 'model', onClose, onModelSave, onWebChanged, onTierOrderChanged, onSemanticChanged, onExportLayoutChanged,
   mcpSources, onAdd, onRemove, onToggle, onTest,
   usage, cacheStats, onRefreshUsage, onClearCache,
 }: SettingsCenterProps) {
@@ -55,6 +58,7 @@ export default function SettingsCenter({
     web: webActive ? 'ON' : 'OFF',
     mcp: `${mcpSources.filter((s) => s.enabled).length}/${mcpSources.length}`,
     tiers: '',
+    semantic: status?.semantic?.enabled ? 'ON' : 'OFF',
     layout: status?.exportLayout?.layout?.preset === 'gov' ? '公文'
       : status?.exportLayout?.layout?.preset === 'standard' ? '通用' : '自定义',
     system: '',
@@ -132,6 +136,15 @@ export default function SettingsCenter({
                   <p className="hint">调整证据来源的优先级阶梯；默认 项目库 ＞ 通用库 ＞ 外部 MCP ＞ 联网。</p>
                 </div>
                 <TierOrderSettings onChanged={onTierOrderChanged} />
+              </section>
+            )}
+            {tab === 'semantic' && (
+              <section className="settings-section">
+                <div className="settings-section-head">
+                  <h4>语义检索</h4>
+                  <p className="hint">字面检索之外的增强通道：按语义相似度召回，复杂句与改写句更易命中原文。默认关闭。</p>
+                </div>
+                <SemanticSettings onChanged={onSemanticChanged} />
               </section>
             )}
             {tab === 'layout' && (

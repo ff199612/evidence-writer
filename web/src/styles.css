@@ -1329,3 +1329,35 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--paper); color: var(--ink); font-size: 12px;
 }
+
+/* ---- Semantic (vector) retrieval settings ---- */
+.semantic-settings { display: flex; flex-direction: column; gap: 14px; }
+.semantic-toggle-row {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+  padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper);
+}
+.semantic-toggle-row strong { font-size: 13px; color: var(--ink); }
+.semantic-toggle-row .hint { margin: 5px 0 0; font-size: 11px; line-height: 1.6; color: var(--muted); }
+.toggle-btn {
+  flex: none; padding: 7px 14px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--paper); color: var(--ink-soft); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.toggle-btn.on { background: var(--red); border-color: var(--red); color: #fff; }
+.toggle-btn:disabled { opacity: .55; cursor: not-allowed; }
+.semantic-info-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px;
+}
+.semantic-info-grid > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.semantic-info-grid span { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.semantic-info-grid strong { font-size: 12px; color: var(--ink); font-weight: 600; word-break: break-all; }
+.semantic-index-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.semantic-index-row > span { font-size: 11.5px; color: var(--ink-soft); }
+.semantic-index-bar {
+  flex: 1; min-width: 120px; height: 8px; border-radius: 5px;
+  background: var(--line); overflow: hidden;
+}
+.semantic-index-fill { height: 100%; background: var(--red); transition: width .3s ease; }
+.semantic-message {
+  margin: 0; padding: 9px 12px; border-radius: 7px; font-size: 11.5px; line-height: 1.6;
+  background: var(--purple-soft); color: var(--ink);
+}

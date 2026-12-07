@@ -13,6 +13,8 @@ import { EXTERNAL_ID_BASE, SAG_ID_BASE } from '../db.js';
 import { chatJson, checkModelConfig, type ChatResult } from '../model.js';
 import { defaultWebSearchConfig, searchWeb, type WebSearchConfig } from '../web-search.js';
 import { DEFAULT_TIER_ORDER, type EvidenceTier as OrderedTier } from '../retrieval.js';
+import { rewriteQueries, isComplexQuery } from '../query-rewrite.js';
+import { semanticSearch } from '../embedding.js';
 
 /** Tests and older callers may construct AppConfig without the optional web tier. */
 function webConfig(ctx: ToolContext): WebSearchConfig {
@@ -500,6 +502,8 @@ interface EvidenceScopeInput {
   includeSag?: boolean;
   includeWeb?: boolean;
   source?: 'local' | 'sag' | 'both';
+  /** Enable LLM query rewriting + semantic vector recall (verify_claim only). */
+  enhanceRetrieval?: boolean;
 }
 
 function defaultTiers(input: EvidenceScopeInput): EvidenceTier[] {
@@ -636,6 +640,10 @@ interface RetrievalTrace {
   usedKeywords: string[];
   /** Number of SAG2-style multi-hop expansion rounds actually executed. */
   hops: number;
+  /** LLM-produced paraphrase search angles (retrieval only, never evidence). */
+  rewritten?: string[];
+  /** Semantic-vector recall actually contributed passage ids. */
+  semanticHits?: number;
 }
 
 /**
@@ -784,6 +792,45 @@ async function collectEvidence(
               }
             }
           }
+          // LLM query rewriting: for complex claims, ask the model for several
+          // paraphrased retrieval angles, then FTS each and merge. These are
+          // SEARCH QUERIES only — never evidence, never a citation. rewriteQueries
+          // silently returns [] on any failure, so the literal path is authoritative.
+          if (input.enhanceRetrieval === true && isComplexQuery(query) && !input.passageIds?.length && checkModelConfig(ctx.config).available) {
+            const rewritten = await rewriteQueries(query, ctx.store, ctx.config);
+            if (rewritten.queries.length > 0) {
+              if (trace) trace.rewritten = rewritten.queries;
+              for (const angle of rewritten.queries) {
+                const angleFts = escapeFtsQuery(angle);
+                for (const scope of localTiersInOrder) {
+                  const scopedIds = localIdsFor(scope);
+                  if (scopedIds.length === 0) continue;
+                  for (const row of ctx.store.searchPassages(angleFts, needed, { libraryIds: scopedIds })) {
+                    if (!ids.includes(row.id)) ids.push(row.id);
+                  }
+                }
+              }
+            }
+          }
+
+          // Local semantic-vector recall (opt-in in Settings). Ranks passages by
+          // embedding cosine similarity so a paraphrased claim still finds its
+          // source. Fully failure-isolated: no ids on error, main path unaffected.
+          if (input.enhanceRetrieval === true && ctx.config.semantic?.enabled === true && !input.passageIds?.length) {
+            try {
+              const scopes = localTiersInOrder
+                .flatMap((scope) => localIdsFor(scope));
+              const sem = await semanticSearch(query, ctx.store, ctx.config, {
+                libraryIds: scopes.length ? scopes : undefined,
+                limit: needed,
+              });
+              for (const id of sem.ids) if (!ids.includes(id)) ids.push(id);
+              if (trace) trace.semanticHits = sem.ids.length;
+            } catch {
+              // Semantic tier is an enhancement; never break verification.
+            }
+          }
+
           if (trace && ids.length > 0 && ids.length < enough && !input.passageIds?.length) {
             const localIds = ids.filter((id) => id < EXTERNAL_ID_BASE && id < SAG_ID_BASE);
             if (localIds.length > 0) {
@@ -1701,7 +1748,7 @@ export const tools: ToolDefinition[] = [
       let webKeywords: string[] = [];
       const searchQuery = parsed.query?.trim() || parsed.claim;
       const pointers = await collectEvidence(
-        { ...parsed, query: searchQuery },
+        { ...parsed, query: searchQuery, enhanceRetrieval: true },
         ctx,
         searchTrace,
       );
@@ -1863,6 +1910,10 @@ export const tools: ToolDefinition[] = [
           // sent to any search engine, so showing them misrepresents what was queried.
           keywords: webKeywords.length ? webKeywords : searchTrace.usedKeywords,
           hops: searchTrace.hops,
+          // LLM paraphrase angles and semantic-vector recall, surfaced so the UI can
+          // show that a complex claim was checked under multiple wordings.
+          rewritten: searchTrace.rewritten ?? [],
+          semanticHits: searchTrace.semanticHits ?? 0,
         },
       };
       saveVerificationCache(ctx, cacheKey, 'verify_claim', value);
