@@ -354,6 +354,7 @@ export function createWebApp(
       mode,
       recursive: body.recursive !== false,
       alsoImport: body.alsoImport === true,
+      indexOnly: body.indexOnly === true,
       libraryId: store.getLibrary(libraryId) ? libraryId : undefined,
       store, config, importOne,
     });
@@ -652,6 +653,9 @@ export function createWebApp(
     const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
       includeEvidence: req.body?.includeEvidence !== false,
       redact: req.body?.redact === true,
+      redactTerms: Array.isArray(req.body?.redactTerms)
+        ? req.body.redactTerms.filter((term: unknown) => typeof term === 'string').slice(0, 100)
+        : [],
       title: typeof req.body?.title === 'string' ? req.body.title : draft.title,
       imageResolver: (src: string) => {
         const match = /^\/api\/image\/([A-Za-z0-9._-]+)$/.exec(src);

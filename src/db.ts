@@ -12,6 +12,8 @@ export interface Library {
   name: string;
   description: string;
   scope: LibraryScope;
+  /** Rebuilt from another library (e.g. a verification bundle): not independent evidence. */
+  derived: number;
   draft_id: number | null;
   created_at: string;
 }
@@ -157,6 +159,8 @@ export interface EvidenceCard {
   source_kind: 'local' | 'sag' | ExternalKind;
   /** True when the cited passage comes from the draft's own imported source (self-certification). */
   self_reference: number;
+  /** Replay produced a quote mismatch; distinct from a missing source document. */
+  citation_invalid: number;
   source_heading: string;
   epistemic_status: EpistemicStatus;
   /** Applicability boundary / evidence still needed before the claim can be relied on. */
@@ -229,6 +233,7 @@ CREATE TABLE IF NOT EXISTS libraries (
   name TEXT NOT NULL UNIQUE,
   description TEXT NOT NULL DEFAULT '',
   scope TEXT NOT NULL DEFAULT 'general' CHECK(scope IN ('project','general','mcp')),
+  derived INTEGER NOT NULL DEFAULT 0,
   draft_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -327,6 +332,7 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   confidence REAL NOT NULL DEFAULT 0,
   source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
   self_reference INTEGER NOT NULL DEFAULT 0,
+  citation_invalid INTEGER NOT NULL DEFAULT 0,
   source_heading TEXT NOT NULL DEFAULT '',
   epistemic_status TEXT NOT NULL DEFAULT 'working_hypothesis',
   conditions TEXT NOT NULL DEFAULT '',
@@ -436,6 +442,9 @@ export class Store {
     if (!libraryColumns.some((c) => c.name === 'draft_id')) {
       this.db.exec('ALTER TABLE libraries ADD COLUMN draft_id INTEGER');
     }
+    if (!libraryColumns.some((c) => c.name === 'derived')) {
+      this.db.exec('ALTER TABLE libraries ADD COLUMN derived INTEGER NOT NULL DEFAULT 0');
+    }
     const columns = this.db.prepare('PRAGMA table_info(passages)').all() as Array<{ name: string }>;
     if (!columns.some((c) => c.name === 'page')) {
       this.db.exec('ALTER TABLE passages ADD COLUMN page INTEGER NOT NULL DEFAULT 1');
@@ -490,6 +499,9 @@ export class Store {
     if (!cardColumns.some((c) => c.name === 'conditions')) {
       this.db.exec("ALTER TABLE evidence_cards ADD COLUMN conditions TEXT NOT NULL DEFAULT ''");
     }
+    if (!cardColumns.some((c) => c.name === 'citation_invalid')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN citation_invalid INTEGER NOT NULL DEFAULT 0');
+    }
     // SQLite cannot ALTER a CHECK constraint: rebuild once so mcp/web cards can be stored.
     const cardTable = this.db.prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evidence_cards'"
@@ -515,6 +527,7 @@ export class Store {
           confidence REAL NOT NULL DEFAULT 0,
           source_kind TEXT NOT NULL DEFAULT 'local' CHECK(source_kind IN ('local','sag','mcp','web')),
           self_reference INTEGER NOT NULL DEFAULT 0,
+          citation_invalid INTEGER NOT NULL DEFAULT 0,
           source_heading TEXT NOT NULL DEFAULT '',
           epistemic_status TEXT NOT NULL DEFAULT 'working_hypothesis',
           conditions TEXT NOT NULL DEFAULT '',
@@ -528,12 +541,12 @@ export class Store {
         );
         INSERT INTO evidence_cards_v2 (id, draft_id, claim, verdict, source_document_id, source_path,
           source_file_hash, offset_start, offset_end, page, line_start, line_end, quote, confidence,
-          source_kind, self_reference, source_heading, epistemic_status, conditions,
+          source_kind, self_reference, citation_invalid, source_heading, epistemic_status, conditions,
           review_status, decision_id, suggestion, suggestion_source, suggestion_target,
           suggestion_status, created_at)
         SELECT id, draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
           offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
-          COALESCE(self_reference, 0), COALESCE(source_heading, ''),
+          COALESCE(self_reference, 0), COALESCE(citation_invalid, 0), COALESCE(source_heading, ''),
           COALESCE(epistemic_status, 'working_hypothesis'), COALESCE(conditions, ''),
           review_status, decision_id, suggestion, suggestion_source, suggestion_target,
           suggestion_status, created_at
@@ -556,11 +569,17 @@ export class Store {
     description = '',
     scope: LibraryScope = 'general',
     draftId: number | null = null,
+    derived = false,
   ): Library {
     const info = this.db
-      .prepare('INSERT INTO libraries (name, description, scope, draft_id) VALUES (?,?,?,?)')
-      .run(name, description, scope, draftId);
+      .prepare('INSERT INTO libraries (name, description, scope, draft_id, derived) VALUES (?,?,?,?,?)')
+      .run(name, description, scope, draftId, derived ? 1 : 0);
     return this.getLibrary(Number(info.lastInsertRowid))!;
+  }
+
+  /** Mark a library as rebuilt from another source so it is never counted as independent evidence. */
+  markLibraryDerived(id: number): void {
+    this.db.prepare('UPDATE libraries SET derived = 1 WHERE id = ?').run(id);
   }
 
   getLibrary(id: number): Library | undefined {
@@ -723,8 +742,8 @@ export class Store {
     query: string,
     limit = 10,
     options: { libraryId?: number; excludeLibraryId?: number; libraryIds?: number[] } = {},
-  ): Array<Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string }> {
-    type SearchRow = Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string };
+  ): Array<Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string; library_derived: number }> {
+    type SearchRow = Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string; library_derived: number };
     const filters: string[] = [];
     const filterParams: Array<string | number> = [];
     if (options.libraryId) {
@@ -745,7 +764,7 @@ export class Store {
 
     const rows = this.db.prepare(`
       SELECT p.*, d.path AS document_path, d.file_hash, d.title,
-             d.library_id, l.name AS library_name, l.scope AS library_scope,
+             d.library_id, l.name AS library_name, l.scope AS library_scope, l.derived AS library_derived,
              bm25(passages_fts) AS rank
       FROM passages_fts
       JOIN passages p ON p.id = passages_fts.rowid
@@ -766,7 +785,7 @@ export class Store {
     const likeParams = terms.flatMap((term) => [`%${term}%`, `%${term}%`]);
     const likeRows = this.db.prepare(`
       SELECT p.*, d.path AS document_path, d.file_hash, d.title,
-             d.library_id, l.name AS library_name, l.scope AS library_scope,
+             d.library_id, l.name AS library_name, l.scope AS library_scope, l.derived AS library_derived,
              100.0 AS rank
       FROM passages p
       JOIN documents d ON d.id = p.document_id
@@ -786,7 +805,7 @@ export class Store {
   addEvidenceCard(card: Omit<EvidenceCard,
     'id' | 'created_at' | 'line_start' | 'line_end' | 'review_status' | 'decision_id'
     | 'suggestion' | 'suggestion_source' | 'suggestion_target' | 'suggestion_status'
-    | 'self_reference' | 'source_heading' | 'epistemic_status' | 'conditions'
+    | 'self_reference' | 'citation_invalid' | 'source_heading' | 'epistemic_status' | 'conditions'
   > & {
     line_start?: number;
     line_end?: number;
@@ -794,6 +813,7 @@ export class Store {
     suggestion_source?: SuggestionSource;
     suggestion_target?: string;
     self_reference?: boolean;
+    citation_invalid?: boolean;
     source_heading?: string;
     epistemic_status?: EpistemicStatus;
     conditions?: string;
@@ -802,15 +822,15 @@ export class Store {
       INSERT INTO evidence_cards
         (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
          offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
-         self_reference, source_heading, epistemic_status, conditions,
+         self_reference, citation_invalid, source_heading, epistemic_status, conditions,
          suggestion, suggestion_source, suggestion_target)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       card.draft_id, card.claim, card.verdict, card.source_document_id, card.source_path,
       card.source_file_hash, card.offset_start, card.offset_end, card.page,
       card.line_start ?? 0, card.line_end ?? 0, card.quote,
       card.confidence, card.source_kind,
-      card.self_reference ? 1 : 0, card.source_heading ?? '',
+      card.self_reference ? 1 : 0, card.citation_invalid ? 1 : 0, card.source_heading ?? '',
       card.epistemic_status ?? 'working_hypothesis', card.conditions ?? '',
       card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? ''
     );
@@ -1211,6 +1231,14 @@ export class Store {
         libraryId: library?.id ?? null,
         libraryName: library?.name ?? '未知知识库',
       };
+      if (card.citation_invalid) {
+        return {
+          ...card, ...origin, stale: true,
+          staleReason: card.source_path.startsWith('bundle://') && !card.source_document_id
+            ? '核验包原文片段缺失，需重新导出核验包'
+            : '核验包引文与重建原文不匹配，需人工复核（非来源缺失）',
+        };
+      }
       if (!doc) return { ...card, ...origin, stale: true, staleReason: '来源文档已被删除' };
       if (doc.file_hash !== card.source_file_hash) {
         return { ...card, ...origin, stale: true, staleReason: '来源文件已更新，引文偏移可能失效' };

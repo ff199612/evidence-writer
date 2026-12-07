@@ -4,7 +4,9 @@ import { basename } from 'node:path';
 import type { Store } from '../db.js';
 import { sagSearch, checkSagAvailable } from '../sag.js';
 import { extractPdf, checkPdfExtractor } from '../pdf.js';
-import { chunkPdfPages } from '../chunk.js';
+import { chunkPdfPages, chunksToSearchText } from '../chunk.js';
+import { normalizePdfPageText, assessTextQuality } from '../pdf-text.js';
+import { ocrLanguageAvailable, recognizePages } from '../ocr.js';
 import { fileHash } from '../db.js';
 import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus, EpistemicStatus } from '../db.js';
 import { EXTERNAL_ID_BASE, SAG_ID_BASE } from '../db.js';
@@ -41,8 +43,19 @@ function parseJsonObject(raw: string): Record<string, string> {
   catch { return {}; }
 }
 
-function localHit(row: { library_scope: string; library_id: number; library_name: string }, source: 'local') {
-  return { ...row, source, tier: row.library_scope === 'project' ? 'project' : 'general' };
+function localHit(
+  row: { library_scope: string; library_id: number; library_name: string; library_derived?: number },
+  source: 'local',
+) {
+  const derived = Boolean(row.library_derived);
+  return {
+    ...row,
+    source,
+    tier: derived ? 'derived' : row.library_scope === 'project' ? 'project' : 'general',
+    derived,
+    independent: !derived,
+    tierLabel: derived ? '派生／不可独立佐证' : undefined,
+  };
 }
 
 export interface ToolContext {
@@ -119,6 +132,12 @@ const importPdfSchema = z.object({
   path: z.string().min(1).describe('Absolute path to the PDF file'),
   title: z.string().optional().describe('Override title (default: filename)'),
   targetChunkSize: z.number().int().min(400).max(6000).default(1600),
+  ocrPages: z.string().max(200).optional()
+    .describe('Optional 1-based page range to OCR, e.g. "1-5,9". Required when the PDF text layer is unreadable.'),
+  ocrLanguage: z.enum(['chi_sim', 'chi_tra']).default('chi_sim')
+    .describe('OCR language for the selected pages; use chi_tra for traditional-Chinese annual reports.'),
+  allowUnreadable: z.boolean().default(false)
+    .describe('Override the garbage-text guard. Off by default: unreadable text is never silently indexed.'),
 });
 
 const verifyClaimSchema = z.object({
@@ -312,8 +331,10 @@ function chunkText(text: string, size: number): Array<{ offset: number; text: st
     const isHeading = block.text.length <= 120 && !/[。；;！？!?]$/.test(block.text)
       && /^(?:[一二三四五六七八九十百]+[、.．]|第[一二三四五六七八九十百\d]+[章节篇部]|\d+(?:\.\d+){0,3}[\s、.]|#{1,6}\s|[A-Z][A-Z\s]{4,60}$|[^。；;！？!?\n]{2,24}$)/.test(block.text);
     if (isHeading && buffer.length >= Math.min(size, 320)) flush();
-    const candidate = buffer ? `${buffer}\n\n${block.text}` : block.text;
-    if (candidate.length > size && buffer.length >= Math.min(size, 320)) {
+
+    // A single block can be longer than the requested size (PDF/OCR extractions often
+    // contain no blank lines at all). Split it on its own, independently of the buffer.
+    if (block.text.length > size) {
       flush();
       let rest = block.text;
       while (rest.length > size) {
@@ -324,8 +345,15 @@ function chunkText(text: string, size: number): Array<{ offset: number; text: st
       buffer = rest;
       bufferOffset = block.offset + (block.text.length - rest.length);
     } else {
-      if (!buffer) bufferOffset = block.offset;
-      buffer = candidate;
+      const candidate = buffer ? `${buffer}\n\n${block.text}` : block.text;
+      if (candidate.length > size && buffer.length >= Math.min(size, 320)) {
+        flush();
+        buffer = block.text;
+        bufferOffset = block.offset;
+      } else {
+        if (!buffer) bufferOffset = block.offset;
+        buffer = candidate;
+      }
     }
     if (isHeading) currentHeading = block.text.replace(/^#{1,6}\s*/, '');
   }
@@ -340,6 +368,26 @@ function findSentenceCut(text: string, size: number): number {
     if (at >= Math.max(20, Math.floor(size * 0.5))) return at + marker.length;
   }
   return size;
+}
+
+/** Parse a compact 1-based page selection such as "1-5,9,12". */
+function parsePageRangeSpec(spec: string | undefined): number[] {
+  if (!spec?.trim()) return [];
+  const pages = new Set<number>();
+  for (const part of spec.split(',')) {
+    const value = part.trim();
+    if (!value) continue;
+    const range = /^(\d+)\s*-\s*(\d+)$/.exec(value);
+    if (range) {
+      const start = Math.max(1, Number(range[1]));
+      const end = Math.max(start, Number(range[2]));
+      for (let page = start; page <= Math.min(end, start + 500); page += 1) pages.add(page);
+    } else if (/^\d+$/.test(value)) {
+      const page = Number(value);
+      if (page > 0) pages.add(page);
+    }
+  }
+  return [...pages].sort((a, b) => a - b);
 }
 
 function escapeFtsQuery(query: string): string {
@@ -437,7 +485,18 @@ function resolveLocalLibraryIds(input: EvidenceScopeInput, ctx: ToolContext, tie
  *   project library > general library > external MCP (live) > web (live, opt-in)
  *   SAG Wiki is an independent local tier and is collected alongside the ladder.
  */
-async function collectEvidence(input: EvidenceScopeInput, ctx: ToolContext): Promise<EvidencePointer[]> {
+function queryKeywords(query: string): string[] {
+  return extractKeywords(query, 6)
+    .map((term) => term.trim())
+    .filter((term) => term.length >= 2)
+    .slice(0, 6);
+}
+
+async function collectEvidence(
+  input: EvidenceScopeInput,
+  ctx: ToolContext,
+  trace?: { usedKeywords: string[] },
+): Promise<EvidencePointer[]> {
   let ids = input.passageIds ?? [];
   if (ids.length === 0) {
     const query = input.query?.trim();
@@ -472,6 +531,22 @@ async function collectEvidence(input: EvidenceScopeInput, ctx: ToolContext): Pro
       const generalIds = localIdsFor('general');
       if (generalIds.length > 0) {
         ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: generalIds }).map((row) => row.id));
+      }
+    }
+
+    // 2b) A full sentence is one FTS token under unicode61. Retry local tiers with
+    // extracted keywords when the literal sentence found nothing; explicit
+    // passageIds and tier priority are unchanged.
+    if (ids.length === 0 && query.length >= 8) {
+      const keywords = queryKeywords(query);
+      if (keywords.length > 0) {
+        if (trace) trace.usedKeywords = keywords;
+        const keywordFts = escapeFtsQuery(keywords.join(' '));
+        for (const scope of ['project', 'general'] as const) {
+          const scopedIds = localIdsFor(scope);
+          if (scopedIds.length === 0) continue;
+          ids.push(...ctx.store.searchPassages(keywordFts, needed, { libraryIds: scopedIds }).map((row) => row.id));
+        }
       }
     }
 
@@ -825,6 +900,7 @@ function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unk
     page: card.page,
     sourceKind: card.source_kind,
     selfReference: Boolean(card.self_reference),
+    citationInvalid: Boolean(card.citation_invalid),
     sourceHeading: card.source_heading,
     epistemicStatus: card.epistemic_status,
     conditions: card.conditions,
@@ -994,26 +1070,73 @@ export const tools: ToolDefinition[] = [
       const extractor = checkPdfExtractor(ctx.config);
       if (!extractor.available) throw new Error(extractor.message);
 
-      const extraction = await extractPdf(ctx.config, parsed.path);
+      const ocrPages = parsePageRangeSpec(parsed.ocrPages);
+      if (ocrPages.length > 0 && !ocrLanguageAvailable(parsed.ocrLanguage)) {
+        throw new Error(`缺少 ${parsed.ocrLanguage} OCR 语言包，请先安装 @tesseract.js-data/${parsed.ocrLanguage}`);
+      }
+      const extraction = await extractPdf(ctx.config, parsed.path, { renderPages: ocrPages });
       if (!extraction.ok) throw new Error(extraction.error ?? 'PDF extraction failed');
 
-      const chunks = chunkPdfPages(extraction.pages, { targetSize: parsed.targetChunkSize });
-      const searchableText = extraction.text;
+      const rawQuality = extraction.quality ?? assessTextQuality(extraction.text);
+      if (!parsed.allowUnreadable && !rawQuality.readable && ocrPages.length === 0) {
+        throw new Error(
+          `此 PDF 文本层不可读（常用字符占比 ${rawQuality.readableRatio}，乱码占比 ${rawQuality.garbledRatio}），未建立索引。` +
+          '请用 ocrPages 指定页码范围（如 "1-5,9"）走本地 OCR；确需强制导入可读文本层以外的字符时设置 allowUnreadable=true。'
+        );
+      }
+
+      // P1-2: merge PDF hard wraps and drop page-number / dotted-TOC noise before chunking.
+      let pages = extraction.pages.map((page) => ({
+        ...page,
+        text: normalizePdfPageText(page.text),
+      }));
+      let ocrUsed: number[] = [];
+      if (ocrPages.length > 0) {
+        const wanted = new Set(ocrPages);
+        const images = extraction.images.filter((image) => wanted.has(image.page));
+        if (images.length === 0) {
+          throw new Error(`所选页码 ${parsed.ocrPages} 没有可渲染的图像，OCR 未执行`);
+        }
+        const recognized = await recognizePages(images, parsed.ocrLanguage);
+        const byPage = new Map(recognized.map((item) => [item.page, item.text]));
+        pages = pages.map((page) => {
+          const text = byPage.get(page.page);
+          return text ? { ...page, text, quality: assessTextQuality(text) } : page;
+        });
+        ocrUsed = recognized.map((item) => item.page).sort((a, b) => a - b);
+      }
+
+      const readableAfter = assessTextQuality(pages.map((page) => page.text).join('\n'));
+      if (!parsed.allowUnreadable && !readableAfter.readable) {
+        throw new Error(
+          `OCR 后文本仍不可读（常用字符占比 ${readableAfter.readableRatio}，乱码占比 ${readableAfter.garbledRatio}），未建立索引。`
+        );
+      }
+
+      const chunks = chunkPdfPages(pages, { targetSize: parsed.targetChunkSize });
+      // Offsets are relative to this exact string, keeping citation verification consistent.
+      const searchableText = chunksToSearchText(chunks);
       const title = parsed.title ?? basename(parsed.path);
       const doc = ctx.store.upsertDocument(parsed.libraryId, parsed.path, title, searchableText);
       ctx.store.insertPassages(doc.id, chunks);
 
-      const pages = [...new Set(chunks.map((c) => c.page))].sort((a, b) => a - b);
+      const pageRange = [...new Set(chunks.map((c) => c.page))].sort((a, b) => a - b);
       return {
         documentId: doc.id,
         libraryId: library.id,
         title,
         pageCount: extraction.pageCount,
-        charCount: extraction.charCount,
+        charCount: searchableText.length,
         chunks: chunks.length,
-        pageRange: pages.length ? [pages[0], pages[pages.length - 1]] : [],
+        pageRange: pageRange.length ? [pageRange[0], pageRange[pageRange.length - 1]] : [],
         fileHash: fileHash(readFileSync(parsed.path)),
         headings: [...new Set(chunks.map((c) => c.heading).filter(Boolean))].slice(0, 50),
+        textQuality: readableAfter,
+        ocrPages: ocrUsed,
+        ocrLanguage: ocrUsed.length ? parsed.ocrLanguage : undefined,
+        warning: ocrUsed.length
+          ? '所选页由本地 OCR 重建，OCR 结果可能存在识别误差，引用前请人工复核。'
+          : 'PDF 硬换行已按段落合并，页码与目录点线已过滤；证据偏移指向归一化后的文本。',
       };
     },
   },
@@ -1121,6 +1244,9 @@ export const tools: ToolDefinition[] = [
             tiers[tier].push({
               source: 'local',
               tier,
+              derived: Boolean(library.derived),
+              independent: !library.derived,
+              tierLabel: library.derived ? '派生／不可独立佐证' : undefined,
               libraryId: library.id,
               libraryName: library.name,
               passageId: row.id,
@@ -1261,7 +1387,12 @@ export const tools: ToolDefinition[] = [
         return { ok: false, error: modelStatus.message, hint: 'Set OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY. Local OpenAI-compatible servers (Ollama, vLLM, LM Studio) work too.' };
       }
 
-      const pointers = await collectEvidence(parsed, ctx);
+      const searchTrace = { usedKeywords: [] as string[] };
+      const pointers = await collectEvidence(
+        { ...parsed, query: parsed.query ?? parsed.claim },
+        ctx,
+        searchTrace,
+      );
       markSelfReference(pointers, parsed.draftId, ctx);
       if (pointers.length === 0) {
         return {
@@ -1271,6 +1402,7 @@ export const tools: ToolDefinition[] = [
           reason: 'No local evidence passages were found. Import a document or supply passageIds from search_evidence.',
           evidenceCards: [],
           rejected: [],
+          search: { query: parsed.query ?? parsed.claim, keywords: [] as string[] },
           model: { model: modelStatus.model, skipped: true },
         };
       }
@@ -1365,6 +1497,7 @@ export const tools: ToolDefinition[] = [
         })),
         model: modelMeta(result),
         cache: { hit: false },
+        search: { query: parsed.query ?? parsed.claim, keywords: searchTrace.usedKeywords },
       };
       saveVerificationCache(ctx, cacheKey, 'verify_claim', value);
       return value;
@@ -2388,10 +2521,17 @@ export const tools: ToolDefinition[] = [
       if (evidence.length === 0) return { ok: false, error: '核验包没有可重建的原文片段' };
 
       let libraryId = parsed.targetLibraryId;
+      let derivedLibrary = false;
       if (!libraryId || !ctx.store.getLibrary(libraryId)) {
         const existing = ctx.store.listLibraries('general').find((lib) => lib.name === '核验包导入');
-        libraryId = (existing ?? ctx.store.createLibrary('核验包导入')).id;
+        if (existing) {
+          libraryId = existing.id;
+        } else {
+          libraryId = ctx.store.createLibrary('核验包导入', '由核验包重建的派生证据，不可独立佐证', 'general', null, true).id;
+          derivedLibrary = true;
+        }
       }
+      if (derivedLibrary) ctx.store.markLibraryDerived(libraryId);
       const stamp = String(bundle.exportedAt ?? Date.now()).replace(/[^\w-]/g, '_');
       const idMap = new Map<number, number>();
       for (const item of evidence) {
@@ -2437,28 +2577,34 @@ export const tools: ToolDefinition[] = [
           ? '核验包引文与原文不匹配，需人工复核'
           : '由核验包原文机械回验，未经过模型语义判断，需人工复核';
         const first = validation.accepted[0];
+        // Always point at the rebuilt passage, even when the quote failed validation.
+        // A mismatch is a citation problem, not a deleted source file.
+        const anchor = first?.pointer ?? pointers.find((pointer) => pointer.passageId === newId);
+        const sourceMissing = !anchor;
+        const citationInvalid = validation.accepted.length === 0;
         const card = ctx.store.addEvidenceCard({
           draft_id: parsed.draftId ?? null,
           claim: claim || '（未提供论断）',
           verdict,
-          source_document_id: first?.pointer.documentId ?? null,
-          source_path: first?.pointer.path ?? 'bundle://missing',
-          source_file_hash: first?.pointer.fileHash ?? '',
-          offset_start: first?.pointer.offsetStart ?? 0,
-          offset_end: first?.pointer.offsetEnd ?? 0,
-          page: first?.pointer.page ?? 1,
+          source_document_id: anchor?.documentId ?? null,
+          source_path: anchor?.path ?? 'bundle://missing',
+          source_file_hash: anchor?.fileHash ?? '',
+          offset_start: anchor?.offsetStart ?? 0,
+          offset_end: anchor?.offsetEnd ?? 0,
+          page: anchor?.page ?? 1,
           quote: first?.quote ?? quote,
           confidence: first ? 1 : 0,
           source_kind: 'local',
-          line_start: first?.pointer.lineStart ?? 0,
-          line_end: first?.pointer.lineEnd ?? 0,
+          line_start: anchor?.lineStart ?? 0,
+          line_end: anchor?.lineEnd ?? 0,
           suggestion: '',
           suggestion_source: '',
           suggestion_target: '',
           epistemic_status: status,
           conditions,
+          citation_invalid: citationInvalid,
         });
-        cards.push(publicCard(card, Boolean(first?.quoteExact)));
+        cards.push({ ...publicCard(card, Boolean(first?.quoteExact)), citationInvalid, sourceMissing });
         results.push({
           claim,
           quote,
@@ -2467,6 +2613,8 @@ export const tools: ToolDefinition[] = [
           reVerifiedVerdict: verdict,
           reVerifiedStatus: status,
           changed: item.verdict !== verdict || item.epistemicStatus !== status,
+          citationInvalid,
+          sourceMissing,
           conditions,
           rejected: validation.rejected,
         });

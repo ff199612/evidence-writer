@@ -852,13 +852,17 @@ export default function App() {
   }, [cards]);
 
   const [redactExport, setRedactExport] = useState(false);
+  const [redactTerms, setRedactTerms] = useState('');
 
   const exportDocx = async () => {
     if (!draftId) return;
     try {
       await download(
         '/api/export/docx',
-        { draftId, title: draftTitle, includeEvidence: true, redact: redactExport },
+        {
+          draftId, title: draftTitle, includeEvidence: true, redact: redactExport,
+          redactTerms: redactTerms.split(/[,，;；\n]/).map((term) => term.trim()).filter(Boolean),
+        },
         `${draftTitle || 'draft'}.docx`
       );
       setNotice(redactExport
@@ -892,10 +896,17 @@ export default function App() {
               <button type="button" className="action-btn small subtle" onClick={() => setSourcesOpen(true)}>知识源</button>
               <button type="button" className="action-btn small subtle" onClick={() => { setAskSelection(''); setAskMessages([]); setAskOpen(true); }}>Ask</button>
               <button type="button" className="action-btn small subtle" onClick={() => window.print()}>导出 PDF</button>
-              <label className="redact-toggle" title="本地规则脱敏：手机号、证件号、账号、邮箱、机构分支、姓名；不联网">
+              <label className="redact-toggle" title="本地规则脱敏：手机号、证件号、账号、邮箱、学号工号、机构院系、姓名；不联网">
                 <input type="checkbox" checked={redactExport} onChange={(event) => setRedactExport(event.target.checked)} />
                 脱敏
               </label>
+              <input
+                className="redact-terms"
+                value={redactTerms}
+                onChange={(event) => setRedactTerms(event.target.value)}
+                placeholder="自定义词，逗号分隔"
+                title="自定义脱敏词（姓名、学号、客户名等），仅在本地生效；不替代保密审查"
+              />
               <button type="button" className="action-btn small subtle" onClick={exportDocx}>导出 DOCX</button>
             </>
           )}
@@ -933,14 +944,16 @@ export default function App() {
           onManageLibraries={() => switchPage('library')}
           activeTiers={activeTiers}
           onToggleTier={toggleTier}
-          onImportPdf={async (path) => {
+          onImportPdf={async (path, options) => {
             if (!activeLibraryId) return;
             setBusy(true);
             try {
-              const result = await post<{ chunks: number; pageCount: number }>('/api/import/pdf', {
+              const result = await post<{ chunks: number; pageCount: number; ocrPages?: number[] }>('/api/import/pdf', {
                 libraryId: activeLibraryId, path,
+                ocrPages: options?.ocrPages,
+                ocrLanguage: options?.ocrLanguage ?? 'chi_sim',
               });
-              setNotice(`已导入 PDF：${result.pageCount} 页 / ${result.chunks} 块`);
+              setNotice(`已导入 PDF：${result.pageCount} 页 / ${result.chunks} 块${result.ocrPages?.length ? `（OCR ${result.ocrPages.length} 页）` : ''}`);
               refreshLibraries();
             } catch (error) {
               setNotice(String(error));

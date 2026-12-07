@@ -4,6 +4,7 @@ import { unzipSync, strFromU8 } from 'fflate';
 import type { AppConfig } from './config.js';
 import { fileHash, type Store } from './db.js';
 import { extractPdf } from './pdf.js';
+import { assessTextQuality, normalizePdfPageText } from './pdf-text.js';
 
 /** Batch import of existing documents and manuscripts. No model calls are made here. */
 
@@ -16,6 +17,11 @@ export interface ParagraphInput {
   text: string;
   heading?: boolean;
   level?: number;
+  /** Pre-rendered trusted HTML for block structures such as tables and code fences. */
+  html?: string;
+  block?: 'paragraph' | 'heading' | 'table' | 'code' | 'list' | 'quote';
+  /** Character offset in the source file; kept for audit even when the HTML is pre-rendered. */
+  offset?: number;
 }
 
 export interface PlannedImport {
@@ -243,6 +249,136 @@ export function paragraphize(text: string): ParagraphInput[] {
   return paragraphs;
 }
 
+const TABLE_DELIMITER = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+
+function splitTableRow(line: string): string[] {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+}
+
+/**
+ * Markdown-aware block parser. Headings, tables, code fences, lists and quotes
+ * become real HTML blocks; each entry keeps the original source offset so a
+ * downstream citation can still be traced back to the file.
+ */
+export function paragraphizeMarkdown(text: string): ParagraphInput[] {
+  const source = text.replace(/\r/g, '');
+  const lines = source.split('\n');
+  const offsets: number[] = [];
+  let running = 0;
+  for (const line of lines) {
+    offsets.push(running);
+    running += line.length + 1;
+  }
+  const output: ParagraphInput[] = [];
+  const isBlockStart = (line: string, index: number): boolean => {
+    const value = line.trim();
+    if (!value) return false;
+    if (/^(#{1,6})\s+/.test(value) || /^```/.test(value) || /^>\s?/.test(value)) return true;
+    if (/^\s*(?:[-*+]|\d+\.)\s+/.test(line)) return true;
+    return Boolean(lines[index + 1] && TABLE_DELIMITER.test(lines[index + 1]));
+  };
+
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    const offset = offsets[index];
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+
+    const fence = /^```\s*([\w+-]*)/.exec(line.trim());
+    if (fence) {
+      const code: string[] = [];
+      index += 1;
+      while (index < lines.length && !/^```/.test(lines[index].trim())) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      if (index < lines.length) index += 1;
+      const language = fence[1] ? ` class="language-${escapeHtml(fence[1])}"` : '';
+      output.push({
+        text: code.join('\n'), offset,
+        html: `<pre><code${language}>${escapeHtml(code.join('\n'))}</code></pre>`,
+        block: 'code',
+      });
+      continue;
+    }
+
+    const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (heading) {
+      const level = Math.min(4, Math.max(1, heading[1].length));
+      const value = heading[2].trim();
+      output.push({ text: value, heading: true, level, offset, block: 'heading' });
+      index += 1;
+      continue;
+    }
+
+    if (lines[index + 1] && TABLE_DELIMITER.test(lines[index + 1]) && line.includes('|')) {
+      const headers = splitTableRow(line);
+      index += 2;
+      const rows: string[][] = [];
+      while (index < lines.length && lines[index].includes('|') && lines[index].trim()) {
+        rows.push(splitTableRow(lines[index]));
+        index += 1;
+      }
+      const head = headers.map((cell) => `<th>${renderInlineMarkdown(cell)}</th>`).join('');
+      const body = rows.map((row) => `<tr>${headers.map((_, column) => `<td>${renderInlineMarkdown(row[column] ?? '')}</td>`).join('')}</tr>`).join('');
+      const tableText = [headers.join(' | '), ...rows.map((row) => row.join(' | '))].join('\n');
+      output.push({
+        text: tableText, offset, block: 'table',
+        html: `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`,
+      });
+      continue;
+    }
+
+    if (/^>\s?/.test(line.trim())) {
+      const quoted: string[] = [];
+      while (index < lines.length && /^>\s?/.test(lines[index].trim())) {
+        quoted.push(lines[index].trim().replace(/^>\s?/, ''));
+        index += 1;
+      }
+      output.push({
+        text: quoted.join('\n'), offset, block: 'quote',
+        html: `<blockquote>${quoted.map((item) => renderInlineMarkdown(item)).join('<br>')}</blockquote>`,
+      });
+      continue;
+    }
+
+    const listMatch = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(line);
+    if (listMatch) {
+      const ordered = /\d+\./.test(listMatch[2]);
+      const items: string[] = [];
+      while (index < lines.length) {
+        const item = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(lines[index]);
+        if (!item || (/\d+\./.test(item[2]) !== ordered)) break;
+        items.push(item[3]);
+        index += 1;
+      }
+      const tag = ordered ? 'ol' : 'ul';
+      output.push({
+        text: items.join('\n'), offset, block: 'list',
+        html: `<${tag}>${items.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join('')}</${tag}>`,
+      });
+      continue;
+    }
+
+    const paragraphLines: string[] = [];
+    while (index < lines.length && lines[index].trim() && !isBlockStart(lines[index], index)) {
+      paragraphLines.push(lines[index].trim());
+      index += 1;
+    }
+    if (paragraphLines.length > 0) {
+      for (const entry of expandBlock(paragraphLines.join('\n'))) {
+        output.push({ ...entry, offset });
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return output;
+}
+
 /** Separate a trailing bibliography from the manuscript body. */
 export function splitReferences(paragraphs: ParagraphInput[]): {
   body: ParagraphInput[]; references: string[];
@@ -287,6 +423,7 @@ export function renderInlineMarkdown(value: string): string {
 function balanceStrongMarkers(paragraphs: ParagraphInput[]): ParagraphInput[] {
   let open = false;
   return paragraphs.map((paragraph) => {
+    if (paragraph.html) return paragraph;
     let text = paragraph.text;
     const count = (text.match(/\*\*/g) ?? []).length;
     if (!open) {
@@ -306,6 +443,7 @@ function balanceStrongMarkers(paragraphs: ParagraphInput[]): ParagraphInput[] {
 
 export function paragraphsToHtml(paragraphs: ParagraphInput[]): string {
   return balanceStrongMarkers(paragraphs).map((paragraph) => {
+    if (paragraph.html) return paragraph.html;
     const html = renderInlineMarkdown(paragraph.text);
     if (!paragraph.heading) return `<p>${html}</p>`;
     const level = Math.min(4, Math.max(1, paragraph.level ?? 2));
@@ -317,8 +455,15 @@ function titleFromFile(path: string): string {
   return basename(path).replace(/\.(pdf|docx|md|markdown|txt)$/i, '');
 }
 
-/** Extract editable manuscript text from a supported local document. */
-export async function parseDocument(config: AppConfig, path: string): Promise<ParsedDocument> {
+/**
+ * Extract editable manuscript text from a supported local document.
+ * `indexOnly` skips building the editor HTML for long reference documents.
+ */
+export async function parseDocument(
+  config: AppConfig,
+  path: string,
+  options: { indexOnly?: boolean } = {},
+): Promise<ParsedDocument> {
   const type = typeOf(path);
   if (type === 'missing' || type === 'unsupported') {
     throw new Error(type === 'missing' ? `路径不存在：${path}` : `不支持的文件类型：${path}`);
@@ -327,11 +472,23 @@ export async function parseDocument(config: AppConfig, path: string): Promise<Pa
   if (type === 'pdf') {
     const extraction = await extractPdf(config, path);
     if (!extraction.ok) throw new Error(extraction.error ?? 'PDF 提取失败');
-    const paragraphs = paragraphize(extraction.text);
+    const quality = extraction.quality ?? assessTextQuality(extraction.text);
+    if (!quality.readable) {
+      throw new Error(
+        `此 PDF 文本层不可读（常用字符占比 ${quality.readableRatio}，乱码占比 ${quality.garbledRatio}），未载入正文。` +
+        '请在证据库导入时指定 OCR 页范围，或先转换为可读文本。'
+      );
+    }
+    const normalized = extraction.pages
+      .map((page) => normalizePdfPageText(page.text))
+      .filter(Boolean)
+      .join('\n\n');
+    const paragraphs = paragraphize(normalized);
     const split = splitReferences(paragraphs);
     return {
-      path, title, kind: 'pdf', text: extraction.text, paragraphs,
-      bodyHtml: paragraphsToHtml(split.body), references: split.references.join('\n\n'),
+      path, title, kind: 'pdf', text: normalized, paragraphs,
+      bodyHtml: options.indexOnly ? '' : paragraphsToHtml(split.body),
+      references: split.references.join('\n\n'),
       pageCount: extraction.pageCount,
     };
   }
@@ -345,11 +502,13 @@ export async function parseDocument(config: AppConfig, path: string): Promise<Pa
     };
   }
   const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
-  const paragraphs = paragraphize(text);
+  const markdown = /\.md$/i.test(extname(path)) || /\.markdown$/i.test(extname(path));
+  const paragraphs = markdown ? paragraphizeMarkdown(text) : paragraphize(text);
   const split = splitReferences(paragraphs);
   return {
     path, title, kind: 'text', text, paragraphs,
-    bodyHtml: paragraphsToHtml(split.body), references: split.references.join('\n\n'),
+    bodyHtml: options.indexOnly ? '' : paragraphsToHtml(split.body),
+    references: split.references.join('\n\n'),
     pageCount: 0,
   };
 }
@@ -370,6 +529,8 @@ export interface StartImportOptions {
   mode: 'evidence' | 'draft';
   recursive: boolean;
   alsoImport: boolean;
+  /** Long reference documents: index as evidence only, never load into the editor. */
+  indexOnly?: boolean;
   libraryId?: number;
   store: Store;
   config: AppConfig;
@@ -405,8 +566,24 @@ export function startImportJob(options: StartImportOptions): ImportJob {
           continue;
         }
         try {
-          const parsed = await parseDocument(options.config, file.path);
-          const item: ImportJobItem = { path: file.path, title: parsed.title, status: 'ok' };
+          // indexOnly in evidence mode avoids parsing hundreds of pages into editor HTML.
+          const parsed = options.indexOnly && options.mode === 'evidence'
+            ? undefined
+            : await parseDocument(options.config, file.path, { indexOnly: options.indexOnly });
+          const item: ImportJobItem = { path: file.path, title: parsed?.title ?? file.name, status: 'ok' };
+          if (options.indexOnly && options.mode === 'evidence') {
+            if (!options.libraryId) throw new Error('未指定证据库');
+            const imported = file.type === 'pdf'
+              ? await options.importOne(options.libraryId!, 'pdf', file.path, file.name)
+              : await options.importOne(options.libraryId!, 'text', file.path, file.name, readFileSync(file.path, 'utf8').replace(/^\uFEFF/, ''));
+            item.documentId = imported.documentId;
+            item.chunks = imported.chunks;
+            item.pageCount = imported.pageCount;
+            job.items.push(item);
+            job.done += 1;
+            continue;
+          }
+          if (!parsed) throw new Error('文档解析失败');
           if (options.mode === 'draft') {
             const draft = options.store.createDraft(parsed.title, parsed.bodyHtml, {
               path: parsed.path, hash: fileHash(parsed.text),

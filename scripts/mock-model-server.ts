@@ -12,6 +12,15 @@ function firstMatch(content: string, pattern: RegExp): string {
   return content.match(pattern)?.[1] ?? '';
 }
 
+/** Deterministic instruction-aware rewriting so demo logs are not four identical lines. */
+function rewriteForInstruction(instruction: string): string {
+  if (/压缩|精简|缩短|一句话/.test(instruction)) return '核验结论应保留可回验的来源指针，论断须与原文逐字对应。';
+  if (/扩写|补充|展开|增加/.test(instruction)) return '建议在现有论断之后补充一段出处说明，明确适用范围与证据边界，并保留可回验的来源指针。';
+  if (/公文|正式|语体|风格/.test(instruction)) return '本项证据链应严格对应原文表述，引用内容与来源指针一并保留，未核实部分不作确定性表述。';
+  if (/续写|接着|结尾/.test(instruction)) return '综上，相关判断仍以可回验的原文片段为限，超出证据范围的部分应标注为待核。';
+  return '证据写作必须保留可回验的来源指针，任何论断都应能回溯到原文。';
+}
+
 const server = createServer((req, res) => {
   let raw = '';
   req.on('data', (chunk) => { raw += String(chunk); });
@@ -30,13 +39,15 @@ const server = createServer((req, res) => {
     const quote = firstMatch(user, /text:\n([^\n]+)/).slice(0, 24);
     const isVerifier = system.includes('evidence verifier');
     const isCowriter = system.includes('inline co-writer');
+    const instruction = firstMatch(user, /INSTRUCTION:\n([^\n]+)/)
+      || firstMatch(user, /CLAIM:\n([^\n]+)/);
     const content = JSON.stringify(
       isCowriter
         ? {
-            text: '证据写作必须保留可回验的来源指针，任何论断都应能回溯到原文。',
+            text: rewriteForInstruction(instruction),
             evidence: quote ? [{ passageId, quote }] : [],
             conditions: '仅依据当前项目知识库的本地片段',
-            note: 'mock：按指令压缩并保留出处',
+            note: `mock：按指令「${instruction.slice(0, 40)}」生成并保留出处`,
           }
         : isVerifier
           ? {

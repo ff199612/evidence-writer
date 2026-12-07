@@ -5,6 +5,7 @@ export interface LibraryView {
   name: string;
   description?: string;
   scope: LibraryScope;
+  derived?: number | boolean;
   draftId: number | null;
   documentCount?: number;
   passageCount?: number;
@@ -49,6 +50,8 @@ export interface TieredResult {
 export interface SearchHit {
   source: 'local' | 'sag' | 'mcp' | 'web';
   tier?: TierKey;
+  derived?: boolean;
+  tierLabel?: string;
   libraryId?: number;
   libraryName?: string;
   mcpSourceId?: number;

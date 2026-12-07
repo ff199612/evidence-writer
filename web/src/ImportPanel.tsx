@@ -59,6 +59,7 @@ export default function ImportPanel({
   const [pathsText, setPathsText] = useState('');
   const [recursive, setRecursive] = useState(true);
   const [alsoImport, setAlsoImport] = useState(false);
+  const [indexOnly, setIndexOnly] = useState(false);
   const [planned, setPlanned] = useState<PlannedFile[] | null>(null);
   const [job, setJob] = useState<ImportJobView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -143,7 +144,7 @@ export default function ImportPanel({
     setBusy(true);
     try {
       const result = await post<{ jobId: string; total: number }>('/api/import/batch', {
-        paths: list, mode, libraryId: libraryId || undefined, recursive, alsoImport,
+        paths: list, mode, libraryId: libraryId || undefined, recursive, alsoImport, indexOnly,
       });
       setJob({
         id: result.jobId, mode, status: 'running', total: result.total, done: 0,
@@ -249,6 +250,9 @@ export default function ImportPanel({
             {mode === 'draft' && (
               <label><input type="checkbox" checked={alsoImport} onChange={(e) => setAlsoImport(e.target.checked)} /> 同时把参考文献导入证据库</label>
             )}
+            <label title="长文档仅建立证据索引，不载入编辑器正文">
+              <input type="checkbox" checked={indexOnly} onChange={(e) => setIndexOnly(e.target.checked)} /> 只索引不载入正文
+            </label>
           </div>
 
           <div className="import-actions">

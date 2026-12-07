@@ -28,6 +28,8 @@ export interface ExportOptions {
   imageResolver?: ImageResolver;
   /** Local-only rule-based redaction. Never calls a network service. */
   redact?: boolean;
+  /** User-supplied local terms (names, student numbers, client names). Never uploaded. */
+  redactTerms?: string[];
 }
 
 /** Conservative local patterns only; never a substitute for a human confidentiality review. */
@@ -38,7 +40,7 @@ const REDACTION_RULES: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /1[3-9]\d{9}/g, replacement: '[手机号已脱敏]' },
   { pattern: /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/g, replacement: '[邮箱已脱敏]' },
   {
-    pattern: /([\u4e00-\u9fa5]{2,12}(?:银行|公司|集团|研究院|大学))([\u4e00-\u9fa5]{2,10}(?:分行|支行|营业部|分公司))/g,
+    pattern: /([\u4e00-\u9fa5]{2,12}(?:银行|公司|集团|研究院|大学|学院))([\u4e00-\u9fa5]{2,10}(?:学院|系|部门|分行|支行|营业部|分公司))/g,
     replacement: '[机构已脱敏]',
   },
   { pattern: /([\u4e00-\u9fa5]{1,4})(先生|女士|同志)/g, replacement: '[姓名已脱敏]$2' },
@@ -46,19 +48,33 @@ const REDACTION_RULES: Array<{ pattern: RegExp; replacement: string }> = [
     pattern: /((?:联系人|经办人|负责人|签字人)[:：]\s*)([\u4e00-\u9fa5]{2,4})/g,
     replacement: '$1[姓名已脱敏]',
   },
+  // Standalone 8–12 digit student / employee numbers (after the wider ID rules).
+  { pattern: /\b\d{8,12}\b/g, replacement: '[学号工号已脱敏]' },
 ];
 
-export function redactText(value: string): string {
-  return REDACTION_RULES.reduce(
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function redactText(value: string, terms: string[] = []): string {
+  const customized = terms
+    .map((term) => term.trim())
+    .filter((term) => term.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  let result = REDACTION_RULES.reduce(
     (text, rule) => text.replace(rule.pattern, rule.replacement),
     value
   );
+  for (const term of customized) {
+    result = result.replace(new RegExp(escapeRegExp(term), 'g'), '[自定义词已脱敏]');
+  }
+  return result;
 }
 
 /** Apply redaction to text nodes only, leaving HTML tags and attributes intact. */
-function redactHtml(html: string): string {
+function redactHtml(html: string, terms: string[] = []): string {
   return html.split(/(<[^>]+>)/g)
-    .map((part) => part.startsWith('<') ? part : redactText(part))
+    .map((part) => part.startsWith('<') ? part : redactText(part, terms))
     .join('');
 }
 
@@ -150,9 +166,10 @@ export async function buildDocx(
   options: ExportOptions = {}
 ): Promise<Buffer> {
   const redact = options.redact === true;
+  const terms = options.redactTerms ?? [];
   const rawTitle = options.title?.trim() || draft.title || '未命名草稿';
-  const title = redact ? redactText(rawTitle) : rawTitle;
-  const appendix = (text: string): Paragraph => appendixParagraph(redact ? redactText(text) : text);
+  const title = redact ? redactText(rawTitle, terms) : rawTitle;
+  const appendix = (text: string): Paragraph => appendixParagraph(redact ? redactText(text, terms) : text);
 
   const children: Array<Paragraph | Table> = [
     new Paragraph({
@@ -160,7 +177,7 @@ export async function buildDocx(
       spacing: { line: 720, lineRule: LineRuleType.EXACT, after: 240 },
       children: [new TextRun({ text: title, font: '方正小标宋简体', size: 44, bold: false })],
     }),
-    ...htmlToDocxChildren(redact ? redactHtml(draft.content) : draft.content, options.imageResolver),
+    ...htmlToDocxChildren(redact ? redactHtml(draft.content, terms) : draft.content, options.imageResolver),
   ];
 
   if (options.includeEvidence !== false) {

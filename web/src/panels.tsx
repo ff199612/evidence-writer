@@ -46,7 +46,7 @@ export function LibraryPanel({
   tiered: TieredResult | null;
   selected: Set<number>;
   onToggle: (id: number) => void;
-  onImportPdf: (path: string) => void;
+  onImportPdf: (path: string, options?: { ocrPages?: string; ocrLanguage?: 'chi_sim' | 'chi_tra' }) => void;
   onImportText: () => void;
   onUploadProject: () => void;
   onManageSources: () => void;
@@ -57,13 +57,15 @@ export function LibraryPanel({
   onToggleTier: (tier: EvidenceTier) => void;
 }) {
   const [pdfPath, setPdfPath] = useState('');
+  const [ocrPages, setOcrPages] = useState('');
+  const [ocrLanguage, setOcrLanguage] = useState<'chi_sim' | 'chi_tra'>('chi_sim');
   const recallOnly = mode === 'recall';
   const projectLibraries = libraries.filter((lib) => lib.scope === 'project');
   const generalLibraries = libraries.filter((lib) => lib.scope === 'general');
 
   const hitCard = (hit: SearchHit, tier: TierKey) => {
     const selectable = tier !== 'mcp' && typeof hit.passageId === 'number';
-    const label = tier === 'project' ? '项目' : tier === 'general' ? '通用' : tier === 'mcp' ? 'MCP' : 'SAG';
+    const label = hit.tierLabel ?? (tier === 'project' ? '项目' : tier === 'general' ? '通用' : tier === 'mcp' ? 'MCP' : 'SAG');
     const meta = hit.page && hit.page > 1
       ? `p.${hit.page}`
       : hit.lineStart ? `L${hit.lineStart}–${hit.lineEnd ?? hit.lineStart}` : '文本';
@@ -213,7 +215,15 @@ export function LibraryPanel({
         <span className="eyebrow">IMPORT</span>
         <div className="search-row">
           <input value={pdfPath} onChange={(e) => setPdfPath(e.target.value)} placeholder="本机 PDF 绝对路径" />
-          <button type="button" className="action-btn small subtle" disabled={busy || !pdfPath.trim() || !activeLibraryId} onClick={() => onImportPdf(pdfPath)}>导入</button>
+          <button type="button" className="action-btn small subtle" disabled={busy || !pdfPath.trim() || !activeLibraryId}
+            onClick={() => onImportPdf(pdfPath, { ocrPages: ocrPages.trim() || undefined, ocrLanguage })}>导入</button>
+        </div>
+        <div className="search-row">
+          <input value={ocrPages} onChange={(e) => setOcrPages(e.target.value)} placeholder="可选 OCR 页码，如 1-5,9" />
+          <select value={ocrLanguage} onChange={(e) => setOcrLanguage(e.target.value as 'chi_sim' | 'chi_tra')} aria-label="OCR 语言">
+            <option value="chi_sim">简体 OCR</option>
+            <option value="chi_tra">繁体 OCR</option>
+          </select>
         </div>
         <button type="button" className="text-link" onClick={onImportText} disabled={busy || !activeLibraryId}>＋ 导入示例文本</button>
         <button type="button" className="action-btn small subtle full" onClick={onUploadProject} disabled={busy || !projectLibraryId}>

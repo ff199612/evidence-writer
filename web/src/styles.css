@@ -376,6 +376,10 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   font-size: 10px; color: var(--ink-soft); cursor: pointer; white-space: nowrap;
 }
 .redact-toggle input { accent-color: var(--red); }
+.redact-terms {
+  width: 132px; padding: 4px 7px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--paper-2); color: var(--ink); font-size: 10px;
+}
 
 .card-suggestion {
   margin: 0 0 10px; padding: 9px 10px; border-radius: 6px;

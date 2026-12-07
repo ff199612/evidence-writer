@@ -295,6 +295,7 @@ export default function LibraryManager({
                 <article key={lib.id} className={`manager-library ${active ? 'active' : ''}`}>
                   <div className="manager-library-head">
                     <span className={`pill tier-${lib.scope}`}>{isProject ? '项目' : '通用'}</span>
+                    {Boolean(lib.derived) && <span className="pill" title="由核验包等来源重建，不可作为独立佐证">派生</span>}
                     <strong>{lib.name}</strong>
                     <span className="mono small">#{lib.id}</span>
                     {active && <span className="status-chip on">当前库</span>}

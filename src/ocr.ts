@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import type { Worker } from 'tesseract.js';
 
 /**
- * Offline OCR backed by tesseract.js with a locally installed chi_sim language
- * package. No network request is made at runtime: the traineddata ships as an
- * npm dependency, so this works on an air-gapped machine.
+ * Offline OCR backed by tesseract.js with locally installed language packages
+ * (chi_sim / chi_tra). No network request is made at runtime: the traineddata
+ * ships as npm dependencies, so this works on an air-gapped machine.
  *
- * The worker is created lazily and reused across requests; tesseract workers
- * are expensive to spin up (~1-2s) but fast once warm (~300ms/page).
+ * Workers are created lazily, one per language, and reused across requests;
+ * tesseract workers are expensive to spin up (~1-2s) but fast once warm.
  */
 
 export interface OcrRect {
@@ -25,29 +25,45 @@ export interface OcrResult {
   language: string;
 }
 
-let workerPromise: Promise<Worker> | null = null;
+export type OcrLanguage = 'chi_sim' | 'chi_tra';
 
-function languagePath(): string {
+const workers = new Map<OcrLanguage, Promise<Worker>>();
+
+export function ocrLanguageAvailable(language: OcrLanguage): boolean {
+  try {
+    const require = createRequire(import.meta.url);
+    require.resolve(`@tesseract.js-data/${language}/package.json`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function languagePath(language: OcrLanguage): string {
   const require = createRequire(import.meta.url);
-  const packagePath = require.resolve('@tesseract.js-data/chi_sim/package.json');
+  const packagePath = require.resolve(`@tesseract.js-data/${language}/package.json`);
   return join(dirname(packagePath), '4.0.0');
 }
 
-async function getWorker(): Promise<Worker> {
-  if (!workerPromise) {
-    const { createWorker } = await import('tesseract.js');
-    workerPromise = createWorker('chi_sim', 1, {
-      langPath: languagePath(),
-      // Keep the decompressed traineddata in the OS temp dir instead of cwd.
-      cachePath: join(tmpdir(), 'evidence-writer-tessdata'),
-      gzip: true,
-      logger: () => undefined,
-    }).catch((error) => {
-      workerPromise = null;
-      throw error;
-    });
+async function getWorker(language: OcrLanguage): Promise<Worker> {
+  const cached = workers.get(language);
+  if (cached) return cached;
+  if (!ocrLanguageAvailable(language)) {
+    throw new Error(`缺少 ${language} OCR 语言包，请先安装 @tesseract.js-data/${language}`);
   }
-  return workerPromise;
+  const { createWorker } = await import('tesseract.js');
+  const promise = createWorker(language, 1, {
+    langPath: languagePath(language),
+    // Keep the decompressed traineddata in the OS temp dir instead of cwd.
+    cachePath: join(tmpdir(), 'evidence-writer-tessdata'),
+    gzip: true,
+    logger: () => undefined,
+  }).catch((error) => {
+    workers.delete(language);
+    throw error;
+  });
+  workers.set(language, promise);
+  return promise;
 }
 
 function normalizeBase64(image: string): string {
@@ -67,8 +83,8 @@ function decodeImage(image: string): Buffer {
   return buffer;
 }
 
-export async function recognizeImage(image: string, rect?: OcrRect): Promise<OcrResult> {
-  const worker = await getWorker();
+export async function recognizeImage(image: string, rect?: OcrRect, language: OcrLanguage = 'chi_sim'): Promise<OcrResult> {
+  const worker = await getWorker(language);
   const buffer = decodeImage(image);
   const options = rect && rect.w > 0 && rect.h > 0
     ? {
@@ -84,14 +100,29 @@ export async function recognizeImage(image: string, rect?: OcrRect): Promise<Ocr
   return {
     text: (data.text ?? '').trim(),
     confidence: Math.round((data.confidence ?? 0) * 10) / 10,
-    language: 'chi_sim+eng',
+    language,
   };
 }
 
-/** Release the worker; useful for tests and graceful shutdown. */
+/** Recognize pre-rendered page bitmaps; returns one result per input image. */
+export async function recognizePages(
+  images: Array<{ page: number; base64: string }>,
+  language: OcrLanguage = 'chi_sim',
+): Promise<Array<{ page: number; text: string; confidence: number; language: string }>> {
+  const results: Array<{ page: number; text: string; confidence: number; language: string }> = [];
+  for (const image of images) {
+    const result = await recognizeImage(image.base64, undefined, language);
+    results.push({ page: image.page, ...result });
+  }
+  return results;
+}
+
+/** Release the workers; useful for tests and graceful shutdown. */
 export async function closeOcr(): Promise<void> {
-  if (!workerPromise) return;
-  const worker = await workerPromise.catch(() => null);
-  workerPromise = null;
-  if (worker) await worker.terminate();
+  const pending = [...workers.values()];
+  workers.clear();
+  for (const workerPromise of pending) {
+    const worker = await workerPromise.catch(() => null);
+    if (worker) await worker.terminate();
+  }
 }

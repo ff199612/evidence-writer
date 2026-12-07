@@ -9,10 +9,25 @@ export interface PdfBlock {
   text: string;
 }
 
+export interface TextQuality {
+  readable: boolean;
+  readableRatio: number;
+  garbledRatio: number;
+  commonChars: number;
+  rareChars: number;
+  totalChars: number;
+}
+
 export interface PdfPage {
   page: number;
   text: string;
   blocks: PdfBlock[];
+  quality?: TextQuality;
+}
+
+export interface PdfImage {
+  page: number;
+  base64: string;
 }
 
 export interface PdfExtraction {
@@ -21,8 +36,15 @@ export interface PdfExtraction {
   pageCount: number;
   charCount: number;
   pages: PdfPage[];
+  images: PdfImage[];
   text: string;
+  quality?: TextQuality;
   error?: string;
+}
+
+export interface ExtractPdfOptions {
+  /** 1-based page numbers/ranges whose bitmap should be returned for OCR. */
+  renderPages?: number[];
 }
 
 interface RawExtraction {
@@ -31,7 +53,9 @@ interface RawExtraction {
   path?: string;
   pageCount?: number;
   charCount?: number;
-  pages?: Array<{ page?: number; text?: string; blocks?: Array<{ bbox?: number[]; text?: string }> }>;
+  quality?: TextQuality;
+  pages?: Array<{ page?: number; text?: string; quality?: TextQuality; blocks?: Array<{ bbox?: number[]; text?: string }> }>;
+  images?: Array<{ page?: number; base64?: string }>;
   text?: string;
 }
 
@@ -65,15 +89,36 @@ function resolveExtractorScriptSafe(): string | null {
   }
 }
 
-export async function extractPdf(config: AppConfig, pdfPath: string): Promise<PdfExtraction> {
+function formatPageRanges(pages: number[]): string {
+  const sorted = [...new Set(pages.filter((page) => Number.isInteger(page) && page > 0))].sort((a, b) => a - b);
+  if (sorted.length === 0) return '';
+  const parts: string[] = [];
+  let start = sorted[0];
+  let end = sorted[0];
+  for (const page of sorted.slice(1)) {
+    if (page === end + 1) {
+      end = page;
+    } else {
+      parts.push(start === end ? String(start) : `${start}-${end}`);
+      start = end = page;
+    }
+  }
+  parts.push(start === end ? String(start) : `${start}-${end}`);
+  return parts.join(',');
+}
+
+export async function extractPdf(config: AppConfig, pdfPath: string, options: ExtractPdfOptions = {}): Promise<PdfExtraction> {
   if (!existsSync(pdfPath)) {
-    return { ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], text: '', error: `PDF not found: ${pdfPath}` };
+    return { ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], images: [], text: '', error: `PDF not found: ${pdfPath}` };
   }
   const script = resolveExtractorScript();
   const python = config.pdf.pythonPath || 'python';
+  const args = [script, pdfPath];
+  const ranges = formatPageRanges(options.renderPages ?? []);
+  if (ranges) args.push('--render-pages', ranges);
 
   return new Promise((resolve) => {
-    const child = spawn(python, [script, pdfPath], { windowsHide: true, shell: false });
+    const child = spawn(python, args, { windowsHide: true, shell: false });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -84,14 +129,14 @@ export async function extractPdf(config: AppConfig, pdfPath: string): Promise<Pd
     };
     const timer = setTimeout(() => {
       child.kill();
-      finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], text: '', error: `PDF extraction timed out after ${config.pdf.timeoutMs}ms` });
+      finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], images: [], text: '', error:`PDF extraction timed out after ${config.pdf.timeoutMs}ms` });
     }, config.pdf.timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
     child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
     child.on('error', (error) => {
       clearTimeout(timer);
-      finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], text: '', error: `spawn error: ${error.message}` });
+      finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], images: [], text: '', error:`spawn error: ${error.message}` });
     });
     child.on('close', () => {
       clearTimeout(timer);
@@ -99,27 +144,34 @@ export async function extractPdf(config: AppConfig, pdfPath: string): Promise<Pd
       try {
         raw = JSON.parse(stdout.trim()) as RawExtraction;
       } catch {
-        finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], text: '', error: `invalid extractor output: ${stdout.slice(0, 200)} | stderr: ${stderr.slice(0, 200)}` });
+        finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], images: [], text: '', error:`invalid extractor output: ${stdout.slice(0, 200)} | stderr: ${stderr.slice(0, 200)}` });
         return;
       }
       if (!raw.ok) {
-        finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], text: '', error: raw.error ?? 'unknown extraction error' });
+        finish({ ok: false, path: pdfPath, pageCount: 0, charCount: 0, pages: [], images: [], text: '', error:raw.error ?? 'unknown extraction error' });
         return;
       }
       const pages: PdfPage[] = (raw.pages ?? []).map((p) => ({
         page: Number(p.page ?? 1),
         text: String(p.text ?? ''),
+        quality: p.quality,
         blocks: (p.blocks ?? []).map((b) => ({
           bbox: (b.bbox ?? [0, 0, 0, 0]).map(Number) as [number, number, number, number],
           text: String(b.text ?? ''),
         })),
       }));
+      const images: PdfImage[] = (raw.images ?? []).map((image) => ({
+        page: Number(image.page ?? 1),
+        base64: String(image.base64 ?? ''),
+      })).filter((image) => image.base64.length > 0);
       finish({
         ok: true,
         path: String(raw.path ?? pdfPath),
         pageCount: Number(raw.pageCount ?? pages.length),
         charCount: Number(raw.charCount ?? 0),
+        quality: raw.quality,
         pages,
+        images,
         text: String(raw.text ?? ''),
       });
     });
