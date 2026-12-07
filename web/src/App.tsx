@@ -8,15 +8,16 @@ import {
   type Suggestion, type TieredResult, type UsageData, type Verdict,
 } from './api';
 import {
-  AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel, ModelSettings,
-  ParagraphInspectPanel, PolishPanel, ReferencesPanel, SagPreview, UsagePanel, WebSearchSettings,
+  AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel,
+  ParagraphInspectPanel, PolishPanel, ReferencesPanel, SagPreview,
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
+import type { SettingsTab } from './SettingsCenter';
 
 const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
 const PdfPreview = lazy(() => import('./PdfPreview'));
 const ImportPanel = lazy(() => import('./ImportPanel'));
-const SourcesPanel = lazy(() => import('./SourcesPanel'));
+const SettingsCenter = lazy(() => import('./SettingsCenter'));
 const LibraryManager = lazy(() => import('./LibraryManager'));
 const ProjectManager = lazy(() => import('./ProjectManager'));
 
@@ -79,8 +80,9 @@ export default function App() {
   } | null>(null);
   const [referencesOpen, setReferencesOpen] = useState(false);
   const [references, setReferences] = useState<BibliographyEntry[]>([]);
-  const [usageOpen, setUsageOpen] = useState(false);
   const [usage, setUsage] = useState<UsageData | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('model');
   const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
   const [insertion, setInsertion] = useState<EditorInsertion | null>(null);
   const [cardAdoption, setCardAdoption] = useState<CardAdoptionRequest | null>(null);
@@ -92,7 +94,6 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [importLockedLibrary, setImportLockedLibrary] = useState<number | null>(null);
   const [importMode, setImportMode] = useState<'draft' | 'evidence'>('draft');
-  const [sourcesOpen, setSourcesOpen] = useState(false);
   const [activeTiers, setActiveTiers] = useState<EvidenceTier[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers') ?? 'null') as EvidenceTier[] | null;
@@ -389,6 +390,20 @@ export default function App() {
     api<UsageData>('/api/usage').then(setUsage).catch((error) => setNotice(String(error)));
     api<{ cache: CacheStats }>('/api/cache').then((result) => setCacheStats(result.cache)).catch(() => undefined);
   }, []);
+
+  const openSettings = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+    if (tab === 'system') refreshUsage();
+  }, [refreshUsage]);
+
+  const clearCache = useCallback(async () => {
+    try {
+      const result = await del<{ cleared: number }>('/api/cache');
+      setNotice(`已清空 ${result.cleared} 条核验缓存`);
+      refreshUsage();
+    } catch (error) { setNotice(String(error)); }
+  }, [refreshUsage]);
 
   /** Flat view of the four tiers, used when jumping from a citation card to its source. */
   const hits = useMemo<SearchHit[]>(() => tiered
@@ -920,7 +935,6 @@ export default function App() {
           <span className={`status-chip ${status?.pdf.available ? 'on' : ''}`}>PDF {status?.pdf.available ? 'ON' : 'OFF'}</span>
           {page === 'writer' && (
             <>
-              <button type="button" className="action-btn small subtle" onClick={() => setSourcesOpen(true)}>知识源</button>
               <button type="button" className="action-btn small subtle" onClick={() => { setAskSelection(''); setAskMessages([]); setAskOpen(true); }}>Ask</button>
               <button type="button" className="action-btn small subtle" onClick={() => window.print()}>导出 PDF</button>
               <label className="redact-toggle" title="本地规则脱敏：手机号、证件号、账号、邮箱、学号工号、机构院系、姓名；不联网">
@@ -938,15 +952,14 @@ export default function App() {
             </>
           )}
           <button type="button" className="action-btn small subtle" onClick={() => { setImportLockedLibrary(null); setImportMode('draft'); setImportOpen(true); }}>批量导入</button>
-          <button type="button" className="action-btn small subtle" onClick={() => { setUsageOpen(true); refreshUsage(); }}>用量</button>
-          <WebSearchSettings status={status} onChanged={refreshStatus} />
-          <ModelSettings
-            status={status}
-            onSave={async (patch) => {
-              await put('/api/model', patch);
-              refreshStatus();
-            }}
-          />
+          <button
+            type="button"
+            className="settings-launch"
+            title="设置：模型端点、联网核查、MCP 知识源、系统与用量"
+            onClick={() => openSettings('model')}
+          >
+            <span className="settings-launch-icon">⚙</span> 设置
+          </button>
         </div>
       </header>
 
@@ -1013,7 +1026,7 @@ export default function App() {
             setImportMode('evidence');
             setImportOpen(true);
           }}
-          onManageSources={() => setSourcesOpen(true)}
+          onManageSources={() => openSettings('mcp')}
         />
 
         <section className="center-column">
@@ -1221,21 +1234,6 @@ export default function App() {
       )}
       {polishPreview && <PolishPanel preview={polishPreview} onAccept={acceptPolish} onClose={() => setPolishPreview(null)} />}
       {referencesOpen && <ReferencesPanel entries={references} onInsert={insertReference} onClose={() => setReferencesOpen(false)} />}
-      {usageOpen && (
-        <UsagePanel
-          data={usage}
-          cache={cacheStats}
-          onRefresh={refreshUsage}
-          onClearCache={async () => {
-            try {
-              const result = await del<{ cleared: number }>('/api/cache');
-              setNotice(`已清空 ${result.cleared} 条核验缓存`);
-              refreshUsage();
-            } catch (error) { setNotice(String(error)); }
-          }}
-          onClose={() => setUsageOpen(false)}
-        />
-      )}
       {importOpen && (
         <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入导入面板…</div></div>}>
           <ImportPanel
@@ -1250,15 +1248,23 @@ export default function App() {
           />
         </Suspense>
       )}
-      {sourcesOpen && (
-        <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入知识源…</div></div>}>
-          <SourcesPanel
-            sources={mcpSources}
+      {settingsOpen && (
+        <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入设置…</div></div>}>
+          <SettingsCenter
+            status={status}
+            initialTab={settingsTab}
+            onClose={() => setSettingsOpen(false)}
+            onModelSave={async (patch) => { await put('/api/model', patch); refreshStatus(); }}
+            onWebChanged={refreshStatus}
+            mcpSources={mcpSources}
             onAdd={async (body) => { await post('/api/mcp-sources', body); refreshLibraries(); }}
             onRemove={async (id) => { await api(`/api/mcp-sources/${id}`, { method: 'DELETE' }); refreshLibraries(); }}
             onToggle={async (id, enabled) => { await post(`/api/mcp-sources/${id}/toggle`, { enabled }); refreshLibraries(); }}
             onTest={(body) => post<{ hits: SearchHit[] }>('/api/mcp-sources/test', body)}
-            onClose={() => setSourcesOpen(false)}
+            usage={usage}
+            cacheStats={cacheStats}
+            onRefreshUsage={refreshUsage}
+            onClearCache={clearCache}
           />
         </Suspense>
       )}

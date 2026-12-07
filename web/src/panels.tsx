@@ -875,9 +875,10 @@ export function UsagePanel({ data, cache, onRefresh, onClearCache, onClose }: {
   );
 }
 
-export function ModelSettings({ status, onSave }: {
+export function ModelSettings({ status, onSave, embedded = false }: {
   status: Status | null;
   onSave: (patch: { baseUrl: string; model: string; apiKey?: string }) => Promise<void>;
+  embedded?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [baseUrl, setBaseUrl] = useState('');
@@ -891,6 +892,32 @@ export function ModelSettings({ status, onSave }: {
     setModel(status.model.model);
   }, [status]);
 
+  const body = (
+    <div className="settings-body">
+      <label>Base URL<input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="http://127.0.0.1:11434/v1" /></label>
+      <label>Model ID<input value={model} onChange={(e) => setModel(e.target.value)} placeholder="qwen2.5:14b-instruct" /></label>
+      <label>API Key（本地模型可留空）<input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={status?.model.apiKeySet ? '已设置，留空则不修改' : 'sk-…'} /></label>
+      <p className="hint">
+        {status?.modelProbe
+          ? `探测：${status.modelProbe.ok ? '可达' : '不可达'} · ${status.modelProbe.message}`
+          : '保存后立即生效，无需重启。内网请填本地 Ollama / vLLM 地址。'}
+      </p>
+      {message && <p className="hint">{message}</p>}
+      <button type="button" className="action-btn" onClick={async () => {
+        try {
+          const patch: { baseUrl: string; model: string; apiKey?: string } = { baseUrl, model };
+          if (apiKey) patch.apiKey = apiKey;
+          await onSave(patch);
+          setMessage('已保存');
+          setApiKey('');
+        } catch (error) {
+          setMessage(String(error));
+        }
+      }}>保存配置</button>
+    </div>
+  );
+
+  if (embedded) return body;
   return (
     <>
       <button type="button" className={`model-pill ${status?.model.available ? 'ready' : ''}`} onClick={() => setOpen(true)}>
@@ -904,28 +931,7 @@ export function ModelSettings({ status, onSave }: {
               <div><span className="eyebrow">MODEL SETTINGS</span><h3>模型端点</h3></div>
               <button type="button" className="action-btn small" onClick={() => setOpen(false)}>关闭</button>
             </div>
-            <div className="settings-body">
-              <label>Base URL<input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="http://127.0.0.1:11434/v1" /></label>
-              <label>Model ID<input value={model} onChange={(e) => setModel(e.target.value)} placeholder="qwen2.5:14b-instruct" /></label>
-              <label>API Key（本地模型可留空）<input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={status?.model.apiKeySet ? '已设置，留空则不修改' : 'sk-…'} /></label>
-              <p className="hint">
-                {status?.modelProbe
-                  ? `探测：${status.modelProbe.ok ? '可达' : '不可达'} · ${status.modelProbe.message}`
-                  : '保存后立即生效，无需重启。内网请填本地 Ollama / vLLM 地址。'}
-              </p>
-              {message && <p className="hint">{message}</p>}
-              <button type="button" className="action-btn" onClick={async () => {
-                try {
-                  const patch: { baseUrl: string; model: string; apiKey?: string } = { baseUrl, model };
-                  if (apiKey) patch.apiKey = apiKey;
-                  await onSave(patch);
-                  setMessage('已保存');
-                  setApiKey('');
-                } catch (error) {
-                  setMessage(String(error));
-                }
-              }}>保存配置</button>
-            </div>
+            {body}
           </div>
         </div>
       )}
@@ -934,9 +940,10 @@ export function ModelSettings({ status, onSave }: {
 }
 
 /** Live web verification is opt-in: enabling it allows claims/queries to reach a search provider. */
-export function WebSearchSettings({ status, onChanged }: {
+export function WebSearchSettings({ status, onChanged, embedded = false }: {
   status: Status | null;
   onChanged: () => void;
+  embedded?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [enabled, setEnabled] = useState(false);
@@ -950,7 +957,7 @@ export function WebSearchSettings({ status, onChanged }: {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open && !embedded) return;
     api<WebSearchConfigView & { ok: boolean }>('/api/web-search')
       .then((config) => {
         setEnabled(config.enabled);
@@ -959,7 +966,7 @@ export function WebSearchSettings({ status, onChanged }: {
         setMaxResults(config.maxResults);
       })
       .catch((error: Error) => setMessage(error.message));
-  }, [open]);
+  }, [open, embedded]);
 
   const save = async (nextEnabled: boolean) => {
     setBusy(true);
@@ -999,6 +1006,63 @@ export function WebSearchSettings({ status, onChanged }: {
   };
 
   const active = status?.web?.enabled ?? enabled;
+  const body = (
+    <div className="settings-body">
+      <p className="hint">
+        核查顺序：项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库 ＞ 联网核查。
+        仅在前面来源证据不足时才联网；联网结果标注来源与抓取时间，需人工复核。
+      </p>
+      <p className="hint warn-text">
+        启用后，核验用的检索词会发送给所选搜索服务；涉密正文请先关闭。
+      </p>
+      <label>
+        搜索服务
+        <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
+          <option value="zhihu">知乎全网搜索（质量最高，需 Access Secret）</option>
+          <option value="baidu">百度（无需 Key，中文检索）</option>
+          <option value="bing">Bing（无需 Key，中文长词会退化）</option>
+          <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
+          <option value="tavily">Tavily</option>
+          <option value="serper">Serper</option>
+          <option value="brave">Brave Search</option>
+        </select>
+      </label>
+      <p className="hint">
+        知乎全网搜索优先读环境变量 ZHIHU_ACCESS_SECRET（不落盘）；也可在下方填写。返回知乎专栏、门户与政府网站等全网来源，摘要更长、比百科更适合回验。
+      </p>
+      <label>
+        API Key（知乎可留空，走环境变量；DuckDuckGo/百度/Bing 无需）
+        <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)}
+          placeholder={apiKeySet ? '已设置，留空则不修改' : '粘贴搜索服务 Key'} />
+      </label>
+      <label>
+        单次结果数
+        <input type="number" min={1} max={20} value={maxResults}
+          onChange={(event) => setMaxResults(Number(event.target.value))} />
+      </label>
+      <label>
+        测试检索词
+        <input value={testQuery} onChange={(event) => setTestQuery(event.target.value)} />
+      </label>
+      {message && <p className="hint">{message}</p>}
+      {hits.map((hit) => (
+        <p className="hint" key={hit.url}>
+          <a href={hit.url} target="_blank" rel="noreferrer">{hit.title || hit.url}</a>
+          {' — '}{hit.snippet.slice(0, 160)}
+        </p>
+      ))}
+      <div className="row-actions">
+        <button type="button" className="action-btn" disabled={busy} onClick={() => void save(!enabled)}>
+          {enabled ? '关闭联网核查' : '启用联网核查'}
+        </button>
+        <button type="button" className="action-btn small subtle" disabled={busy} onClick={() => void test()}>
+          测试检索
+        </button>
+      </div>
+    </div>
+  );
+
+  if (embedded) return body;
   return (
     <>
       <button
@@ -1016,59 +1080,7 @@ export function WebSearchSettings({ status, onChanged }: {
               <div><span className="eyebrow">LIVE WEB CHECK</span><h3>联网核查</h3></div>
               <button type="button" className="action-btn small" onClick={() => setOpen(false)}>关闭</button>
             </div>
-            <div className="settings-body">
-              <p className="hint">
-                核查顺序：项目知识库 ＞ 通用知识库 ＞ 外部 MCP 知识库 ＞ 联网核查。
-                仅在前面来源证据不足时才联网；联网结果标注来源与抓取时间，需人工复核。
-              </p>
-              <p className="hint warn-text">
-                启用后，核验用的检索词会发送给所选搜索服务；涉密正文请先关闭。
-              </p>
-              <label>
-                搜索服务
-                <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
-                  <option value="zhihu">知乎全网搜索（质量最高，需 Access Secret）</option>
-                  <option value="baidu">百度（无需 Key，中文检索）</option>
-                  <option value="bing">Bing（无需 Key，中文长词会退化）</option>
-                  <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
-                  <option value="tavily">Tavily</option>
-                  <option value="serper">Serper</option>
-                  <option value="brave">Brave Search</option>
-                </select>
-              </label>
-              <p className="hint">
-                知乎全网搜索优先读环境变量 ZHIHU_ACCESS_SECRET（不落盘）；也可在下方填写。返回知乎专栏、门户与政府网站等全网来源，摘要更长、比百科更适合回验。
-              </p>
-              <label>
-                API Key（知乎可留空，走环境变量；DuckDuckGo/百度/Bing 无需）
-                <input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)}
-                  placeholder={apiKeySet ? '已设置，留空则不修改' : '粘贴搜索服务 Key'} />
-              </label>
-              <label>
-                单次结果数
-                <input type="number" min={1} max={20} value={maxResults}
-                  onChange={(event) => setMaxResults(Number(event.target.value))} />
-              </label>
-              <label>
-                测试检索词
-                <input value={testQuery} onChange={(event) => setTestQuery(event.target.value)} />
-              </label>
-              {message && <p className="hint">{message}</p>}
-              {hits.map((hit) => (
-                <p className="hint" key={hit.url}>
-                  <a href={hit.url} target="_blank" rel="noreferrer">{hit.title || hit.url}</a>
-                  {' — '}{hit.snippet.slice(0, 160)}
-                </p>
-              ))}
-              <div className="row-actions">
-                <button type="button" className="action-btn" disabled={busy} onClick={() => void save(!enabled)}>
-                  {enabled ? '关闭联网核查' : '启用联网核查'}
-                </button>
-                <button type="button" className="action-btn small subtle" disabled={busy} onClick={() => void test()}>
-                  测试检索
-                </button>
-              </div>
-            </div>
+            {body}
           </div>
         </div>
       )}
