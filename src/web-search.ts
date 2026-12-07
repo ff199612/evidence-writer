@@ -7,7 +7,7 @@
  * Results are displayable excerpts, never treated as authoritative facts.
  */
 
-export type WebSearchProvider = 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave';
+export type WebSearchProvider = 'baidu' | 'bing' | 'duckduckgo' | 'tavily' | 'serper' | 'brave';
 
 export interface WebSearchConfig {
   enabled: boolean;
@@ -30,16 +30,16 @@ export interface WebSearchResult {
   warning?: string;
 }
 
-const PROVIDERS: WebSearchProvider[] = ['bing', 'duckduckgo', 'tavily', 'serper', 'brave'];
+const PROVIDERS: WebSearchProvider[] = ['baidu', 'bing', 'duckduckgo', 'tavily', 'serper', 'brave'];
 
 export function normalizeProvider(value: unknown): WebSearchProvider {
-  return PROVIDERS.includes(value as WebSearchProvider) ? value as WebSearchProvider : 'duckduckgo';
+  return PROVIDERS.includes(value as WebSearchProvider) ? value as WebSearchProvider : 'baidu';
 }
 
 export function defaultWebSearchConfig(): WebSearchConfig {
   return {
     enabled: false,
-    provider: 'duckduckgo',
+    provider: 'baidu',
     apiKey: '',
     timeoutMs: 12_000,
     maxResults: 6,
@@ -118,6 +118,45 @@ function parseBing(html: string, limit: number): WebSearchHit[] {
   return hits;
 }
 
+/**
+ * Baidu HTML results. Mainland Bing degrades multi-term Chinese queries to a
+ * single-character lookup (e.g. "中平六年 董卓" -> "中" dictionary pages), so
+ * Baidu is the default engine for Chinese-language verification. Titles come
+ * from <h3 class="t">; a real (non-redirect) URL is recovered from the result
+ * block's embedded JSON when available, otherwise the baidu redirect is kept.
+ */
+function parseBaidu(html: string, limit: number): WebSearchHit[] {
+  const hits: WebSearchHit[] = [];
+  // Each natural result starts with an <h3 class="t..."> holding the title link.
+  const titlePattern = /<h3[^>]*class="[^"]*\bt\b[^"]*"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const seen = new Set<string>();
+  for (const match of html.matchAll(titlePattern)) {
+    const title = decodeEntities(match[2]);
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    const redirect = match[1].startsWith('//') ? `https:${match[1]}` : match[1];
+    // Look ahead to the next result for an embedded real URL and abstract text.
+    const window = html.slice(match.index, match.index + 6000);
+    const realUrl = [...window.matchAll(/"url":"(https?:[^"]+)"/g)]
+      .map((m) => m[1])
+      .find((u) => !/baidu\.com\/link/i.test(u) && !u.includes('bdstatic'));
+    const abstract = window.match(/class="[^"]*c-abstract[^"]*"[^>]*>([\s\S]*?)<\/span>/i)?.[1]
+      ?? window.match(/class="[^"]*c-span-last[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
+      ?? '';
+    const url = realUrl ?? redirect;
+    if (!/^https?:\/\//i.test(url)) continue;
+    hits.push({
+      title: title.slice(0, 300),
+      url: url.slice(0, 2000),
+      snippet: decodeEntities(abstract).slice(0, 3000),
+      engine: 'baidu',
+      fetchedAt: new Date().toISOString(),
+    });
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
+
 async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -187,6 +226,27 @@ export async function searchWeb(
         });
         if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
         return { hits: parseDuckDuckGo(await response.text(), cap) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (config.provider === 'baidu') {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(
+          `https://www.baidu.com/s?wd=${encodeURIComponent(term)}`,
+          {
+            signal: controller.signal,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
+              'Accept-Language': 'zh-CN,zh;q=0.9',
+            },
+          },
+        );
+        if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
+        return { hits: parseBaidu(await response.text(), cap) };
       } finally {
         clearTimeout(timer);
       }

@@ -64,7 +64,7 @@ describe('P5-6 live web verification', () => {
     it('parses DuckDuckGo result pages into citable excerpts', async () => {
       const fetchMock = vi.fn(async () => jsonResponse(DDG_HTML));
       vi.stubGlobal('fetch', fetchMock);
-      const config: WebSearchConfig = { ...defaultWebSearchConfig(), enabled: true, maxResults: 5 };
+      const config: WebSearchConfig = { ...defaultWebSearchConfig(), enabled: true, provider: 'duckduckgo', maxResults: 5 };
       const result = await searchWeb(config, 'evidence writer', 5);
       expect(result.hits).toHaveLength(2);
       expect(result.hits[0].url).toBe('https://example.org/paper');
@@ -114,7 +114,7 @@ describe('P5-6 live web verification', () => {
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), 'ew-web-ladder-'));
       config = makeConfig({ dataDir: dir, dbPath: join(dir, 'test.sqlite') });
-      config.web = { ...defaultWebSearchConfig(), enabled: true };
+      config.web = { ...defaultWebSearchConfig(), enabled: true, provider: 'duckduckgo' };
       store = new Store(config);
       ctx = { store, config };
     });
@@ -207,7 +207,7 @@ describe('P5-6 live web verification', () => {
     beforeEach(async () => {
       dir = mkdtempSync(join(tmpdir(), 'ew-web-api-'));
       config = makeConfig({ dataDir: dir, dbPath: join(dir, 'test.sqlite') });
-      config.web = defaultWebSearchConfig();
+      config.web = { ...defaultWebSearchConfig(), provider: 'duckduckgo' };
       store = new Store(config);
       server = createWebApp(store, config).listen(0, '127.0.0.1');
       await new Promise<void>((resolve) => server.once('listening', resolve));

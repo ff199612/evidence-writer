@@ -116,7 +116,11 @@ function tailBigrams(value: string): Set<string> {
  * This rejects quotes taken from the opening of the right passage that never
  * actually state the claim, while leaving non-Chinese text to the model.
  */
-export function claimQuoteAlignment(claim: string, quote: string): ClaimQuoteAlignment {
+export function claimQuoteAlignment(
+  claim: string,
+  quote: string,
+  relaxed = false,
+): ClaimQuoteAlignment {
   const normalizedClaim = normalizeText(claim);
   const normalizedQuote = normalizeText(quote);
   const digits = normalizedClaim.match(/\d{3,}/g) ?? [];
@@ -126,7 +130,11 @@ export function claimQuoteAlignment(claim: string, quote: string): ClaimQuoteAli
     }
   }
   const relevance = claimQuoteRelevance(claim, quote);
-  const tail = tailBigrams(claim);
+  // External tiers (web/MCP) may corroborate only PART of a claim: their
+  // excerpts are search snippets, so requiring the claim's closing assertion
+  // to appear would reject every partial corroboration. They remain
+  // qualify-only downstream, so relaxation here cannot promote a verdict.
+  const tail = relaxed ? new Set<string>() : tailBigrams(claim);
   if (tail.size > 0 && (quote.match(/[\u4e00-\u9fff]/g) ?? []).length >= 4) {
     const quoteGrams = cjkBigrams(quote);
     let sharedTail = 0;
@@ -135,7 +143,8 @@ export function claimQuoteAlignment(claim: string, quote: string): ClaimQuoteAli
       return { aligned: false, relevance, reason: '论断结论词未出现在引文' };
     }
   }
-  if (relevance !== undefined && relevance < LOW_RELEVANCE_THRESHOLD) {
+  const floor = relaxed ? LOW_RELEVANCE_THRESHOLD * 0.5 : LOW_RELEVANCE_THRESHOLD;
+  if (relevance !== undefined && relevance < floor) {
     return { aligned: false, relevance, reason: `字关联过弱 (${relevance.toFixed(3)})` };
   }
   return { aligned: true, relevance };
@@ -180,13 +189,18 @@ export function validateCitations(
     let lowRelevance = false;
     let alignment: ClaimQuoteAlignment | undefined;
     if (claim) {
+      // External tiers return short snippets that corroborate part of a claim;
+      // hold them to a looser relevance bar while keeping them qualify-only.
+      const external = pointer.sourceKind === 'web' || pointer.sourceKind === 'mcp'
+        || pointer.sourceKind === 'sag';
       if (quote) {
-        alignment = claimQuoteAlignment(claim, quote);
+        alignment = claimQuoteAlignment(claim, quote, external);
         relevance = alignment.relevance;
         lowRelevance = !alignment.aligned;
       } else {
         relevance = claimQuoteRelevance(claim, pointer.text.slice(0, 240));
-        lowRelevance = relevance !== undefined && relevance < LOW_RELEVANCE_THRESHOLD;
+        lowRelevance = relevance !== undefined
+          && relevance < (external ? LOW_RELEVANCE_THRESHOLD * 0.5 : LOW_RELEVANCE_THRESHOLD);
       }
     }
 

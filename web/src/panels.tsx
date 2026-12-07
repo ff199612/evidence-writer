@@ -1027,7 +1027,8 @@ export function WebSearchSettings({ status, onChanged }: {
               <label>
                 搜索服务
                 <select value={provider} onChange={(event) => setProvider(event.target.value as WebSearchConfigView['provider'])}>
-                  <option value="bing">Bing（无需 Key，国内可达）</option>
+                  <option value="baidu">百度（无需 Key，中文检索最准，推荐）</option>
+                  <option value="bing">Bing（无需 Key，中文长词会退化）</option>
                   <option value="duckduckgo">DuckDuckGo（无需 Key）</option>
                   <option value="tavily">Tavily</option>
                   <option value="serper">Serper</option>

@@ -96,6 +96,20 @@ describe('evidence validation', () => {
     expect(result.accepted[0].quoteExact).toBe(true);
   });
 
+  it('accepts a partial corroboration from a web snippet but still rejects it locally', () => {
+    const claim = '中平六年，董卓率兵进入洛阳，废汉少帝，立陈留王刘协为帝，自为相国，独揽朝政。';
+    const quote = '东汉中平六年董卓率兵进入洛阳后，废汉少帝，立下列哪位为帝？';
+    const local = pointer(60, quote);
+    const web = { ...pointer(61, quote), sourceKind: 'web' as const };
+
+    // Same words from the draft's own source: strict guard still rejects it.
+    expect(validateCitations([{ passageId: 60, quote }], [local], claim).accepted).toHaveLength(0);
+    // External web snippet corroborating part of the claim is admitted as low-priority evidence.
+    const result = validateCitations([{ passageId: 61, quote }], [web], claim);
+    expect(result.accepted).toHaveLength(1);
+    expect(result.accepted[0].passageId).toBe(61);
+  });
+
   it('accepts an empty quote but marks it as non-verbatim', () => {
     const pointers = [pointer(2, 'Evidence must be traceable.')];
     const result = validateCitations([{ passageId: 2 }], pointers);

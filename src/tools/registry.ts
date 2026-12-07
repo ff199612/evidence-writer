@@ -1512,6 +1512,7 @@ export const tools: ToolDefinition[] = [
       }
 
       const searchTrace = { usedKeywords: [] as string[] };
+      let webKeywords: string[] = [];
       const searchQuery = parsed.query?.trim() || parsed.claim;
       const pointers = await collectEvidence(
         { ...parsed, query: searchQuery },
@@ -1527,9 +1528,16 @@ export const tools: ToolDefinition[] = [
       const noIndependent = pointers.length === 0
         || pointers.every((p) => p.selfReference || p.previewOnly || p.sourceKind === 'sag');
       if (webAllowed && noIndependent) {
-        const webQuery = searchQuery.length > 2000
-          ? (queryKeywords(searchQuery).join(' ') || searchQuery.slice(0, 2000))
-          : searchQuery;
+        // Chinese full sentences retrieve poorly from general web engines: they
+        // tokenize into common single characters (e.g. "中") instead of the
+        // era/person/office names that actually identify the claim. Always
+        // search with extracted keywords, falling back to the raw query only
+        // when extraction yields nothing.
+        const keywords = queryKeywords(searchQuery);
+        const webQuery = keywords.length > 0
+          ? keywords.join(' ')
+          : searchQuery.slice(0, 2000);
+        webKeywords = keywords;
         const webIds = await collectLiveWeb(webQuery, Math.max(1, Math.min(parsed.limit, 6)), ctx);
         if (webIds.length > 0) {
           pointers.push(...ctx.store.getEvidencePointers(webIds));
@@ -1638,7 +1646,10 @@ export const tools: ToolDefinition[] = [
         })),
         model: modelMeta(result),
         cache: { hit: false },
-        search: { query: parsed.query ?? parsed.claim, keywords: searchTrace.usedKeywords },
+        search: {
+          query: parsed.query ?? parsed.claim,
+          keywords: searchTrace.usedKeywords.length ? searchTrace.usedKeywords : webKeywords,
+        },
       };
       saveVerificationCache(ctx, cacheKey, 'verify_claim', value);
       return value;
