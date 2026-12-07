@@ -129,6 +129,29 @@ export function claimQuoteAlignment(
       return { aligned: false, reason: `论断中的数字 ${digit} 未出现在引文` };
     }
   }
+
+  // A complex claim often bundles several sub-propositions; a single evidence
+  // excerpt (especially a web snippet) can corroborate only one of them. Score
+  // the whole claim first, then each clause, and accept the best-aligned unit.
+  // This prevents a long, multi-fact claim from diluting a genuine partial hit
+  // below the relevance floor.
+  const best = singleAlignment(claim, quote, relaxed);
+  if (best.aligned) return best;
+  const clauses = splitClaimClauses(claim);
+  if (clauses.length <= 1) return best;
+  let winner: ClaimQuoteAlignment = best;
+  for (const clause of clauses) {
+    const candidate = singleAlignment(clause, quote, relaxed);
+    // A clause hit must carry real lexical overlap; otherwise a long claim could
+    // be "rescued" by a tiny common clause (e.g. "自为相国") and admit noise.
+    if (candidate.aligned && (candidate.relevance ?? 0) > (winner.relevance ?? 0)) {
+      winner = candidate;
+    }
+  }
+  return winner;
+}
+
+function singleAlignment(claim: string, quote: string, relaxed: boolean): ClaimQuoteAlignment {
   const relevance = claimQuoteRelevance(claim, quote);
   // External tiers (web/MCP) may corroborate only PART of a claim: their
   // excerpts are search snippets, so requiring the claim's closing assertion
@@ -448,6 +471,81 @@ const KEYWORD_STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'have', 'has', 'our', 'their',
   '证据', '写作', '研究', '文献', '本文', '我们', '可以', '进行', '通过', '需要', '一个', '没有', '这些', '那些',
 ]);
+
+/**
+ * Function words / particles that carry no retrieval signal. In prose (especially
+ * historical or classical-flavoured narrative) they sit between proper nouns, so
+ * using them as boundaries surfaces the names that actually identify a claim:
+ *   "司马昭亦念及钟会少时尝至于太学" -> 司马昭 / 钟会 / 太学
+ * Without this, n-gram extraction emits cross-word fragments like "马昭亦念".
+ */
+const FUNCTION_WORD_PARTS = [
+  '念及', '少时', '尝至', '至于', '曾与', '望其', '以备', '日后', '共谋',
+  '亦', '尝', '曾', '望', '以', '其', '之', '乎', '者', '也', '矣', '焉', '哉',
+  '而', '且', '夫', '盖', '故', '乃', '遂', '即', '则', '于', '为', '所', '此',
+  '彼', '以', '与', '及', '若', '如', '虽', '然', '但', '却', '又', '未', '不',
+  '皆', '咸', '悉', '方', '才', '刚', '已', '把', '被', '从', '向', '对', '将',
+  '这', '那', '的', '了', '和', '在', '有', '等',
+];
+const BOUNDARY_RE = new RegExp(FUNCTION_WORD_PARTS.join('|'), 'g');
+
+/** Split a long claim into independent sub-propositions at sentence-final punctuation. */
+export function splitClaimClauses(text: string): string[] {
+  return text.split(/[；;。！？!?]/g).map((s) => s.trim()).filter((s) => s.length >= 4);
+}
+
+/**
+ * Proper-noun-first keyword extraction for complex/long sentences.
+ *
+ * Unlike extractKeywords (frequency-ranked n-grams, which buries a one-off name
+ * inside a long clause and emits fragments such as "马昭亦念"), this treats
+ * function words and punctuation as boundaries and keeps short CJK runs whole.
+ * It is intentionally deterministic and local: no model call, no network.
+ */
+export function extractProperNouns(text: string, max = 8): string[] {
+  const scores = new Map<string, number>();
+  const add = (term: string, weight: number): void => {
+    const value = term.trim();
+    if (value.length < 2) return;
+    if (!/[\u4e00-\u9fff]/.test(value) && value.length < 3) return;
+    scores.set(value, (scores.get(value) ?? 0) + weight);
+  };
+  for (const clause of splitClaimClauses(text)) {
+    const lower = clause.toLowerCase();
+    for (const token of lower.match(/[a-z][a-z0-9-]{2,}/g) ?? []) add(token, 4);
+    // 逗号/顿号/冒号 separate coordinated names (嵇康、山涛、阮籍).
+    for (const block of clause.split(/[，,、：:]/g).filter(Boolean)) {
+      const segments = block.replace(BOUNDARY_RE, ' ').split(/\s+/).filter(Boolean);
+      for (const segment of segments) {
+        for (const run of segment.match(/[\u4e00-\u9fff]+/g) ?? []) {
+          if (run.length < 2) continue;
+          if (run.length <= 4) {
+            add(run, 5);
+            continue;
+          }
+          // A long run often starts with a person/place name (董卓率兵进入洛阳)
+          // or ends with one. Boost its leading/trailing 2-char windows so the
+          // short proper noun outranks the spanning n-gram during de-duplication.
+          add(run.slice(0, 2), 3);
+          add(run.slice(-2), 3);
+          for (const size of [4, 3, 2]) {
+            for (let i = 0; i + size <= run.length; i += 1) {
+              add(run.slice(i, i + size), size === 2 ? 1 : 1.5);
+            }
+          }
+        }
+      }
+    }
+  }
+  const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+  const selected: string[] = [];
+  for (const [term] of ranked) {
+    if (selected.some((current) => current.includes(term) || term.includes(current))) continue;
+    selected.push(term);
+    if (selected.length >= max) break;
+  }
+  return selected;
+}
 
 /** Deterministic keyword extraction for context-aware recall; no model call and no network. */
 export function extractKeywords(text: string, max = 8): string[] {

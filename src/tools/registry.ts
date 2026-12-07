@@ -26,6 +26,8 @@ import {
   detectConflicts,
   extractKeywords,
   expandKeywords,
+  extractProperNouns,
+  splitClaimClauses,
   bridgeTerms,
   parseBibliography,
   buildCardSuggestion,
@@ -578,7 +580,23 @@ function queryKeywords(query: string): string[] {
   // Literature-search Skill pattern: expand "大语言模型" -> "LLM / large language model".
   // Bilingual synonyms are static and local; cap the OR breadth so precision is not diluted.
   // Downstream BM25 coverage ranking and citation guards tolerate a few CJK n-gram fragments.
-  return expandKeywords(extractKeywords(query, 6), 10)
+  //
+  // Complex narrative claims (multiple clauses, or a long single sentence) carry their
+  // identity in proper nouns — names, places, eras. Frequency-ranked n-grams bury these
+  // inside long fragments and emit cross-word garbage like "马昭亦念", which retrieves
+  // nothing. Lead with function-word-aware proper-noun extraction for those claims, then
+  // fill with the generic terms. Short/simple queries keep the original behaviour.
+  const complex = query.length > 40 || splitClaimClauses(query).length > 1;
+  const proper = complex ? extractProperNouns(query, 8) : [];
+  const seed = [...proper, ...extractKeywords(query, 6)].filter((term) => term.length >= 2);
+  const seen = new Set<string>();
+  const unique = seed.filter((term) => {
+    const key = term.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return expandKeywords(unique, 10)
     .map((term) => term.trim())
     .filter((term) => term.length >= 2)
     .slice(0, 10);
@@ -733,7 +751,15 @@ async function collectEvidence(
       } else if (tier === 'web') {
         // Web stays opt-in no matter where it sits in the ladder.
         if (tiers.includes('web') && input.includeWeb !== false && webConfig(ctx).enabled) {
-          ids.push(...await collectLiveWeb(query, needed, ctx));
+          // Full Chinese sentences retrieve poorly from web engines: they carry
+          // no word boundaries and get tokenized into common single characters.
+          // Search with identifying proper nouns/keywords for complex claims, and
+          // record them in the trace so the UI can show what was actually queried.
+          const complex = query.length > 40 || splitClaimClauses(query).length > 1;
+          const keywords = complex ? queryKeywords(query) : [];
+          const webQuery = keywords.length > 0 ? keywords.join(' ') : query;
+          if (trace && keywords.length > 0) trace.usedKeywords = keywords;
+          ids.push(...await collectLiveWeb(webQuery, needed, ctx));
         }
       }
     }

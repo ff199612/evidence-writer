@@ -291,6 +291,7 @@ export default function App() {
         reason: string;
         evidenceCards: EvidenceCardView[];
         rejected: unknown[];
+        search?: { query: string; keywords: string[]; hops?: number };
         cache?: { hit: boolean };
       }>('/api/verify', {
         claim: text,
@@ -310,7 +311,10 @@ export default function App() {
       const selfRefTag = independentCount < result.evidenceCards.length
         ? ` · 另有 ${result.evidenceCards.length - independentCount} 条同源自证已隐藏`
         : '';
-      setNotice(`${result.verdict} · 独立证据 ${independentCount} 条 · 丢弃 ${result.rejected?.length ?? 0} 条${selfRefTag} · ${result.reason}${cacheTag}`);
+      const searchTag = result.search?.keywords?.length
+        ? ` · 检索词：${result.search.keywords.slice(0, 8).join(' / ')}`
+        : '';
+      setNotice(`${result.verdict} · 独立证据 ${independentCount} 条 · 丢弃 ${result.rejected?.length ?? 0} 条${selfRefTag}${searchTag} · ${result.reason}${cacheTag}`);
     } catch (error) {
       setNotice(String(error));
     } finally {
