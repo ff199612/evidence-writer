@@ -12,6 +12,7 @@ import {
   WidthType,
   type ParagraphChild,
 } from 'docx';
+import { GOV_LAYOUT, type ExportLayout } from './export-layout.js';
 
 /**
  * Structural HTML → DOCX block conversion for the Tiptap editor output.
@@ -229,8 +230,6 @@ function chunkChildren(
   return children;
 }
 
-const BODY_FONT = '仿宋_GB2312';
-const BODY_SIZE = 32;
 const TABLE_FONT = '仿宋_GB2312';
 const TABLE_SIZE = 22;
 const HEAD_FONT = '黑体';
@@ -238,9 +237,11 @@ const HEAD_FONT = '黑体';
 function bodyParagraph(chunks: TextChunk[], options: {
   font?: string; size?: number; indent?: boolean; heading?: boolean; center?: boolean;
   align?: 'left' | 'center' | 'right' | 'justify';
+  layout?: ExportLayout;
 } = {}): Paragraph {
-  const font = options.font ?? BODY_FONT;
-  const size = options.size ?? BODY_SIZE;
+  const layout = options.layout ?? GOV_LAYOUT;
+  const font = options.font ?? layout.bodyFont;
+  const size = options.size ?? layout.bodySize;
   const alignment = options.align === 'left' ? AlignmentType.LEFT
     : options.align === 'right' ? AlignmentType.RIGHT
     : options.align === 'center' || options.center ? AlignmentType.CENTER
@@ -248,12 +249,14 @@ function bodyParagraph(chunks: TextChunk[], options: {
   return new Paragraph({
     alignment,
     spacing: {
-      line: 560,
+      line: layout.lineSpacing,
       lineRule: LineRuleType.EXACT,
       before: options.heading ? 160 : 0,
       after: options.heading ? 80 : 0,
     },
-    indent: options.indent === false ? undefined : { firstLine: 640 },
+    indent: options.indent === false || layout.firstLineIndent <= 0
+      ? undefined
+      : { firstLine: layout.firstLineIndent },
     children: chunkChildren(chunks, font, size),
   });
 }
@@ -292,7 +295,7 @@ function collectRows(nodes: Array<HtmlNode | string>, rows: HtmlNode[]): void {
   }
 }
 
-function tableFromNode(node: HtmlNode): Table {
+function tableFromNode(node: HtmlNode, layout: ExportLayout): Table {
   const sourceRows: HtmlNode[] = [];
   collectRows(node.children, sourceRows);
   const rows = sourceRows.map((row, rowIndex) => {
@@ -302,8 +305,8 @@ function tableFromNode(node: HtmlNode): Table {
       const header = child.tag === 'th';
       const chunks = inlineChunks(child.children);
       const paragraphs = chunks.length > 0
-        ? [bodyParagraph(chunks, { font: header ? HEAD_FONT : TABLE_FONT, size: TABLE_SIZE, indent: false, center: header })]
-        : [bodyParagraph([], { font: TABLE_FONT, size: TABLE_SIZE, indent: false })];
+        ? [bodyParagraph(chunks, { font: header ? HEAD_FONT : TABLE_FONT, size: TABLE_SIZE, indent: false, center: header, layout })]
+        : [bodyParagraph([], { font: TABLE_FONT, size: TABLE_SIZE, indent: false, layout })];
       cells.push(new TableCell({
         children: paragraphs,
         shading: header ? { fill: 'F2F2F2' } : undefined,
@@ -311,12 +314,12 @@ function tableFromNode(node: HtmlNode): Table {
       }));
     }
     if (cells.length === 0) {
-      cells.push(new TableCell({ children: [bodyParagraph([], { indent: false })] }));
+      cells.push(new TableCell({ children: [bodyParagraph([], { indent: false, layout })] }));
     }
     return new TableRow({ children: cells, tableHeader: rowIndex === 0 });
   });
   if (rows.length === 0) {
-    rows.push(new TableRow({ children: [new TableCell({ children: [bodyParagraph([], { indent: false })] })] }));
+    rows.push(new TableRow({ children: [new TableCell({ children: [bodyParagraph([], { indent: false, layout })] })] }));
   }
   return new Table({
     rows,
@@ -333,13 +336,17 @@ function tableFromNode(node: HtmlNode): Table {
 }
 
 /** Convert editor HTML into top-level DOCX children, preserving tables and hyperlinks. */
-export function htmlToDocxChildren(html: string, imageResolver?: ImageResolver): Array<Paragraph | Table> {
+export function htmlToDocxChildren(
+  html: string,
+  imageResolver?: ImageResolver,
+  layout: ExportLayout = GOV_LAYOUT,
+): Array<Paragraph | Table> {
   const blocks: Array<Paragraph | Table> = [];
   const walk = (nodes: Array<HtmlNode | string>): void => {
     let pending: Array<HtmlNode | string> = [];
     const flush = (): void => {
       if (pending.length === 0) return;
-      blocks.push(bodyParagraph(inlineChunks(pending)));
+      blocks.push(bodyParagraph(inlineChunks(pending), { layout }));
       pending = [];
     };
     for (const node of nodes) {
@@ -355,6 +362,7 @@ export function htmlToDocxChildren(html: string, imageResolver?: ImageResolver):
             blocks.push(bodyParagraph(inlineChunks(node.children), {
               align: align === 'center' || align === 'left' || align === 'right' || align === 'justify'
                 ? align : undefined,
+              layout,
             }));
           }
           break;
@@ -364,16 +372,16 @@ export function htmlToDocxChildren(html: string, imageResolver?: ImageResolver):
           flush();
           blocks.push(bodyParagraph(inlineChunks(node.children), {
             font: HEAD_FONT, size: node.tag === 'h1' ? 44 : node.tag === 'h2' ? 36 : 32,
-            heading: true, indent: false, center: node.tag === 'h1',
+            heading: true, indent: false, center: node.tag === 'h1', layout,
           }));
           break;
         case 'blockquote':
           flush();
           for (const child of node.children) {
             if (typeof child === 'string') {
-              if (child.trim()) blocks.push(bodyParagraph(inlineChunks([child]), { font: '楷体_GB2312', size: 28 }));
+              if (child.trim()) blocks.push(bodyParagraph(inlineChunks([child]), { font: '楷体_GB2312', size: 28, layout }));
             } else {
-              blocks.push(bodyParagraph(inlineChunks(child.children), { font: '楷体_GB2312', size: 28 }));
+              blocks.push(bodyParagraph(inlineChunks(child.children), { font: '楷体_GB2312', size: 28, layout }));
             }
           }
           break;
@@ -387,14 +395,14 @@ export function htmlToDocxChildren(html: string, imageResolver?: ImageResolver):
             const marker = node.tag === 'ol' ? `${index}. ` : '· ';
             blocks.push(bodyParagraph(
               [{ text: marker, style: {} }, ...inlineChunks(child.children)],
-              { indent: false }
+              { indent: false, layout }
             ));
           }
           break;
         }
         case 'pre':
           flush();
-          blocks.push(bodyParagraph(inlineChunks(node.children), { font: 'Consolas', size: 22, indent: false }));
+          blocks.push(bodyParagraph(inlineChunks(node.children), { font: 'Consolas', size: 22, indent: false, layout }));
           break;
         case 'hr':
           flush();
@@ -410,14 +418,14 @@ export function htmlToDocxChildren(html: string, imageResolver?: ImageResolver):
           break;
         case 'table':
           flush();
-          blocks.push(tableFromNode(node));
+          blocks.push(tableFromNode(node, layout));
           break;
         case 'div':
           if (node.attrs['data-latex']) {
             flush();
             blocks.push(bodyParagraph(
               [{ text: `$${node.attrs['data-latex']}$`, style: { math: true } }],
-              { indent: false, center: true }
+              { indent: false, center: true, layout }
             ));
           } else {
             walk(node.children);

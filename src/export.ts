@@ -11,6 +11,7 @@ import {
 } from 'docx';
 import type { Draft, EvidenceCardStatus } from './db.js';
 import { htmlToDocxChildren, type ImageResolver } from './html-docx.js';
+import { defaultExportLayout, type ExportLayout } from './export-layout.js';
 
 /**
  * GB/T 9704-2012 layout for 党政机关公文.
@@ -30,6 +31,10 @@ export interface ExportOptions {
   redact?: boolean;
   /** User-supplied local terms (names, student numbers, client names). Never uploaded. */
   redactTerms?: string[];
+  /** Page/font layout; defaults to the GB/T 9704 preset for backward compatibility. */
+  layout?: ExportLayout;
+  /** Export only the evidence-card appendix (used when fidelity mode keeps the body intact). */
+  evidenceOnly?: boolean;
 }
 
 /** Conservative local patterns only; never a substitute for a human confidentiality review. */
@@ -101,20 +106,20 @@ export function htmlToParagraphs(html: string): string[] {
     .filter(Boolean);
 }
 
-function bodyParagraph(text: string): Paragraph {
+function bodyParagraph(text: string, layout: ExportLayout): Paragraph {
   return new Paragraph({
     alignment: AlignmentType.JUSTIFIED,
-    spacing: { line: 560, lineRule: LineRuleType.EXACT, before: 0, after: 0 },
-    indent: { firstLine: 640 },
-    children: [new TextRun({ text, font: '仿宋_GB2312', size: 32 })],
+    spacing: { line: layout.lineSpacing, lineRule: LineRuleType.EXACT, before: 0, after: 0 },
+    indent: layout.firstLineIndent > 0 ? { firstLine: layout.firstLineIndent } : undefined,
+    children: [new TextRun({ text, font: layout.bodyFont, size: layout.bodySize })],
   });
 }
 
-function appendixParagraph(text: string): Paragraph {
+function appendixParagraph(text: string, layout: ExportLayout): Paragraph {
   return new Paragraph({
     alignment: AlignmentType.LEFT,
-    spacing: { line: 440, lineRule: LineRuleType.EXACT, before: 0, after: 0 },
-    children: [new TextRun({ text, font: '楷体_GB2312', size: 24 })],
+    spacing: { line: Math.round(layout.lineSpacing * 0.8), lineRule: LineRuleType.EXACT, before: 0, after: 0 },
+    children: [new TextRun({ text, font: '楷体_GB2312', size: Math.max(20, layout.bodySize - 8) })],
   });
 }
 
@@ -167,25 +172,34 @@ export async function buildDocx(
 ): Promise<Buffer> {
   const redact = options.redact === true;
   const terms = options.redactTerms ?? [];
-  const rawTitle = options.title?.trim() || draft.title || '未命名草稿';
+  const layout = options.layout ?? defaultExportLayout();
+  const evidenceOnly = options.evidenceOnly === true;
+  const rawTitle = evidenceOnly
+    ? `${options.title?.trim() || draft.title || '未命名草稿'} · 证据清单`
+    : (options.title?.trim() || draft.title || '未命名草稿');
   const title = redact ? redactText(rawTitle, terms) : rawTitle;
-  const appendix = (text: string): Paragraph => appendixParagraph(redact ? redactText(text, terms) : text);
+  const appendix = (text: string): Paragraph =>
+    appendixParagraph(redact ? redactText(text, terms) : text, layout);
 
   const children: Array<Paragraph | Table> = [
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { line: 720, lineRule: LineRuleType.EXACT, after: 240 },
-      children: [new TextRun({ text: title, font: '方正小标宋简体', size: 44, bold: false })],
+      spacing: { line: Math.round(layout.lineSpacing * 1.3), lineRule: LineRuleType.EXACT, after: 240 },
+      children: [new TextRun({ text: title, font: layout.titleFont, size: layout.titleSize, bold: false })],
     }),
-    ...htmlToDocxChildren(redact ? redactHtml(draft.content, terms) : draft.content, options.imageResolver),
+    ...(evidenceOnly ? [] : htmlToDocxChildren(
+      redact ? redactHtml(draft.content, terms) : draft.content,
+      options.imageResolver,
+      layout,
+    )),
   ];
 
   if (options.includeEvidence !== false) {
     children.push(
       new Paragraph({
         alignment: AlignmentType.LEFT,
-        spacing: { line: 560, lineRule: LineRuleType.EXACT, before: 240 },
-        children: [new TextRun({ text: '附：证据卡片清单', font: '黑体', size: 32 })],
+        spacing: { line: layout.lineSpacing, lineRule: LineRuleType.EXACT, before: 240 },
+        children: [new TextRun({ text: '附：证据卡片清单', font: '黑体', size: layout.bodySize })],
       })
     );
     const active = cards.filter((card) => !card.stale);
@@ -220,18 +234,20 @@ export async function buildDocx(
     }
   }
 
+  const pageWidth = layout.pageSize === 'Letter' ? 12240 : A4_WIDTH;
+  const pageHeight = layout.pageSize === 'Letter' ? 15840 : A4_HEIGHT;
   const document = new Document({
     creator: 'evidence-writer',
     title,
     sections: [{
       properties: {
         page: {
-          size: { width: A4_WIDTH, height: A4_HEIGHT },
+          size: { width: pageWidth, height: pageHeight },
           margin: {
-            top: mm(37),
-            bottom: mm(35),
-            left: mm(28),
-            right: mm(26),
+            top: mm(layout.marginTop),
+            bottom: mm(layout.marginBottom),
+            left: mm(layout.marginLeft),
+            right: mm(layout.marginRight),
             header: mm(1.5),
             footer: mm(1.75),
           },

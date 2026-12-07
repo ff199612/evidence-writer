@@ -11,6 +11,11 @@ import {
   normalizeTierOrder,
   type RetrievalTier,
 } from './retrieval.js';
+import {
+  defaultExportLayout,
+  normalizeLayout,
+  type ExportLayout,
+} from './export-layout.js';
 
 export interface AppConfig {
   dataDir: string;
@@ -42,6 +47,37 @@ export interface AppConfig {
   web: WebSearchConfig;
   /** User-configurable evidence-tier priority order. SAG stays an independent dimension. Optional for backward compatibility. */
   retrieval?: { tierOrder: RetrievalTier[] };
+  /** DOCX export layout used when no original file is available. Optional for backward compatibility. */
+  exportLayout?: ExportLayout;
+}
+
+export function runtimeExportLayoutPath(config: AppConfig): string {
+  return join(config.dataDir, 'export-layout.json');
+}
+
+/** UI-saved export layout overrides the built-in preset; invalid fields are repaired. */
+export function loadRuntimeExportLayout(config: AppConfig): void {
+  const path = runtimeExportLayoutPath(config);
+  if (!existsSync(path)) return;
+  try {
+    config.exportLayout = normalizeLayout(JSON.parse(readFileSync(path, 'utf8')));
+  } catch {
+    // A broken config file must never prevent the server from starting.
+  }
+}
+
+export function saveRuntimeExportLayout(config: AppConfig, value: unknown): ExportLayout {
+  const next = normalizeLayout(value);
+  writeFileSync(runtimeExportLayoutPath(config), JSON.stringify(next, null, 2), 'utf8');
+  config.exportLayout = next;
+  return next;
+}
+
+export function publicExportLayout(config: AppConfig): { layout: ExportLayout; configuredInUi: boolean } {
+  return {
+    layout: config.exportLayout ?? defaultExportLayout(),
+    configuredInUi: existsSync(runtimeExportLayoutPath(config)),
+  };
 }
 
 export function runtimeRetrievalPath(config: AppConfig): string {
@@ -217,5 +253,6 @@ export function loadConfig(): AppConfig {
   loadRuntimeModel(config);
   loadRuntimeWeb(config);
   loadRuntimeRetrieval(config);
+  loadRuntimeExportLayout(config);
   return config;
 }

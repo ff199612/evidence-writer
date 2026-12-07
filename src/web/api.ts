@@ -4,13 +4,18 @@ import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileHash, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
 import type { AppConfig } from '../config.js';
-import { runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb, publicRetrievalConfig, saveRuntimeRetrieval } from '../config.js';
+import {
+  runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb,
+  publicRetrievalConfig, saveRuntimeRetrieval,
+  publicExportLayout, saveRuntimeExportLayout,
+} from '../config.js';
 import { findTool } from '../tools/registry.js';
 import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
 import { defaultWebSearchConfig, normalizeProvider, searchWeb, type WebSearchConfig } from '../web-search.js';
 import { checkPdfExtractor, extractPdf } from '../pdf.js';
 import { buildDocx } from '../export.js';
+import { buildFidelityDocx } from '../fidelity-export.js';
 import {
   planImport, startImportJob, getImportJob, listImportJobs, parseDocument,
   type ImportOne, type ImportOneResult,
@@ -207,6 +212,7 @@ export function createWebApp(
       pdf: checkPdfExtractor(config),
       web: publicWebConfig(config),
       retrieval: publicRetrievalConfig(config),
+      exportLayout: publicExportLayout(config),
     });
   }));
 
@@ -704,27 +710,84 @@ export function createWebApp(
       res.status(404).json({ ok: false, error: `Draft ${req.body?.draftId ?? ''} not found` });
       return;
     }
-    const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
-      includeEvidence: req.body?.includeEvidence !== false,
-      redact: req.body?.redact === true,
-      redactTerms: Array.isArray(req.body?.redactTerms)
-        ? req.body.redactTerms.filter((term: unknown) => typeof term === 'string').slice(0, 100)
-        : [],
-      title: typeof req.body?.title === 'string' ? req.body.title : draft.title,
-      imageResolver: (src: string) => {
-        const match = /^\/api\/image\/([A-Za-z0-9._-]+)$/.exec(src);
-        if (!match) return null;
-        const image = readImage(config, match[1]);
-        if (!image) return null;
-        const type = image.mime.replace('image/', '').replace('jpeg', 'jpg');
-        return { data: new Uint8Array(image.buffer), type };
-      },
-    });
+    const redact = req.body?.redact === true;
+    const redactTerms: string[] = Array.isArray(req.body?.redactTerms)
+      ? req.body.redactTerms.filter((term: unknown) => typeof term === 'string').slice(0, 100)
+      : [];
+    const mode = req.body?.mode === 'rebuild' ? 'rebuild' : 'fidelity';
+
+    // Fidelity mode reuses the uploaded DOCX as the template so the original
+    // fonts/tables/headers/sections survive; only paragraph wording is rewritten.
+    const fidelity = mode === 'fidelity'
+      ? buildFidelityDocx(draft, { redact, redactTerms })
+      : null;
+
+    let buffer: Buffer;
+    if (fidelity) {
+      buffer = fidelity.buffer;
+      res.setHeader('X-Evidence-Writer-Fidelity', encodeURIComponent(JSON.stringify(fidelity.report)));
+    } else {
+      buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
+        includeEvidence: req.body?.includeEvidence !== false,
+        redact,
+        redactTerms,
+        title: typeof req.body?.title === 'string' ? req.body.title : draft.title,
+        layout: config.exportLayout,
+        imageResolver: (src: string) => {
+          const match = /^\/api\/image\/([A-Za-z0-9._-]+)$/.exec(src);
+          if (!match) return null;
+          const image = readImage(config, match[1]);
+          if (!image) return null;
+          const type = image.mime.replace('image/', '').replace('jpeg', 'jpg');
+          return { data: new Uint8Array(image.buffer), type };
+        },
+      });
+      res.setHeader('X-Evidence-Writer-Fidelity', encodeURIComponent(JSON.stringify({
+        mode: 'rebuild',
+        reason: mode === 'fidelity'
+          ? '原 DOCX 不可用，已按导出版式设置重建'
+          : '用户选择重建模式',
+      })));
+    }
     store.markDraftExported(draft.id);
     const filename = encodeURIComponent(`${draft.title || 'draft'}.docx`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${filename}`);
     res.send(buffer);
+  }));
+
+  /** Evidence cards as a stand-alone DOCX, so fidelity exports keep the body layout pristine. */
+  app.post('/api/export/evidence-docx', wrap(async (req, res) => {
+    const draftId = Number(req.body?.draftId);
+    const draft = Number.isInteger(draftId) ? store.getDraft(draftId) : undefined;
+    if (!draft) {
+      res.status(404).json({ ok: false, error: `Draft ${req.body?.draftId ?? ''} not found` });
+      return;
+    }
+    const redact = req.body?.redact === true;
+    const redactTerms: string[] = Array.isArray(req.body?.redactTerms)
+      ? req.body.redactTerms.filter((term: unknown) => typeof term === 'string').slice(0, 100)
+      : [];
+    const buffer = await buildDocx(draft, store.listEvidenceCardsWithStatus(draft.id), {
+      includeEvidence: true,
+      evidenceOnly: true,
+      redact,
+      redactTerms,
+      layout: config.exportLayout,
+    });
+    const filename = encodeURIComponent(`${draft.title || 'draft'}-证据清单.docx`);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${filename}`);
+    res.send(buffer);
+  }));
+
+  app.get('/api/export-layout', wrap(async (_req, res) => {
+    res.json({ ok: true, ...publicExportLayout(config) });
+  }));
+
+  app.put('/api/export-layout', wrap(async (req, res) => {
+    const layout = saveRuntimeExportLayout(config, req.body?.layout ?? req.body);
+    res.json({ ok: true, layout, configuredInUi: true });
   }));
 
   app.get('/api/web-search', wrap(async (_req, res) => {

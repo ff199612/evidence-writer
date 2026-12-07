@@ -13,7 +13,7 @@ Evidence-grounded academic writing MCP server. Local-first, pluggable sources, p
 - [x] OpenAI-compatible 模型层 + 证据核验 / 带出处写作 + 无出处丢弃
 - [x] Tiptap 写作台 + Evidence Cards UI（红绿黄、行号引用、PDF 精确高亮）
 - [x] 全文逐段核验、判定冲突告警与人工裁定写回、引用失效标记
-- [x] GB/T 9704 版式 DOCX 导出 + 浏览器打印式 PDF 导出
+- [x] DOCX 保真导出（沿用原文件版式，只回填文字）+ 可配置 GB/T 9704 重建版式 + 浏览器打印式 PDF 导出
 - [x] 前端按需加载：首屏 JS 45.53 KB（导入面板 7.42 KB、知识源面板 5.33 KB 独立 chunk）
 - [x] tests（161 passed）+ build + MCP 协议 smoke + 双 Agent 联调 smoke + Web API 集成测试 + 全功能实测
 - [x] P4-1: WorkBuddy / DeepSeek Harness 多 Agent 联调
@@ -127,7 +127,7 @@ npm run smoke:agents
 | 中栏 | Tiptap 编辑器：H1–H4、粗斜体、下划线、删除线、高亮、字体/字号/颜色、上标/下标、四种对齐、分割线、列表、引用块、KaTeX 公式；**表格（插入、增删行列、表头切换）与超链接（Ctrl/Cmd+K 插入/编辑/移除）**；**撤销重做、查找替换（Ctrl+F）、清除格式**；**Word 式修订**（开启后增删改留痕、逐条或全部接受/拒绝、署名）；**插入图片后点击图片框选区域，本地 OCR 识别文字并直接核查**；输入 `@` 弹出文献候选（↑↓/Enter/Esc）并插入 `[n]`；**选中文字弹出浮动菜单（问AI / 润色 / 续写 / 核验 / 召回 / 链接）**；修改自动保存 |
 | 中栏底部 | 全文核验结果：红绿黄分布、问题段落清单，点击段落滚动定位 |
 | 右栏 | Evidence Cards：红/绿/黄汇总与筛选、冲突告警横幅、失效引用横幅、复核状态（已采纳/已排除/已复核）、逐字引文、来源路径 + 页码/行号 + 字符偏移；点击弹出 PDF 精确高亮 |
-| 顶栏 | 「项目库 / 证据库 / 写作台」三页切换、SAG / PDF 状态、Ask、用量、导出 PDF / DOCX、模型配置弹窗（保存即生效） |
+| 顶栏 | 「项目库 / 证据库 / 写作台」三页切换、SAG / PDF 状态、Ask、用量、导出 PDF / DOCX（保真/重建）、证据清单单独导出、统一「设置」按钮（模型/联网/MCP/核查顺序/导出版式/系统） |
 
 使用路径：导入 PDF → 检索关键词（或点「召回」从正文自动取词）→ 勾选片段 → 编辑器里核验、提问、润色、补全或续写。
 点击文中紫色引用标记或卡片来源，用 PDF.js 自绘原文并按 PyMuPDF 块级 bbox 高亮对应文本；SAG 引用则显示来源文件与行号范围。
@@ -362,7 +362,7 @@ npx tsx src/index.ts doctor
 | `RETRIEVAL_TIER_ORDER` | `project,general,mcp,web` | 核查顺序（逗号分隔，四选四）；设置中心的修改优先级更高，保存在 `retrieval.json` |
 | `WEB_PORT` | `5173` | 写作台监听端口（仅绑定 127.0.0.1） |
 
-运行时配置保存在数据目录 `model.json`、`web-search.json` 与 `retrieval.json`，优先级高于环境变量；写作台设置中心可直接改，无需重启。联网 API Key 只写本地文件，接口只返回 `apiKeySet`，不会回传明文；知乎 Access Secret 例外——优先从 `ZHIHU_ACCESS_SECRET` 环境变量读取，不写入 `web-search.json`。
+运行时配置保存在数据目录 `model.json`、`web-search.json`、`retrieval.json` 与 `export-layout.json`，优先级高于环境变量；写作台设置中心可直接改，无需重启。联网 API Key 只写本地文件，接口只返回 `apiKeySet`，不会回传明文；知乎 Access Secret 例外——优先从 `ZHIHU_ACCESS_SECRET` 环境变量读取，不写入 `web-search.json`。
 
 ## 相对 Flowing 的改进
 
@@ -378,7 +378,9 @@ npx tsx src/index.ts doctor
 
 ## 导出
 
-- **DOCX**：`POST /api/export/docx`（或顶栏按钮），按 GB/T 9704 排版——A4、上 3.7 / 下 3.5 / 左 2.8 / 右 2.6 cm，标题方正小标宋二号，正文仿宋三号、28 磅固定行距、首行缩进 2 字符，页脚居中页码；**正文中的表格、超链接、加粗/斜体/下划线、列表与 KaTeX 公式按结构化 DOCX 元素保留**（表格带表头与边框，链接写成真实超链接关系，危险协议降级为纯文本）；末尾附证据卡片清单，失效卡片单列标注。
+- **DOCX 保真导出（默认，推荐）**：顶栏「导出 DOCX（保真）」→ `POST /api/export/docx`（`mode: fidelity`）。对从 DOCX 导入的稿件，**直接以原始文件为模板，只把编辑后的段落文字回填到对应 `<w:t>` 节点**——字体、字号、表格、页眉页脚、图片、编号、分节、主题等全部沿用原文件，彻底避免"导出后打乱排版"。段落按文档顺序对齐（数量变化时用相似度窗口匹配，新增段落追加到文末并在提示中说明）；响应头 `X-Evidence-Writer-Fidelity` 带回回填报告（匹配段数/警告）。证据卡片清单不再混进正文，改用顶栏「证据清单」单独导出（`POST /api/export/evidence-docx`）。
+- **DOCX 重建版式**：顶栏「重建版式」→ `mode: rebuild`，从零生成，按「设置 → 导出版式」的预设/自定义参数排版（新建草稿或原文件不可用时自动走这条路）。默认 GB/T 9704：A4、上 3.7 / 下 3.5 / 左 2.8 / 右 2.6 cm，标题方正小标宋二号，正文仿宋三号、28 磅固定行距、首行缩进 2 字符，页脚居中页码。正文中的表格、超链接、加粗/斜体/下划线、列表与 KaTeX 公式按结构化 DOCX 元素保留；末尾附证据卡片清单，失效卡片单列标注。
+- **导出版式设置**：设置中心「导出版式」分类可选公文格式 / 通用格式 / 自定义（字体、字号、行距、首行缩进、四边页边距、纸张），持久化到数据目录 `export-layout.json`，立即生效；仅影响重建导出，保真导出不生效。
 - **PDF**：顶栏「导出 PDF」走浏览器打印，`@media print` 已按同一版式收敛，另存为 PDF 即可；不额外引入字体文件。
 
 ## 前端按需加载

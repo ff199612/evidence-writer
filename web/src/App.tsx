@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, del, download, patch, post, put,
+  api, del, download, downloadWithMeta, patch, post, put,
   type AskMessage, type BatchResult, type BibliographyEntry, type CacheStats, type ConflictAction,
   type ConflictDecision, type ConflictGroup,
   type CardAdoptionRequest, type CowriteResult, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
@@ -896,20 +896,43 @@ export default function App() {
   const [redactExport, setRedactExport] = useState(false);
   const [redactTerms, setRedactTerms] = useState('');
 
-  const exportDocx = async () => {
+  const redactTermsList = redactTerms.split(/[,，;；\n]/).map((term) => term.trim()).filter(Boolean);
+  const exportDocx = async (mode: 'fidelity' | 'rebuild' = 'fidelity') => {
+    if (!draftId) return;
+    try {
+      const meta = await downloadWithMeta(
+        '/api/export/docx',
+        {
+          draftId, title: draftTitle, includeEvidence: mode === 'rebuild', mode,
+          redact: redactExport, redactTerms: redactTermsList,
+        },
+        `${draftTitle || 'draft'}.docx`,
+        ['X-Evidence-Writer-Fidelity']
+      );
+      const raw = meta['X-Evidence-Writer-Fidelity'];
+      let report: { mode?: string; reason?: string; matched?: number; editedParagraphs?: number; warnings?: string[] } = {};
+      try { report = raw ? JSON.parse(decodeURIComponent(raw)) : {}; } catch { /* keep default */ }
+      const redactNote = redactExport ? '；已完成本地规则脱敏（不替代保密审查）' : '';
+      if (report.mode === 'fidelity') {
+        const warn = report.warnings?.length ? `；注意：${report.warnings.join('；')}` : '';
+        setNotice(`DOCX 已导出（保真模式，沿用原文件版式，回填 ${report.matched ?? 0}/${report.editedParagraphs ?? 0} 段）${redactNote}${warn}`);
+      } else {
+        setNotice(`DOCX 已导出（重建版式：${report.reason ?? '按导出版式设置'}）${redactNote}`);
+      }
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
+  const exportEvidence = async () => {
     if (!draftId) return;
     try {
       await download(
-        '/api/export/docx',
-        {
-          draftId, title: draftTitle, includeEvidence: true, redact: redactExport,
-          redactTerms: redactTerms.split(/[,，;；\n]/).map((term) => term.trim()).filter(Boolean),
-        },
-        `${draftTitle || 'draft'}.docx`
+        '/api/export/evidence-docx',
+        { draftId, title: draftTitle, redact: redactExport, redactTerms: redactTermsList },
+        `${draftTitle || 'draft'}-证据清单.docx`
       );
-      setNotice(redactExport
-        ? 'DOCX 已导出并完成本地规则脱敏；脱敏仅供参考，不能替代保密审查'
-        : 'DOCX 已导出（GB/T 9704 版式）');
+      setNotice('证据清单已单独导出；正文 docx 版式不受影响');
     } catch (error) {
       setNotice(String(error));
     }
@@ -948,7 +971,9 @@ export default function App() {
                 placeholder="自定义词，逗号分隔"
                 title="自定义脱敏词（姓名、学号、客户名等），仅在本地生效；不替代保密审查"
               />
-              <button type="button" className="action-btn small subtle" onClick={exportDocx}>导出 DOCX</button>
+              <button type="button" className="action-btn small subtle" title="保留原 DOCX 版式，仅回填文字" onClick={() => void exportDocx('fidelity')}>导出 DOCX（保真）</button>
+              <button type="button" className="action-btn small subtle" title="按设置中的导出版式从零生成" onClick={() => void exportDocx('rebuild')}>重建版式</button>
+              <button type="button" className="action-btn small subtle" title="证据卡片清单单独出一个文件" onClick={() => void exportEvidence()}>证据清单</button>
             </>
           )}
           <button type="button" className="action-btn small subtle" onClick={() => { setImportLockedLibrary(null); setImportMode('draft'); setImportOpen(true); }}>批量导入</button>
@@ -1257,6 +1282,7 @@ export default function App() {
             onModelSave={async (patch) => { await put('/api/model', patch); refreshStatus(); }}
             onWebChanged={refreshStatus}
             onTierOrderChanged={refreshStatus}
+            onExportLayoutChanged={refreshStatus}
             mcpSources={mcpSources}
             onAdd={async (body) => { await post('/api/mcp-sources', body); refreshLibraries(); }}
             onRemove={async (id) => { await api(`/api/mcp-sources/${id}`, { method: 'DELETE' }); refreshLibraries(); }}

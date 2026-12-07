@@ -214,6 +214,22 @@ export interface Status {
   pdf: { available: boolean; message: string };
   web?: WebSearchConfigView;
   retrieval?: { tierOrder: RetrievalTier[]; configuredInUi: boolean };
+  exportLayout?: { layout: ExportLayoutView; configuredInUi: boolean };
+}
+
+export interface ExportLayoutView {
+  preset: 'gov' | 'standard' | 'custom';
+  titleFont: string;
+  titleSize: number;
+  bodyFont: string;
+  bodySize: number;
+  lineSpacing: number;
+  firstLineIndent: number;
+  marginTop: number;
+  marginBottom: number;
+  marginLeft: number;
+  marginRight: number;
+  pageSize: 'A4' | 'Letter';
 }
 
 export type RetrievalTier = 'project' | 'general' | 'mcp' | 'web';
@@ -380,4 +396,37 @@ export async function download(path: string, body: unknown, filename: string): P
   anchor.click();
   anchor.remove();
   URL.revokeObjectURL(url);
+}
+
+/** Download and return selected response headers (used for export mode reports). */
+export async function downloadWithMeta(
+  path: string,
+  body: unknown,
+  filename: string,
+  headerNames: string[] = [],
+): Promise<Record<string, string>> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(payload.error ?? `HTTP ${response.status}`);
+  }
+  const meta: Record<string, string> = {};
+  for (const name of headerNames) {
+    const value = response.headers.get(name);
+    if (value) meta[name] = value;
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return meta;
 }
