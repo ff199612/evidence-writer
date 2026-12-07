@@ -66,6 +66,7 @@ export default function App() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [verifyNote, setVerifyNote] = useState('');
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [batch, setBatch] = useState<BatchResult | null>(null);
   const [conflicts, setConflicts] = useState<ConflictGroup[]>([]);
@@ -287,6 +288,7 @@ export default function App() {
     setNotice(selected.size === 0
       ? `核验中…自动按选中文字分级召回${webOn ? '（含联网兜底，检索词将发给搜索服务）' : ''}`
       : '核验中…');
+    setVerifyNote('');
     try {
       const result = await post<{
         verdict: Verdict;
@@ -309,31 +311,25 @@ export default function App() {
       setCards(result.evidenceCards);
       refreshConflicts(draftId);
       refreshUsage();
-      const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
       const independentCount = result.evidenceCards.filter((card) => !card.selfReference).length;
-      const selfRefTag = independentCount < result.evidenceCards.length
-        ? ` · 另有 ${result.evidenceCards.length - independentCount} 条同源自证已隐藏`
-        : '';
-      const searchTag = result.search?.keywords?.length
-        ? ` · 检索词：${result.search.keywords.slice(0, 8).join(' / ')}`
-        : '';
-      const rewritten = result.search?.rewritten ?? [];
-      const rewriteTag = rewritten.length
-        ? ` · 多角度改写：${rewritten.slice(0, 4).join(' / ')}`
-        : '';
-      const semanticTag = result.search?.semanticHits
-        ? ` · 语义召回 ${result.search.semanticHits} 条`
-        : '';
-      // Show what the retrieval actually consulted even when the model accepted no
-      // citation (e.g. a fictional claim): otherwise an empty card panel reads as
-      // "nothing was checked". Web hits are counted separately so the user can see
-      // the live lookup ran.
       const considered = result.passagesConsidered ?? [];
       const webHits = considered.filter((p) => p.sourceKind === 'web').length;
-      const recallTag = considered.length
-        ? ` · 已查资料 ${considered.length} 条${webHits ? `（联网 ${webHits}）` : ''}`
-        : '';
-      setNotice(`${result.verdict} · 独立证据 ${independentCount} 条 · 丢弃 ${result.rejected?.length ?? 0} 条${selfRefTag}${recallTag}${rewriteTag}${semanticTag}${searchTag} · ${result.reason}${cacheTag}`);
+      const rewritten = result.search?.rewritten ?? [];
+      // Pinned above the cards: compact retrieval summary without raw query terms.
+      const parts: string[] = [
+        result.verdict,
+        `独立证据 ${independentCount}`,
+        `丢弃 ${result.rejected?.length ?? 0}`,
+      ];
+      if (independentCount < result.evidenceCards.length) {
+        parts.push(`同源自证隐藏 ${result.evidenceCards.length - independentCount}`);
+      }
+      if (considered.length) parts.push(`已查 ${considered.length}${webHits ? `（联网 ${webHits}）` : ''}`);
+      if (rewritten.length) parts.push(`改写 ${Math.min(rewritten.length, 4)} 角度`);
+      if (result.search?.semanticHits) parts.push(`语义召回 ${result.search.semanticHits}`);
+      if (result.cache?.hit) parts.push('缓存命中');
+      setNotice('');
+      setVerifyNote(`${parts.join(' · ')} · 仅供参考，非定论，须回验原文${result.reason ? `：${result.reason}` : ''}`);
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -1132,6 +1128,7 @@ export default function App() {
 
         <EvidencePanel
           cards={cards}
+          note={verifyNote}
           onOpenSource={openCardSource}
           summary={summary}
           filter={filter}

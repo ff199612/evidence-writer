@@ -318,6 +318,12 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   font-size: 10px; color: var(--muted); padding: 7px 14px;
   background: var(--paper-3); border-bottom: 1px solid var(--line);
 }
+.verify-note {
+  font-size: 11px; line-height: 1.65; color: var(--muted);
+  padding: 9px 14px; background: var(--red-soft);
+  border-bottom: 1px solid var(--line);
+}
+.verify-note::before { content: '核验参考 · '; color: var(--red); font-weight: 700; }
 
 .card-list { flex: 1; overflow: auto; padding: 12px 14px 24px; }
 .empty-state { text-align: center; color: var(--muted); padding: 48px 16px; }

@@ -341,10 +341,11 @@ export function ParagraphInspectPanel({
 }
 
 export function EvidencePanel({
-  cards, onOpenSource, summary, filter, onFilter, conflicts, onConflictClick,
+  cards, note, onOpenSource, summary, filter, onFilter, conflicts, onConflictClick,
   onAdoptSuggestion, onDismissSuggestion, onExportBundle, onImportBundle,
 }: {
   cards: EvidenceCardView[];
+  note?: string;
   onOpenSource: (card: EvidenceCardView) => void;
   summary: Record<Verdict, number>;
   filter: Verdict | 'all';
@@ -392,6 +393,8 @@ export function EvidencePanel({
         <span className="eyebrow">EVIDENCE CARDS</span>
         <h2>证据卡片 <span className="head-count">{independent.length}</span></h2>
       </div>
+
+      {note && <div className="verify-note">{note}</div>}
 
       <div className="source-filter-strip" role="group" aria-label="证据来源筛选">
         <span className="source-filter-label">来源</span>
