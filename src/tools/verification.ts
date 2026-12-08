@@ -21,7 +21,7 @@ import type { ToolContext } from './context.js';
  * rrf-rerank-v4: the external tier now takes part in rank fusion, the coverage gate
  * counts only corroborating local rows, and MCP hits are scored/deduplicated.
  */
-export const VERIFICATION_ALGO_VERSION = '2026-12-08-cards-v5';
+export const VERIFICATION_ALGO_VERSION = '2026-12-08-stance-v6';
 
 export function verificationCacheKey(
   tool: 'verify_claim' | 'verify_document',

@@ -34,9 +34,16 @@ export interface EvidencePointer {
   alsoSeenIn?: ExternalSighting[];
 }
 
+/** Verdicts a single evidence item may express about the claim. */
+export type Stance = 'support' | 'contradict' | 'qualify' | 'unclear';
+
 export interface RawCitation {
   passageId: number;
   quote?: string;
+  /** This passage's own position on the claim (may differ from the overall verdict). */
+  stance?: string;
+  /** Short Chinese explanation of why this passage takes that position. */
+  note?: string;
 }
 
 export interface ValidatedCitation {
@@ -46,6 +53,29 @@ export interface ValidatedCitation {
   quoteExact: boolean;
   relevance?: number;
   lowRelevance?: boolean;
+  /** Card-level position, validated against the Stance allowlist. */
+  stance?: Stance;
+  stanceNote?: string;
+}
+
+const STANCE_VALUES: ReadonlySet<string> = new Set<Stance>(['support', 'contradict', 'qualify', 'unclear']);
+
+function normalizeStance(value: unknown): Stance | undefined {
+  return typeof value === 'string' && STANCE_VALUES.has(value) ? value as Stance : undefined;
+}
+
+/**
+ * Card-level position: use this passage's own stance when the model supplied
+ * one, otherwise fall back to the overall verdict. A self-referential or OCR
+ * preview passage can never independently support a claim, so its "support"
+ * is downgraded to "qualify" (mirrors downgradeSelfReference at claim level).
+ */
+export function cardStance(citation: ValidatedCitation, overall: Stance): Stance {
+  const stance = citation.stance ?? overall;
+  if (stance === 'support' && (citation.pointer.selfReference || citation.pointer.previewOnly)) {
+    return 'qualify';
+  }
+  return stance;
 }
 
 export interface RejectedCitation {
@@ -242,6 +272,8 @@ export function validateCitations(
     const candidate = (item ?? {}) as Partial<RawCitation>;
     const id = candidate.passageId;
     const quote = typeof candidate.quote === 'string' ? candidate.quote.trim() : '';
+    const stance = normalizeStance(candidate.stance);
+    const stanceNote = typeof candidate.note === 'string' ? candidate.note.trim().slice(0, 200) : undefined;
     if (!Number.isInteger(id)) {
       rejected.push({ passageId: id ?? null, quote, reason: 'passageId is not an integer' });
       continue;
@@ -290,6 +322,8 @@ export function validateCitations(
         quoteExact: false,
         relevance,
         lowRelevance,
+        stance,
+        stanceNote,
       });
       continue;
     }
@@ -304,7 +338,7 @@ export function validateCitations(
       });
       continue;
     }
-    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance });
+    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance, stance, stanceNote });
   }
 
   return { accepted, rejected };

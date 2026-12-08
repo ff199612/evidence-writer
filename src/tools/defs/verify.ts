@@ -2,7 +2,7 @@
 // record how contradictions were resolved.
 import type { Verdict, ConflictAction, ReviewStatus, EpistemicStatus } from '../../db.js';
 import { chatJson, checkModelConfig } from '../../model.js';
-import { validateCitations, detectConflicts, splitClaimClauses, buildCardSuggestion } from '../../evidence.js';
+import { validateCitations, detectConflicts, splitClaimClauses, buildCardSuggestion, cardStance } from '../../evidence.js';
 import { webConfig } from '../context.js';
 import type { ToolDefinition } from '../context.js';
 import { checkCitationsSchema, detectConflictsSchema, reopenConflictSchema, resolveConflictSchema, verifyClaimSchema, verifyDocumentSchema } from '../schema.js';
@@ -167,7 +167,8 @@ export const verifyClaimTool: ToolDefinition = {
         const card = ctx.store.addEvidenceCard({
           draft_id: parsed.draftId ?? null,
           claim: parsed.claim,
-          verdict,
+          verdict: cardStance(citation, verdict),
+          stance_note: citation.stanceNote ?? '',
           source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
           source_path: citation.pointer.path,
           source_file_hash: citation.pointer.fileHash,
@@ -341,7 +342,8 @@ export const verifyDocumentTool: ToolDefinition = {
             const card = ctx.store.addEvidenceCard({
               draft_id: parsed.draftId ?? null,
               claim: text.slice(0, 500),
-              verdict,
+              verdict: cardStance(citation, verdict),
+              stance_note: citation.stanceNote ?? '',
               source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
               source_path: citation.pointer.path,
               source_file_hash: citation.pointer.fileHash,

@@ -14,10 +14,10 @@ const tierMeta: Array<{ key: TierKey; label: string; hint: string }> = [
 ];
 
 const verdictMeta: Record<Verdict, { label: string; icon: string; cls: string }> = {
-  support: { label: 'Supported', icon: '✓', cls: 'support' },
-  contradict: { label: 'Contradicted', icon: '×', cls: 'contradict' },
-  qualify: { label: 'Qualified', icon: '~', cls: 'qualify' },
-  unclear: { label: 'Unclear', icon: '?', cls: 'unclear' },
+  support: { label: '支持', icon: '✓', cls: 'support' },
+  contradict: { label: '不支持', icon: '×', cls: 'contradict' },
+  qualify: { label: '部分印证', icon: '~', cls: 'qualify' },
+  unclear: { label: '存疑', icon: '?', cls: 'unclear' },
 };
 
 /** Verdict says how evidence bears on the claim; status says whether the claim is safe to use. */
@@ -564,6 +564,9 @@ export function EvidencePanel({
                   )}
                   <h3>{card.claim}</h3>
                   <blockquote>“{card.quote}”</blockquote>
+                  {card.stanceNote && (
+                    <p className="stance-note"><span className="eyebrow">本条证据说明</span>{card.stanceNote}</p>
+                  )}
                   <button
                     type="button"
                     className="source-link"

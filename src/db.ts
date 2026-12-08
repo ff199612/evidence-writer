@@ -231,6 +231,8 @@ export interface EvidenceCard {
   relevance?: number;
   /** True when the quote was located verbatim but shares little wording with the claim. */
   low_relevance?: number;
+  /** This passage's own position on the claim; may differ from the overall verdict. */
+  stance_note?: string;
 }
 
 export type SuggestionSource = '' | 'model' | 'rule';
@@ -436,6 +438,8 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   relevance REAL NOT NULL DEFAULT 0,
   /** 1 = located verbatim but weak lexical overlap; shown last, still reviewable. */
   low_relevance INTEGER NOT NULL DEFAULT 0,
+  /** Why this passage takes its own stance on the claim (<=200 chars, Chinese). */
+  stance_note TEXT NOT NULL DEFAULT '',
   /** How many times this claim was re-verified against the same passage (1 = first). */
   recheck_count INTEGER NOT NULL DEFAULT 1,
   last_checked_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -875,6 +879,9 @@ export class Store {
     }
     if (!cardColumns.some((c) => c.name === 'low_relevance')) {
       this.db.exec('ALTER TABLE evidence_cards ADD COLUMN low_relevance INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cardColumns.some((c) => c.name === 'stance_note')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN stance_note TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -1340,7 +1347,7 @@ export class Store {
     'id' | 'created_at' | 'line_start' | 'line_end' | 'review_status' | 'decision_id'
     | 'suggestion' | 'suggestion_source' | 'suggestion_target' | 'suggestion_status'
     | 'self_reference' | 'citation_invalid' | 'source_heading' | 'epistemic_status' | 'conditions'
-    | 'relevance' | 'low_relevance'
+    | 'relevance' | 'low_relevance' | 'stance_note'
   > & {
     line_start?: number;
     line_end?: number;
@@ -1355,6 +1362,7 @@ export class Store {
     also_seen_in?: string;
     relevance?: number;
     low_relevance?: boolean;
+    stance_note?: string;
   }): EvidenceCard {
     const existing = this.findEvidenceCardIdentity(card);
     if (existing) {
@@ -1364,7 +1372,7 @@ export class Store {
           source_heading = ?, epistemic_status = ?, conditions = ?, citation_invalid = ?,
           self_reference = ?, source_document_id = ?, source_file_hash = ?,
           also_seen_in = CASE WHEN also_seen_in = '' THEN ? ELSE also_seen_in END,
-          relevance = ?, low_relevance = ?,
+          relevance = ?, low_relevance = ?, stance_note = ?,
           recheck_count = recheck_count + 1, last_checked_at = datetime('now')
         WHERE id = ?
       `).run(
@@ -1376,7 +1384,8 @@ export class Store {
         card.citation_invalid ? 1 : 0, card.self_reference ? 1 : 0,
         card.source_document_id ?? existing.source_document_id,
         card.source_file_hash, card.also_seen_in ?? '',
-        card.relevance ?? 0, card.low_relevance ? 1 : 0, existing.id,
+        card.relevance ?? 0, card.low_relevance ? 1 : 0, card.stance_note ?? '',
+        existing.id,
       );
       return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(existing.id) as EvidenceCard;
     }
@@ -1386,8 +1395,9 @@ export class Store {
         (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
          offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
          self_reference, citation_invalid, source_heading, epistemic_status, conditions,
-         suggestion, suggestion_source, suggestion_target, also_seen_in, relevance, low_relevance)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         suggestion, suggestion_source, suggestion_target, also_seen_in, relevance, low_relevance,
+         stance_note)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       card.draft_id, card.claim, card.verdict, card.source_document_id, card.source_path,
       card.source_file_hash, card.offset_start, card.offset_end, card.page,
@@ -1396,7 +1406,8 @@ export class Store {
       card.self_reference ? 1 : 0, card.citation_invalid ? 1 : 0, card.source_heading ?? '',
       card.epistemic_status ?? 'working_hypothesis', card.conditions ?? '',
       card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? '',
-      card.also_seen_in ?? '', card.relevance ?? 0, card.low_relevance ? 1 : 0
+      card.also_seen_in ?? '', card.relevance ?? 0, card.low_relevance ? 1 : 0,
+      card.stance_note ?? ''
     );
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(Number(info.lastInsertRowid)) as EvidenceCard;
   }

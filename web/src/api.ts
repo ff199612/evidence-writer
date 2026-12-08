@@ -161,6 +161,8 @@ export interface EvidenceCardView {
   relevance?: number;
   /** Located verbatim but weak wording overlap — shown last for the author to judge. */
   lowRelevance?: boolean;
+  /** This passage's own position on the claim (卡片自身立场，可与整句结论不同). */
+  stanceNote?: string;
 }
 
 /** One-click adoption request passed from a card to the editor. */

@@ -93,6 +93,7 @@ function cardView(card: EvidenceCardStatus) {
     alsoSeenIn: parseSightings(card.also_seen_in),
     relevance: card.relevance ?? 0,
     lowRelevance: Boolean(card.low_relevance),
+    stanceNote: card.stance_note ?? '',
   };
 }
 

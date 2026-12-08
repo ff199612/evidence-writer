@@ -188,13 +188,16 @@ export function publicCard(card: EvidenceCard, quoteExact: boolean): Record<stri
     alsoSeenIn: parseSightings(card.also_seen_in),
     relevance: card.relevance ?? 0,
     lowRelevance: Boolean(card.low_relevance),
+    stanceNote: card.stance_note ?? '',
   };
 }
 
 export const VERIFY_SYSTEM = `You are a strict evidence verifier. Judge the claim ONLY against the numbered evidence passages supplied by the user.
 Return STRICT JSON only, no markdown fences, with this shape:
-{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"a concrete rewrite of the claim as it should read IN THIS MANUSCRIPT (<=120 chars), or empty string","conditions":"applicability boundary and/or evidence still needed (<=120 chars, empty if none)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
+{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"a concrete rewrite of the claim as it should read IN THIS MANUSCRIPT (<=120 chars), or empty string","conditions":"applicability boundary and/or evidence still needed (<=120 chars, empty if none)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage","stance":"support|contradict|qualify|unclear","note":"short Chinese note on what THIS passage does or does not establish"}]}
 Rules:
+- The top-level "verdict" is your overall judgement of the claim. EVERY evidence item must ALSO carry its OWN "stance" and "note": judge each passage independently, because passages can disagree. A passage that only hints at part of the claim, or states a different outcome, must be marked "qualify" or "contradict" even when the overall verdict is "support". Cite such passages anyway — the author wants to see supporting and non-supporting evidence side by side and will decide what to trust.
+- "note" must say concretely what this passage establishes or fails to establish (e.g. 原文只说"已怀废立之意"，未载废汉少帝、立陈留王为帝的结果). Keep it <=80 chars, Chinese, no citation markers.
 - suggestion must be a ready-to-use replacement sentence that fits the claim's surrounding CONTEXT (register, tense, the point the paragraph is making) and is grounded ONLY in the supplied passages. No new facts, numbers, URLs or citation markers. It is a draft for human review, not a verified claim.
 - If you cannot write a genuinely better, context-fitting sentence from the supplied passages, return "" for suggestion. Do NOT invent a generic "建议收窄表述/补充证据" note — that belongs in conditions, not in the rewrite.
 - If the claim is fully supported and already reads well in context, return "" for suggestion (nothing to improve) rather than paraphrasing it.
