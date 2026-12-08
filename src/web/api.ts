@@ -871,6 +871,13 @@ export function createWebApp(
     // Build with the same runtime retrieval will use, so a degraded service does
     // not leave the index keyed to a model that is no longer serving queries.
     const runtime = await resolveEmbeddingRuntime(config);
+    if (!runtime) {
+      res.status(503).json({
+        ok: false,
+        error: '向量服务不可用，且当前配置禁止进程内模型回退（内网低内存模式）。请启动向量服务后重试。',
+      });
+      return;
+    }
     const key = runtime.key;
     try {
       const rows = store.db.prepare(`

@@ -97,19 +97,25 @@ const REMOTE_PROBE_TTL_MS = 30_000;
  * is down degrades to the in-process model — and crucially the vector key degrades
  * with it, because a 512-dim local vector must never be compared against a
  * 1024-dim remote index.
+ *
+ * On memory-constrained intranet hosts the fallback is disabled
+ * (`semantic.allowLocalFallback === false`): loading a second model into Node
+ * costs 300–500 MB and needs HuggingFace access. We then report the outage
+ * instead of silently degrading, and callers skip the semantic channel.
  */
-export async function resolveEmbeddingRuntime(config: AppConfig): Promise<EmbeddingRuntime> {
+export async function resolveEmbeddingRuntime(config: AppConfig): Promise<EmbeddingRuntime | null> {
   const { provider, name } = semanticProvider(config);
   const localName = config.semantic?.model?.trim() || DEFAULT_EMBED_MODEL;
   const local: EmbeddingRuntime = { provider: 'local', name: localName, key: keyFor('local', localName) };
   if (provider === 'local') return local;
-  if (Date.now() < remoteDownUntil) return local;
+  const allowFallback = config.semantic?.allowLocalFallback !== false;
+  if (!allowFallback && Date.now() < remoteDownUntil) return null;
   try {
     await embedRemote(['语义检索连通性探测'], config);
     return { provider: 'remote', name, key: keyFor('remote', name) };
   } catch {
     remoteDownUntil = Date.now() + REMOTE_PROBE_TTL_MS;
-    return local;
+    return allowFallback ? local : null;
   }
 }
 
@@ -243,10 +249,13 @@ export async function embedTexts(
   texts: string[],
   config: AppConfig,
   kind: 'query' | 'passage' = 'passage',
-  runtime?: EmbeddingRuntime,
+  runtime?: EmbeddingRuntime | null,
 ): Promise<Array<number[] | undefined>> {
   if (texts.length === 0) return [];
   const active = runtime ?? await resolveEmbeddingRuntime(config);
+  // Null runtime = vector service is down and the in-process fallback is disabled.
+  // Return "no vector" for every item; callers already treat that as no recall.
+  if (!active) return texts.map(() => undefined);
   const prefix = kind === 'query' ? queryPrefixFor(active.name) : '';
   const prepared = prefix ? texts.map((text) => `${prefix}${text}`) : texts;
 
@@ -330,8 +339,13 @@ export async function semanticSearch(
   options: SemanticSearchOptions,
 ): Promise<SemanticSearchResult> {
   const runtime = await resolveEmbeddingRuntime(config);
-  const key = runtime.key;
   const limit = Math.max(1, options.limit);
+  // No vector service and no fallback allowed (intranet profile): skip the channel
+  // instead of loading a second model into an 8 GB host.
+  if (!runtime) {
+    return { ids: [], scores: [], indexed: 0, total: 0 };
+  }
+  const key = runtime.key;
 
   // Gather candidate passage IDs from the requested libraries, with the document
   // and section context needed to build a meaningful embedding.

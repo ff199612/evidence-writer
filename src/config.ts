@@ -141,6 +141,15 @@ export interface SemanticConfig {
   remoteModel?: string;
   apiKey?: string;
   rerank?: SemanticRerankConfig;
+  /**
+   * When the remote vector service is down, fall back to the in-process model.
+   * Set to false on memory-constrained machines (8 GB intranet boxes): the fallback
+   * loads a 300–500 MB model into Node and needs HuggingFace access, which an
+   * air-gapped host usually has neither of. Semantic recall then degrades to
+   * keyword + clause + rewritten queries instead of silently eating the RAM.
+   * Defaults to true.
+   */
+  allowLocalFallback?: boolean;
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -170,6 +179,13 @@ export function loadRuntimeSemantic(config: AppConfig): void {
   if (!existsSync(path)) return;
   try {
     const saved = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    // An explicit environment setting always wins over the saved file, so an
+    // intranet host can be locked down without editing its data directory.
+    const envForced = process.env.EMBED_ALLOW_LOCAL_FALLBACK !== undefined
+      ? process.env.EMBED_ALLOW_LOCAL_FALLBACK.toLowerCase() !== 'false'
+      : (process.env.EVIDENCE_WRITER_PROFILE ?? '').toLowerCase() === 'intranet'
+        ? false
+        : undefined;
     config.semantic = {
       enabled: saved.enabled === true,
       model: typeof saved.model === 'string' && saved.model.trim() ? saved.model.trim() : DEFAULT_SEMANTIC_MODEL,
@@ -178,6 +194,7 @@ export function loadRuntimeSemantic(config: AppConfig): void {
       remoteModel: optionalString(saved.remoteModel),
       apiKey: optionalString(saved.apiKey),
       rerank: parseRerank(saved.rerank),
+      allowLocalFallback: envForced ?? (saved.allowLocalFallback === false ? false : true),
     };
   } catch {
     // ignore malformed config
@@ -195,6 +212,9 @@ export function saveRuntimeSemantic(config: AppConfig, patch: Record<string, unk
     remoteModel: patch.remoteModel === undefined ? current.remoteModel : optionalString(patch.remoteModel),
     apiKey: patch.apiKey === undefined ? current.apiKey : optionalString(patch.apiKey),
     rerank: patch.rerank === undefined ? current.rerank : parseRerank(patch.rerank),
+    allowLocalFallback: patch.allowLocalFallback === undefined
+      ? (current.allowLocalFallback ?? true)
+      : patch.allowLocalFallback !== false,
   };
   writeFileSync(runtimeSemanticPath(config), JSON.stringify(next, null, 2), 'utf8');
   config.semantic = next;
@@ -209,6 +229,7 @@ export function publicSemanticConfig(config: AppConfig): {
   remoteModel: string;
   apiKeySet: boolean;
   rerank: { enabled: boolean; provider: SemanticProviderKind; model: string; baseUrl: string; remoteModel: string; apiKeySet: boolean };
+  allowLocalFallback: boolean;
   configuredInUi: boolean;
 } {
   const semantic = config.semantic;
@@ -228,6 +249,7 @@ export function publicSemanticConfig(config: AppConfig): {
       remoteModel: rerank?.remoteModel ?? '',
       apiKeySet: Boolean(rerank?.apiKey),
     },
+    allowLocalFallback: semantic?.allowLocalFallback !== false,
     configuredInUi: existsSync(runtimeSemanticPath(config)),
   };
 }
@@ -387,6 +409,11 @@ export function loadConfig(): AppConfig {
         baseUrl: process.env.RERANK_BASE_URL?.trim() || undefined,
         remoteModel: process.env.RERANK_REMOTE_MODEL?.trim() || undefined,
       },
+      // Intranet / low-memory hosts set EVIDENCE_WRITER_PROFILE=intranet, which
+      // refuses to load the in-process fallback model when the vector service is down.
+      allowLocalFallback: process.env.EMBED_ALLOW_LOCAL_FALLBACK !== undefined
+        ? process.env.EMBED_ALLOW_LOCAL_FALLBACK.toLowerCase() !== 'false'
+        : (process.env.EVIDENCE_WRITER_PROFILE ?? '').toLowerCase() !== 'intranet',
     },
   };
   loadRuntimeModel(config);
