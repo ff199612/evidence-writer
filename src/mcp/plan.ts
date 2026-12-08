@@ -122,6 +122,40 @@ export function planMcpQueries(
 }
 
 /**
+ * Fallback chain for a plan that returned nothing.
+ *
+ * The planned queries are precision shots (name pairs). When they all miss — the
+ * source spells the entity differently, or the claim names an episode by a title
+ * the text never uses — a literal sentence query and a two-keyword query are the
+ * only remaining options. Bounded to two extra calls so a dead source costs one
+ * timeout, not three.
+ */
+export function fallbackQueries(claim: string, attempted: string[], max = 2): string[] {
+  const text = squeeze(claim);
+  if (!text) return [];
+  const seen = new Set(attempted.map((query) => squeeze(query).toLowerCase()).filter(Boolean));
+  const picked: string[] = [];
+  const push = (query: string): void => {
+    const value = squeeze(query);
+    if (!value || picked.length >= max) return;
+    const key = value.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    picked.push(value.slice(0, MAX_QUERY_CHARS));
+  };
+  // Whole sentence first: a keyword engine often does match one long phrase when
+  // the two-name query misses because the names are not adjacent in the text.
+  push(text);
+  const keywords = extractKeywords(text, 4).map((term) => term.trim()).filter((term) => term.length >= 2);
+  if (keywords.length >= 2) push(keywords.slice(0, 2).join(' '));
+  if (picked.length < max) {
+    const clauses = splitClaimClauses(text).map((clause) => squeeze(clause)).filter(Boolean);
+    if (clauses.length > 1) push(clauses[0]);
+  }
+  return picked;
+}
+
+/**
  * Total queries one verification may spend across all MCP sources.
  *
  * Per-source `max_queries` alone does not bound the fan-out: five enabled

@@ -410,7 +410,7 @@ export default function App() {
           rewritten?: string[];
           semanticHits?: number;
           externalGate?: { consulted: boolean; reason: string; independentLocal: number };
-          mcp?: Array<{ name: string; hits: number; queries: number; duplicates?: number; error?: string }>;
+          mcp?: Array<{ name: string; hits: number; queries: number; merged?: number; error?: string }>;
         };
         cache?: { hit: boolean };
       }>('/api/verify', {
@@ -453,9 +453,9 @@ export default function App() {
       }
       if (mcpTrace.length) {
         const mcpHits = mcpTrace.reduce((sum, item) => sum + (item.hits ?? 0), 0);
-        const deduped = mcpTrace.reduce((sum, item) => sum + (item.duplicates ?? 0), 0);
+        const deduped = mcpTrace.reduce((sum, item) => sum + (item.merged ?? 0), 0);
         const failures = mcpTrace.filter((item) => item.error).length;
-        parts.push(`外部 ${mcpTrace.length} 源 ${mcpHits} 命中${deduped ? `（跨源去重 ${deduped}）` : ''}${failures ? ` · ${failures} 源异常` : ''}`);
+        parts.push(`外部 ${mcpTrace.length} 源 ${mcpHits} 命中${deduped ? `（合并 ${deduped} 源）` : ''}${failures ? ` · ${failures} 源异常` : ''}`);
       }
       if (result.cache?.hit) parts.push('缓存命中');
       setNotice('');

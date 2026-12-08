@@ -154,8 +154,18 @@ export interface ExternalSnippet {
   line_end: number;
   text: string;
   file_hash: string;
+  /** JSON array of other sources that returned the same text (cross-source corroboration). */
+  also_seen_in: string;
   fetched_at: string;
   created_at: string;
+}
+
+/** One additional MCP/web source that returned a byte-identical passage. */
+export interface ExternalSighting {
+  name: string;
+  path: string;
+  locator?: string;
+  seenAt?: string;
 }
 
 /**
@@ -215,6 +225,8 @@ export interface EvidenceCard {
   /** Times this claim/passage pair was verified; 1 means first observation. */
   recheck_count?: number;
   last_checked_at?: string;
+  /** JSON array of other external sources that returned the same passage. */
+  also_seen_in?: string;
 }
 
 export type SuggestionSource = '' | 'model' | 'rule';
@@ -357,9 +369,24 @@ CREATE TABLE IF NOT EXISTS external_snippets (
   line_end INTEGER NOT NULL DEFAULT 0,
   text TEXT NOT NULL,
   file_hash TEXT NOT NULL,
+  also_seen_in TEXT NOT NULL DEFAULT '',
   fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(kind, source_path, file_hash)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_source_stats (
+  source_id INTEGER NOT NULL REFERENCES mcp_sources(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  calls INTEGER NOT NULL DEFAULT 0,
+  errors INTEGER NOT NULL DEFAULT 0,
+  empty INTEGER NOT NULL DEFAULT 0,
+  filtered INTEGER NOT NULL DEFAULT 0,
+  hits INTEGER NOT NULL DEFAULT 0,
+  total_ms INTEGER NOT NULL DEFAULT 0,
+  max_ms INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(source_id, day)
 );
 
 CREATE TABLE IF NOT EXISTS drafts (
@@ -399,6 +426,8 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   suggestion_source TEXT NOT NULL DEFAULT '' CHECK(suggestion_source IN ('','model','rule')),
   suggestion_target TEXT NOT NULL DEFAULT '',
   suggestion_status TEXT NOT NULL DEFAULT 'pending' CHECK(suggestion_status IN ('pending','accepted','dismissed')),
+  /** JSON array of other external sources that returned the same passage. */
+  also_seen_in TEXT NOT NULL DEFAULT '',
   /** How many times this claim was re-verified against the same passage (1 = first). */
   recheck_count INTEGER NOT NULL DEFAULT 1,
   last_checked_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -498,6 +527,19 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_model ON passage_embeddings(model);
 
 export function fileHash(content: string | Buffer): string {
   return createHash('sha256').update(content).digest('hex');
+}
+
+/** Parse the persisted `also_seen_in` JSON, tolerating legacy empty values. */
+export function parseSightings(raw: string | undefined | null): ExternalSighting[] {
+  if (!raw) return [];
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (!Array.isArray(value)) return [];
+    return value.filter((entry): entry is ExternalSighting =>
+      Boolean(entry) && typeof entry === 'object' && typeof (entry as ExternalSighting).name === 'string');
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -811,6 +853,14 @@ export class Store {
     }
     if (!snippetColumns.some((c) => c.name === 'line_end')) {
       this.db.exec('ALTER TABLE external_snippets ADD COLUMN line_end INTEGER NOT NULL DEFAULT 0');
+    }
+    // Which other sources returned the same text. Kept as JSON on the row so the
+    // card can say "3 源印证" without a join table for a handful of entries.
+    if (!snippetColumns.some((c) => c.name === 'also_seen_in')) {
+      this.db.exec("ALTER TABLE external_snippets ADD COLUMN also_seen_in TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cardColumns.some((c) => c.name === 'also_seen_in')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN also_seen_in TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -1287,6 +1337,7 @@ export class Store {
     source_heading?: string;
     epistemic_status?: EpistemicStatus;
     conditions?: string;
+    also_seen_in?: string;
   }): EvidenceCard {
     const existing = this.findEvidenceCardIdentity(card);
     if (existing) {
@@ -1295,6 +1346,7 @@ export class Store {
           verdict = ?, quote = ?, confidence = ?, page = ?, line_start = ?, line_end = ?,
           source_heading = ?, epistemic_status = ?, conditions = ?, citation_invalid = ?,
           self_reference = ?, source_document_id = ?, source_file_hash = ?,
+          also_seen_in = CASE WHEN also_seen_in = '' THEN ? ELSE also_seen_in END,
           recheck_count = recheck_count + 1, last_checked_at = datetime('now')
         WHERE id = ?
       `).run(
@@ -1305,7 +1357,7 @@ export class Store {
         card.conditions ?? existing.conditions,
         card.citation_invalid ? 1 : 0, card.self_reference ? 1 : 0,
         card.source_document_id ?? existing.source_document_id,
-        card.source_file_hash, existing.id,
+        card.source_file_hash, card.also_seen_in ?? '', existing.id,
       );
       return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(existing.id) as EvidenceCard;
     }
@@ -1315,8 +1367,8 @@ export class Store {
         (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
          offset_start, offset_end, page, line_start, line_end, quote, confidence, source_kind,
          self_reference, citation_invalid, source_heading, epistemic_status, conditions,
-         suggestion, suggestion_source, suggestion_target)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         suggestion, suggestion_source, suggestion_target, also_seen_in)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       card.draft_id, card.claim, card.verdict, card.source_document_id, card.source_path,
       card.source_file_hash, card.offset_start, card.offset_end, card.page,
@@ -1324,7 +1376,8 @@ export class Store {
       card.confidence, card.source_kind,
       card.self_reference ? 1 : 0, card.citation_invalid ? 1 : 0, card.source_heading ?? '',
       card.epistemic_status ?? 'working_hypothesis', card.conditions ?? '',
-      card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? ''
+      card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? '',
+      card.also_seen_in ?? ''
     );
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(Number(info.lastInsertRowid)) as EvidenceCard;
   }
@@ -1652,6 +1705,89 @@ export class Store {
     return this.db.prepare('SELECT * FROM external_snippets WHERE id = ?').get(id) as ExternalSnippet | undefined;
   }
 
+  /**
+   * Persist one MCP call into the per-source daily rollup.
+   *
+   * The in-memory metrics in `mcp/stats.ts` reset on every restart, so "is this
+   * source getting worse" was unanswerable. One row per (source, day) keeps that
+   * history without storing a row per call.
+   */
+  recordMcpSourceStat(entry: {
+    sourceId: number;
+    ms: number;
+    hits: number;
+    filtered?: number;
+    error?: string;
+  }): void {
+    const day = new Date().toISOString().slice(0, 10);
+    const failed = entry.error ? 1 : 0;
+    const empty = !entry.error && entry.hits === 0 ? 1 : 0;
+    this.db.prepare(`
+      INSERT INTO mcp_source_stats
+        (source_id, day, calls, errors, empty, filtered, hits, total_ms, max_ms, last_error)
+      VALUES (?,?,1,?,?,?,?,?,?,?)
+      ON CONFLICT(source_id, day) DO UPDATE SET
+        calls = calls + 1,
+        errors = errors + excluded.errors,
+        empty = empty + excluded.empty,
+        filtered = filtered + excluded.filtered,
+        hits = hits + excluded.hits,
+        total_ms = total_ms + excluded.total_ms,
+        max_ms = MAX(max_ms, excluded.max_ms),
+        last_error = CASE WHEN excluded.last_error = '' THEN last_error ELSE excluded.last_error END
+    `).run(
+      entry.sourceId, day, failed, empty, entry.filtered ?? 0,
+      entry.hits, entry.ms, entry.ms, entry.error?.slice(0, 300) ?? '',
+    );
+  }
+
+  /** Daily rollup for one source, newest last, limited to the last `days` days. */
+  mcpSourceTrend(sourceId: number, days = 7): Array<{
+    day: string; calls: number; errors: number; empty: number; filtered: number;
+    hits: number; avgMs: number; maxMs: number; lastError: string;
+  }> {
+    const rows = this.db.prepare(`
+      SELECT day, calls, errors, empty, filtered, hits, total_ms, max_ms, last_error
+      FROM mcp_source_stats
+      WHERE source_id = ? AND day >= date('now', ?)
+      ORDER BY day ASC
+    `).all(sourceId, `-${Math.max(1, Math.min(90, days))} days`) as Array<{
+      day: string; calls: number; errors: number; empty: number; filtered: number;
+      hits: number; total_ms: number; max_ms: number; last_error: string;
+    }>;
+    return rows.map((row) => ({
+      day: row.day,
+      calls: row.calls,
+      errors: row.errors,
+      empty: row.empty,
+      filtered: row.filtered,
+      hits: row.hits,
+      avgMs: row.calls > 0 ? Math.round(row.total_ms / row.calls) : 0,
+      maxMs: row.max_ms,
+      lastError: row.last_error,
+    }));
+  }
+
+  /**
+   * Record that another source returned the same text.
+   *
+   * Cross-source duplicates used to be dropped on the floor: two servers indexing
+   * one book produced one snippet and a `duplicates` counter, so the strongest
+   * thing a writer wants to know — "how many independent sources say this" — was
+   * the one fact thrown away. Identical (name, path) pairs are not stored twice.
+   */
+  addExternalSnippetSeen(id: number, sighting: ExternalSighting): ExternalSighting[] {
+    const row = this.getExternalSnippet(id);
+    if (!row) return [];
+    const existing = parseSightings(row.also_seen_in);
+    const key = `${sighting.name}|${sighting.path}`;
+    if (existing.some((entry) => `${entry.name}|${entry.path}` === key)) return existing;
+    const next = [...existing, { ...sighting, seenAt: sighting.seenAt ?? new Date().toISOString() }];
+    this.db.prepare('UPDATE external_snippets SET also_seen_in = ? WHERE id = ?')
+      .run(JSON.stringify(next), id);
+    return next;
+  }
+
   getEvidencePointers(passageIds: number[]): EvidencePointer[] {
     const ids = [...new Set(passageIds)].filter((id) => Number.isInteger(id) && id > 0);
     const localIds = ids.filter((id) => id < SAG_ID_BASE);
@@ -1710,6 +1846,8 @@ export class Store {
         sourceKind: row.kind,
         ...(row.url ? { url: row.url } : {}),
         ...(row.fetched_at ? { fetchedAt: row.fetched_at } : {}),
+        ...(parseSightings(row.also_seen_in).length
+          ? { alsoSeenIn: parseSightings(row.also_seen_in) } : {}),
       })));
     }
 

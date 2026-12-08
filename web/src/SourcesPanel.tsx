@@ -29,7 +29,7 @@ function describeCapabilities(capabilities: McpSourceView['capabilities']): stri
 }
 
 function describeHealth(health: McpSourceHealth | undefined): string {
-  if (!health || health.calls === 0) return '本次进程内尚无调用';
+  if (!health || health.calls === 0) return '本次进程内尚无调用（历史见下方 7 日趋势）';
   const parts = [
     `调用 ${health.calls}`,
     `命中 ${health.hits}`,
@@ -40,6 +40,25 @@ function describeHealth(health: McpSourceHealth | undefined): string {
   ];
   if (health.lastError) parts.push(`最近错误：${health.lastError.slice(0, 60)}`);
   return parts.join(' · ');
+}
+
+/** 7-day persisted rollup, compact enough to sit inside one source row. */
+function HealthTrend({ trend }: { trend: Array<{ day: string; calls: number; hits: number; errors: number; avgMs: number }> }) {
+  if (trend.length === 0) return <span className="health-trend-empty">近 7 日无记录</span>;
+  return (
+    <div className="health-trend">
+      {trend.map((row) => (
+        <span
+          key={row.day}
+          className={`health-day ${row.errors > 0 ? 'bad' : row.hits === 0 ? 'empty' : 'ok'}`}
+          title={`${row.day}：调用 ${row.calls} · 命中 ${row.hits} · 失败 ${row.errors} · 平均 ${row.avgMs}ms`}
+        >
+          <b>{row.day.slice(5)}</b>
+          {row.calls}/{row.hits}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 export default function SourcesPanel({
@@ -187,6 +206,7 @@ export default function SourcesPanel({
                   <div className="source-row-meta small">
                     健康：{describeHealth(health[source.id])}
                   </div>
+                  <HealthTrend trend={health[source.id]?.trend ?? []} />
                   {source.description && <div className="source-row-meta small">{source.description}</div>}
                   <details className="source-policy">
                     <summary>调整范围与权重</summary>

@@ -56,6 +56,11 @@ export interface McpSourceHealth {
   p95Ms: number;
   lastError: string;
   lastAt: string;
+  /** Daily rollup persisted in SQLite; survives restarts. */
+  trend?: Array<{
+    day: string; calls: number; errors: number; empty: number; filtered: number;
+    hits: number; avgMs: number; maxMs: number; lastError: string;
+  }>;
 }
 
 export type TierKey = 'project' | 'general' | 'mcp' | 'sag' | 'web';
@@ -150,6 +155,8 @@ export interface EvidenceCardView {
   suggestionSource?: '' | 'model' | 'rule';
   suggestionTarget?: string;
   suggestionStatus?: 'pending' | 'accepted' | 'dismissed';
+  /** Other external sources that returned the same passage (corroboration). */
+  alsoSeenIn?: Array<{ name: string; path: string; locator?: string; seenAt?: string }>;
 }
 
 /** One-click adoption request passed from a card to the editor. */

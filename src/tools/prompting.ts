@@ -1,7 +1,7 @@
 // Prompt assembly and result shaping: context budgeting, evidence blocks, usage and
 // quota accounting, and the system prompts for each model-backed tool.
 
-import type { Verdict, EvidenceCard } from '../db.js';
+import { parseSightings, type Verdict, type EvidenceCard } from '../db.js';
 import { type ChatResult } from '../model.js';
 import { buildCardSuggestion, type EvidencePointer, type ValidatedCitation } from '../evidence.js';
 import type { AppConfig } from '../config.js';
@@ -142,6 +142,8 @@ export function cardsFromCitations(
       suggestion: suggestion.text,
       suggestion_source: suggestion.source,
       suggestion_target: suggestion.target,
+      also_seen_in: citation.pointer.alsoSeenIn?.length
+        ? JSON.stringify(citation.pointer.alsoSeenIn) : '',
     });
     return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
   });
@@ -181,6 +183,9 @@ export function publicCard(card: EvidenceCard, quoteExact: boolean): Record<stri
     suggestionSource: card.suggestion_source,
     suggestionTarget: card.suggestion_target,
     suggestionStatus: card.suggestion_status,
+    // Same passage, additional servers: shown as corroboration, never as a citable
+    // sub-source (each entry is an unverifiable external locator of its own).
+    alsoSeenIn: parseSightings(card.also_seen_in),
   };
 }
 

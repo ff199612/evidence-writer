@@ -114,6 +114,24 @@ describe('retrieval baseline (fixture corpus)', () => {
     expect(Array.isArray(pointers)).toBe(true);
   }, 40000);
 
+  it('falls back to the literal sentence when every planned query misses', async () => {
+    const draft = ctx.store.createDraft('基线');
+    ctx.store.createLibrary('项目库', '', 'project', draft.id);
+    // This server only answers phrases of 20+ characters, so the planned two-name
+    // query must miss and the fallback ladder must be what finds the passage.
+    ctx.store.addMcpSource({
+      name: 'literal-only', transport: 'stdio', command: process.execPath,
+      args: JSON.stringify([fixtureServer, '--literal-only']), url: '', headers: '{}',
+      tool_name: 'search', description: 'fallback fixture',
+    });
+
+    const { pointers, t } = await search('昭遂拜钟会为镇西将军，假节钺，都督关中人马。');
+    const mcpTexts = pointers.filter((p) => p.sourceKind === 'mcp').map((p) => p.text).join('\n');
+    expect(mcpTexts).toContain('镇西将军');
+    const queries = t.mcp?.[0]?.queries ?? [];
+    expect(queries.some((query) => query.length >= 20)).toBe(true);
+  }, 40000);
+
   it('keeps the case list honest (schema lint on eval-cases.json)', () => {
     const file = JSON.parse(readFileSync(new URL('../scripts/eval-cases.json', import.meta.url), 'utf8')) as {
       cases: Array<{ id: string; category?: string; claim: string; expect?: string[]; expectMinHits?: number; mustNot?: string[] }>;

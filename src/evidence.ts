@@ -1,6 +1,18 @@
+/**
+ * One additional external source that returned the same passage.
+ *
+ * Declared structurally (no import) so this module stays dependency-free; the
+ * store produces a compatible shape.
+ */
+export interface ExternalSighting {
+  name: string;
+  path: string;
+  locator?: string;
+  seenAt?: string;
+}
+
 export interface EvidencePointer {
-  passageId: number;
-  documentId: number;
+  passageId: number;  documentId: number;
   path: string;
   fileHash: string;
   title: string;
@@ -18,6 +30,8 @@ export interface EvidencePointer {
   previewOnly?: boolean;
   url?: string;
   fetchedAt?: string;
+  /** Other external sources that returned the same text (corroboration, never citation). */
+  alsoSeenIn?: ExternalSighting[];
 }
 
 export interface RawCitation {

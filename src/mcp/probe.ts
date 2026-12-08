@@ -96,6 +96,31 @@ export function pickSearchTool(tools: ProbeTool[], pinned: string): ProbeTool | 
   return tools.find((tool) => SEARCH_TOOL.test(tool.name));
 }
 
+/**
+ * How long a persisted capability probe is trusted before it is re-confirmed.
+ *
+ * A probe records argument NAMES from the remote tool schema. When the server
+ * upgrades and renames an argument, the cached probe keeps sending the old name:
+ * the call then "succeeds" with no results, which reads as an empty knowledge base
+ * instead of a broken integration. Age is the cheap defence; an explicit re-probe
+ * after any transport error is the precise one.
+ */
+export const MCP_PROBE_TTL_DAYS = (() => {
+  const raw = Number(process.env.MCP_PROBE_TTL_DAYS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 7;
+})();
+
+export function isProbeStale(
+  caps: McpCapabilities,
+  now: number = Date.now(),
+  ttlDays: number = MCP_PROBE_TTL_DAYS,
+): boolean {
+  if (!caps.probedAt) return true;
+  const at = Date.parse(caps.probedAt);
+  if (Number.isNaN(at)) return true;
+  return now - at > ttlDays * 86_400_000;
+}
+
 export function capabilitiesFromTool(tool: ProbeTool, fingerprint: string): McpCapabilities {
   const properties = schemaProperties(tool.inputSchema);
   const queryArg = firstDeclared(properties, QUERY_ARGS) ?? 'query';

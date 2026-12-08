@@ -3,13 +3,13 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { McpSource } from './db.js';
 import { MCP_ID_BASE, cleanSnippetText, extractMcpItems, normalizeMcpPayload, snippetKey, type McpEvidenceHit } from './mcp/normalize.js';
-import { planMcpQueries, type McpQueryPlan } from './mcp/plan.js';
+import { planMcpQueries, fallbackQueries, type McpQueryPlan } from './mcp/plan.js';
 import {
   argumentFallbacks, buildToolArguments, capabilitiesFromTool, fallbackCapabilities,
-  pickSearchTool, sourceFingerprint, type McpCapabilities, type ProbeTool,
+  isProbeStale, pickSearchTool, sourceFingerprint, type McpCapabilities, type ProbeTool,
 } from './mcp/probe.js';
 import { coverageScore, queryTerms, DEFAULT_MIN_COVERAGE } from './mcp/score.js';
-import { recordMcpCall } from './mcp/stats.js';
+import { recordMcpCall, type McpCallOutcome } from './mcp/stats.js';
 
 /**
  * External MCP knowledge bases are queried live. Their snippets are NEVER written into
@@ -34,6 +34,8 @@ export interface McpQueryOptions {
   callTimeoutMs?: number;
   /** Receives the executed query plan, for the retrieval trace. */
   onPlan?: (plan: McpQueryPlan) => void;
+  /** Called once per call outcome so the caller can persist a daily rollup. */
+  onCall?: (outcome: McpCallOutcome) => void;
 }
 
 /** Environment variables an MCP child process legitimately needs to start. */
@@ -99,17 +101,25 @@ function createTransport(source: McpSource) {
 /** Probe cache keyed by configuration fingerprint, so a config tweak re-probes once. */
 const capabilityCache = new Map<string, McpCapabilities>();
 
+/** Sources whose last call failed: their cached schema may be the reason. */
+const forceReprobe = new Set<number>();
+
 async function resolveCapabilities(
   client: Client,
   source: McpSource,
   onProbed?: (caps: McpCapabilities) => void,
 ): Promise<McpCapabilities> {
   const fingerprint = sourceFingerprint(source);
-  // A persisted probe survives restarts; that is the whole point of storing it.
-  const persisted = parseJson<McpCapabilities | null>(source.capabilities ?? '', null);
-  if (persisted && persisted.fingerprint === fingerprint && persisted.toolName) return persisted;
-  const cached = capabilityCache.get(fingerprint);
-  if (cached) return cached;
+  const forced = forceReprobe.has(source.id);
+  if (!forced) {
+    // A persisted probe survives restarts; that is the whole point of storing it.
+    // It is not trusted forever: see MCP_PROBE_TTL_DAYS.
+    const persisted = parseJson<McpCapabilities | null>(source.capabilities ?? '', null);
+    if (persisted && persisted.fingerprint === fingerprint && persisted.toolName
+      && !isProbeStale(persisted)) return persisted;
+    const cached = capabilityCache.get(fingerprint);
+    if (cached && !isProbeStale(cached)) return cached;
+  }
 
   const pinned = (source.tool_name ?? '').trim();
   let caps: McpCapabilities;
@@ -128,6 +138,7 @@ async function resolveCapabilities(
     caps = fallbackCapabilities(pinned, fingerprint);
   }
   capabilityCache.set(fingerprint, caps);
+  forceReprobe.delete(source.id);
   onProbed?.(caps);
   return caps;
 }
@@ -186,18 +197,17 @@ export async function queryMcpSource(
       });
       if (plan.queries.length === 0) return { hits: [], filtered: 0 };
       options.onPlan?.(plan);
-
       const defaults = parseJson<Record<string, unknown>>(source.default_args ?? '{}', {});
       const callBudget = Math.max(800, options.callTimeoutMs ?? Math.floor(timeoutMs * 0.6));
-      const settled = await Promise.allSettled(plan.queries.map(async (term) => {
+      const runOne = async (term: string) => {
         const primary = buildToolArguments(caps, defaults, {
           query: term, limit, scopePaths: options.scopePaths,
         });
         const attempts: Array<Record<string, unknown>> = [primary];
         for (const shape of argumentFallbacks(caps, term, limit)) {
-          const merged = { ...defaults, ...shape };
-          if (JSON.stringify(merged) === JSON.stringify(primary)) continue;
-          attempts.push(merged);
+          const mergedArgs = { ...defaults, ...shape };
+          if (JSON.stringify(mergedArgs) === JSON.stringify(primary)) continue;
+          attempts.push(mergedArgs);
         }
         let lastError = '';
         for (const args of attempts) {
@@ -213,7 +223,8 @@ export async function queryMcpSource(
           }
         }
         throw new Error(`MCP 源「${source.name}」工具 ${caps.toolName} 调用失败：${lastError}`);
-      }));
+      };
+      const settled = await Promise.allSettled(plan.queries.map(runOne));
 
       // Two scores, deliberately separate:
       //
@@ -230,13 +241,9 @@ export async function queryMcpSource(
       const seen = new Set<string>();
       let lastError = '';
       let filtered = 0;
-      for (const outcome of settled) {
-        if (outcome.status === 'rejected') {
-          lastError = String(outcome.reason).slice(0, 200);
-          continue;
-        }
-        const localTerms = queryTerms(outcome.value.query);
-        for (const raw of outcome.value.hits) {
+      const absorb = (outcome: { query: string; hits: McpEvidenceHit[] }): void => {
+        const localTerms = queryTerms(outcome.query);
+        for (const raw of outcome.hits) {
           const hit = { ...raw, text: cleanSnippetText(raw.text) };
           const key = snippetKey(hit);
           if (seen.has(key)) continue;
@@ -250,7 +257,33 @@ export async function queryMcpSource(
             score: hit.score ?? (claimTerms.length ? coverageScore(claimTerms, hit.text) : 0.5),
           });
         }
+      };
+      for (const outcome of settled) {
+        if (outcome.status === 'rejected') {
+          lastError = String(outcome.reason).slice(0, 200);
+          continue;
+        }
+        absorb(outcome.value);
       }
+
+      if (merged.length === 0) {
+        // Every planned query missed. A precision plan that misses is not evidence
+        // that the corpus is empty: fall back to the literal sentence, then to a
+        // keyword pair, before reporting zero.
+        const fallbacks = fallbackQueries(query, plan.queries);
+        if (fallbacks.length > 0) {
+          options.onPlan?.({ queries: fallbacks, labels: fallbacks.map(() => 'fallback') });
+          for (const term of fallbacks) {
+            try {
+              absorb(await runOne(term));
+            } catch (error) {
+              lastError = (error as Error).message.slice(0, 200);
+            }
+            if (merged.length > 0) break;
+          }
+        }
+      }
+
       if (merged.length === 0) {
         // Every planned query failed: surface the reason so the settings page can.
         if (lastError) throw new Error(lastError);
@@ -266,16 +299,23 @@ export async function queryMcpSource(
       timer = setTimeout(() => reject(new Error(`MCP 源「${source.name}」查询超时（${timeoutMs}ms）`)), timeoutMs);
     });
     const outcome = await Promise.race([work, timeout]);
-    recordMcpCall({
+    const record = {
       sourceId: source.id, name: source.name, ms: Date.now() - started,
       hits: outcome.hits.length, filtered: outcome.filtered,
-    });
+    };
+    recordMcpCall(record);
+    options.onCall?.(record);
     return outcome.hits;
   } catch (error) {
-    recordMcpCall({
+    const record = {
       sourceId: source.id, name: source.name, ms: Date.now() - started,
       hits: 0, error: (error as Error).message,
-    });
+    };
+    recordMcpCall(record);
+    options.onCall?.(record);
+    // Re-probe next time: a renamed tool/argument is the most common reason a
+    // source that used to work starts returning nothing.
+    forceReprobe.add(source.id);
     // A failure (especially a timeout) may leave an inconsistent session: drop it so
     // the next call starts clean instead of reusing a broken stream.
     if (pooled) await dropHttpClient(source);

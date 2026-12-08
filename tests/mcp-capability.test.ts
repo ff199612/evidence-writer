@@ -3,16 +3,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Store, type McpSource } from '../src/db.js';
+import { Store, EXTERNAL_ID_BASE, type McpSource } from '../src/db.js';
 import type { AppConfig } from '../src/config.js';
 import type { ToolContext } from '../src/tools/registry.js';
 import { findTool } from '../src/tools/registry.js';
 import { collectEvidence, type RetrievalTrace } from '../src/tools/retrieval.js';
 import {
-  buildToolArguments, capabilitiesFromTool, fallbackCapabilities, pickSearchTool,
+  buildToolArguments, capabilitiesFromTool, fallbackCapabilities, isProbeStale, pickSearchTool,
   sourceFingerprint, type ProbeTool,
 } from '../src/mcp/probe.js';
-import { planMcpQueries, allocateQueryBudget } from '../src/mcp/plan.js';
+import { planMcpQueries, allocateQueryBudget, fallbackQueries } from '../src/mcp/plan.js';
 import { normalizeScopePath, parseScopePaths } from '../src/mcp/scope.js';
 import { coverageScore, queryTerms, DEFAULT_MIN_COVERAGE } from '../src/mcp/score.js';
 import {
@@ -42,6 +42,18 @@ function tool(properties: Record<string, unknown>, name = 'search'): ProbeTool {
 }
 
 describe('MCP capability probe', () => {
+  it('re-probes a probe old enough for the remote schema to have changed', () => {
+    const caps = capabilitiesFromTool(tool({ query: { type: 'string' } }), 'fp');
+    const now = Date.parse('2026-12-08T00:00:00Z');
+    const fresh = { ...caps, probedAt: '2026-12-07T00:00:00Z' };
+    const old = { ...caps, probedAt: '2026-11-01T00:00:00Z' };
+    expect(isProbeStale(fresh, now, 7)).toBe(false);
+    expect(isProbeStale(old, now, 7)).toBe(true);
+    // A probe without a timestamp predates the field and cannot be trusted.
+    expect(isProbeStale({ ...caps, probedAt: '' }, now, 7)).toBe(true);
+    expect(isProbeStale({ ...caps, probedAt: 'not-a-date' }, now, 7)).toBe(true);
+  });
+
   it('reads query / limit / scope names from the tool schema', () => {
     const caps = capabilitiesFromTool(tool({
       query: { type: 'string' },
@@ -166,6 +178,16 @@ describe('MCP fan-out budget', () => {
 
   it('returns nothing when no source is enabled', () => {
     expect(allocateQueryBudget([])).toEqual([]);
+  });
+
+  it('falls back to the literal sentence, then to keywords, when the plan misses', () => {
+    const claim = '诸葛亮以空城计退司马懿大军，西城门前抚琴不动。';
+    const attempted = ['空城计 司马懿'];
+    const ladder = fallbackQueries(claim, attempted);
+    expect(ladder[0]).toBe(claim.replace(/。$/, ''));
+    expect(ladder.length).toBeLessThanOrEqual(2);
+    // Nothing already attempted is retried: that would just burn a timeout twice.
+    expect(fallbackQueries('钟会 邓艾', ['钟会 邓艾'])).not.toContain('钟会 邓艾');
   });
 });
 
@@ -366,7 +388,7 @@ describe('external tier gate', () => {
     expect(t.externalGate?.consulted).toBe(true);
   }, 40000);
 
-  it('merges the same paragraph returned by two servers instead of double-counting it', async () => {
+  it('merges the same paragraph returned by two servers instead of dropping it', async () => {
     const draft = ctx.store.createDraft('双源');
     // Both fixtures answer with identical snippets under identical paths, which
     // is exactly what two servers indexing one book look like after normalisation.
@@ -378,6 +400,24 @@ describe('external tier gate', () => {
     const [first, second] = t.mcp ?? [];
     expect(first?.hits ?? 0).toBeGreaterThan(0);
     expect(second?.hits).toBe(0);
-    expect(second?.duplicates ?? 0).toBeGreaterThan(0);
+    // The duplicate is not thrown away: it becomes corroboration on the passage
+    // that won, which is what tells the writer two servers agree.
+    expect(second?.merged ?? 0).toBeGreaterThan(0);
+  }, 40000);
+
+  it('records a corroborating sighting once and surfaces it on the pointer', async () => {
+    const draft = ctx.store.createDraft('印证');
+    const snippet = ctx.store.addExternalSnippet({
+      kind: 'mcp', sourcePath: 'sag://novel/116', text: '昭遂拜钟会为镇西将军。', heading: '第116回',
+    });
+    ctx.store.addExternalSnippetSeen(snippet.id, { name: 'SAG Wiki', path: 'sag://novel/116', locator: '第116回 · L1230' });
+    // Repeating the same source must not inflate the corroboration count.
+    ctx.store.addExternalSnippetSeen(snippet.id, { name: 'SAG Wiki', path: 'sag://novel/116' });
+    ctx.store.addExternalSnippetSeen(snippet.id, { name: '三国库', path: 'C:/kb/三国.txt' });
+
+    const [pointer] = ctx.store.getEvidencePointers([EXTERNAL_ID_BASE + snippet.id]);
+    expect(pointer.alsoSeenIn?.map((entry) => entry.name)).toEqual(['SAG Wiki', '三国库']);
+    expect(ctx.store.getExternalSnippet(snippet.id)?.also_seen_in).toContain('三国库');
+    void draft;
   }, 40000);
 });

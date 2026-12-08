@@ -590,6 +590,29 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .pill.contradict { color: var(--red); background: var(--red-soft); }
 .pill.qualify { color: var(--amber); background: var(--amber-soft); }
 .pill.unclear { color: var(--muted); background: var(--paper); }
+/* Cross-source corroboration: same passage returned by more than one server. */
+.pill.also-seen { background: var(--amber-soft); color: var(--amber); cursor: help; }
+.also-seen-list {
+  margin: 6px 0 2px; padding: 6px 8px;
+  border-left: 2px solid var(--amber); background: var(--paper);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.also-seen-row { display: flex; gap: 8px; font-size: 11px; line-height: 1.5; }
+.also-seen-name { flex: 0 0 auto; font-weight: 600; color: var(--ink); }
+.also-seen-locator { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Persisted 7-day health rollup: one compact chip per day. */
+.health-trend { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.health-trend-empty { font-size: 11px; color: var(--muted); }
+.health-day {
+  font-size: 10px; line-height: 1.4; padding: 1px 5px; border-radius: 4px;
+  border: 1px solid var(--line); background: var(--paper);
+  color: var(--ink-soft); cursor: help;
+}
+.health-day b { font-weight: 600; margin-right: 3px; }
+.health-day.ok { color: var(--green); border-color: var(--green-soft); }
+.health-day.empty { color: var(--muted); }
+.health-day.bad { color: var(--red); border-color: var(--red-soft); background: var(--red-soft); }
 
 /* --- tiered comparison --- */
 .hit-tier { margin-bottom: 4px; }

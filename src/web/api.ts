@@ -3,7 +3,7 @@ import { ZodError } from 'zod';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { fileHash, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
+import { fileHash, parseSightings, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
 import { DraftShrinkError } from '../draft-guard.js';
 import type { AppConfig } from '../config.js';
 import {
@@ -90,6 +90,7 @@ function cardView(card: EvidenceCardStatus) {
     suggestionSource: card.suggestion_source,
     suggestionTarget: card.suggestion_target,
     suggestionStatus: card.suggestion_status,
+    alsoSeenIn: parseSightings(card.also_seen_in),
   };
 }
 
@@ -359,7 +360,37 @@ export function createWebApp(
 
   /** Per-source call counts, latency percentiles and last error. */
   app.get('/api/mcp-sources/health', wrap(async (_req, res) => {
-    res.json({ ok: true, sources: mcpSourceMetrics() });
+    // In-memory metrics cover this process; the daily rollup covers the days
+    // before it. Both are needed: after a restart the memory half is empty, and
+    // "no data" must not read as "healthy".
+    const live = mcpSourceMetrics();
+    const seen = new Set(live.map((entry) => entry.sourceId));
+    const sources = live.map((entry) => ({
+      ...entry,
+      trend: store.mcpSourceTrend(entry.sourceId, 7),
+    }));
+    for (const source of store.listMcpSources(false)) {
+      if (seen.has(source.id)) continue;
+      const trend = store.mcpSourceTrend(source.id, 7);
+      if (trend.length === 0) continue;
+      const totals = trend.reduce((sum, row) => ({
+        calls: sum.calls + row.calls, errors: sum.errors + row.errors,
+        empty: sum.empty + row.empty, filtered: sum.filtered + row.filtered,
+        hits: sum.hits + row.hits,
+      }), { calls: 0, errors: 0, empty: 0, filtered: 0, hits: 0 });
+      sources.push({
+        sourceId: source.id,
+        name: source.name,
+        ...totals,
+        lastMs: trend[trend.length - 1].avgMs,
+        p50Ms: 0,
+        p95Ms: 0,
+        lastError: [...trend].reverse().find((row) => row.lastError)?.lastError ?? '',
+        lastAt: trend[trend.length - 1].day,
+        trend,
+      });
+    }
+    res.json({ ok: true, sources });
   }));
 
   app.post('/api/mcp-sources', wrap(async (req, res) => {

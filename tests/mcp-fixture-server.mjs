@@ -23,7 +23,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 // `--fixed` returns a constant two-passage corpus instead of echoing the query,
 // so a baseline test can assert on real matching rather than on an echo loop.
-const FIXED = process.argv.includes('--fixed');
+// `--literal-only` simulates a keyword engine that only answers long phrases,
+// which is how the fallback ladder gets exercised.
+const FIXED = process.argv.includes('--fixed') || process.argv.includes('--literal-only');
+const LITERAL_ONLY = process.argv.includes('--literal-only');
 
 const FIXED_RESULTS = [
   {
@@ -50,6 +53,10 @@ const FIXED_RESULTS = [
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (request.params.name !== 'search') throw new Error(`unknown tool ${request.params.name}`);
   const query = String(request.params.arguments?.query ?? '');
+  // A keyword engine that only answers phrases long enough to be unique.
+  if (LITERAL_ONLY && query.length < 20) {
+    return { content: [{ type: 'text', text: JSON.stringify({ results: [] }) }] };
+  }
   const results = FIXED
     ? FIXED_RESULTS
     : [{

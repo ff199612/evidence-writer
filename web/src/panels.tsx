@@ -525,6 +525,14 @@ export function EvidencePanel({
                   {cardTier(card) === 'project' ? '项目库' : cardTier(card) === 'general' ? '通用库' : cardTier(card) === 'mcp' ? '外部 MCP' : cardTier(card) === 'web' ? '联网核查' : '外部 MCP'}
                 </span>
                 <span className="confidence">{card.stale ? '失效' : `${Math.round(card.confidence * 100)}%`}</span>
+                {(card.alsoSeenIn?.length ?? 0) > 0 && (
+                  <span
+                    className="pill also-seen"
+                    title={card.alsoSeenIn!.map((entry) => `${entry.name}${entry.locator ? ` · ${entry.locator}` : ''}`).join('\n')}
+                  >
+                    {card.alsoSeenIn!.length + 1} 源印证
+                  </span>
+                )}
                 {card.epistemicStatus && (
                   <span className={`epistemic-pill ${epistemicMeta[card.epistemicStatus].cls}`}>
                     {epistemicMeta[card.epistemicStatus].label}
@@ -555,6 +563,19 @@ export function EvidencePanel({
                     <span className="pill">{location}</span>
                     <span className="arrow">↗</span>
                   </button>
+                  {(card.alsoSeenIn?.length ?? 0) > 0 && (
+                    <div className="also-seen-list">
+                      <span className="eyebrow">另有 {card.alsoSeenIn!.length} 源返回同一段原文</span>
+                      {card.alsoSeenIn!.map((entry) => (
+                        <div key={`${entry.name}-${entry.path}`} className="also-seen-row">
+                          <span className="also-seen-name">{entry.name}</span>
+                          <span className="also-seen-locator" title={entry.path}>
+                            {entry.locator || entry.path}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {card.suggestion && (
                     <div className="card-suggestion">
                       <div className="card-suggestion-head">

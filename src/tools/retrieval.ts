@@ -33,8 +33,8 @@ export interface McpSourceOutcome {
   name: string;
   hits: number;
   queries: string[];
-  /** Snippets dropped because an earlier source already returned the same text. */
-  duplicates?: number;
+  /** Snippets folded into an earlier source's passage (same text, another server). */
+  merged?: number;
   error?: string;
 }
 
@@ -87,14 +87,24 @@ export async function collectLiveMcp(
         }
       },
       onPlan: (plan) => plans.push(...plan.queries),
+      onCall: (outcome) => {
+        // Daily rollup survives restarts; the in-memory metrics do not.
+        try {
+          ctx.store.recordMcpSourceStat(outcome);
+        } catch {
+          // Statistics are never allowed to fail a verification.
+        }
+      },
     });
     return { hits, plans };
   }));
 
   const channel: McpChannel = { lists: [], ids: [], sources: [] };
   // Sources are consumed in configured order (which is also preference order), so
-  // when two servers index the same book the earlier one keeps the passage.
-  const claimed = new Map<string, string>();
+  // when two servers index the same book the earlier one owns the snippet — but
+  // the later one is recorded on it, because "how many sources agree" is exactly
+  // what a writer needs to judge independence.
+  const claimed = new Map<string, { id: number; name: string }>();
   settled.forEach((result, index) => {
     if (result.status !== 'fulfilled') {
       // One failing MCP source must not break the whole verification, but it must
@@ -108,7 +118,7 @@ export async function collectLiveMcp(
       return;
     }
     const ids: number[] = [];
-    let duplicates = 0;
+    let merged = 0;
     for (const hit of result.value.hits) {
       const text = hit.text.trim();
       if (!text) continue;
@@ -116,10 +126,14 @@ export async function collectLiveMcp(
       const fingerprint = textFingerprint(text);
       const owner = claimed.get(fingerprint);
       if (owner) {
-        duplicates += 1;
+        ctx.store.addExternalSnippetSeen(owner.id, {
+          name: sources[index].name,
+          path: hit.path || `mcp://${sources[index].name}`,
+          ...(hit.locator ? { locator: hit.locator } : {}),
+        });
+        merged += 1;
         continue;
       }
-      claimed.set(fingerprint, sources[index].name);
       const snippet = ctx.store.addExternalSnippet({
         kind: 'mcp',
         sourcePath: hit.path || `mcp://${sources[index].name}`,
@@ -131,7 +145,9 @@ export async function collectLiveMcp(
         text,
         fetchedAt: new Date().toISOString(),
       });
-      if (snippet) ids.push(EXTERNAL_ID_BASE + snippet.id);
+      if (!snippet) continue;
+      claimed.set(fingerprint, { id: snippet.id, name: sources[index].name });
+      ids.push(EXTERNAL_ID_BASE + snippet.id);
     }
     const unique = [...new Set(ids)];
     if (unique.length > 0) {
@@ -142,7 +158,7 @@ export async function collectLiveMcp(
       name: sources[index].name,
       hits: unique.length,
       queries: result.value.plans,
-      ...(duplicates > 0 ? { duplicates } : {}),
+      ...(merged > 0 ? { merged } : {}),
     });
   });
   return channel;
@@ -274,7 +290,7 @@ export interface RetrievalTrace {
   /** Why the live external tier was or was not consulted. */
   externalGate?: { consulted: boolean; reason: string; independentLocal: number };
   /** Per-source outcome of the live MCP tier (queries actually sent, hits, errors). */
-  mcp?: Array<{ name: string; hits: number; queries: string[]; duplicates?: number; error?: string }>;
+  mcp?: Array<{ name: string; hits: number; queries: string[]; merged?: number; error?: string }>;
 }
 
 /**
