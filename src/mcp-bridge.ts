@@ -187,11 +187,12 @@ export async function queryMcpSource(
   limit = 8,
   timeoutMs = 8000,
 ): Promise<McpEvidenceHit[]> {
-  const client = new Client({ name: 'evidence-writer', version: '0.5.0' }, { capabilities: {} });
+  const pooled = source.transport === 'http' ? await acquireHttpClient(source) : null;
+  const client = pooled ?? new Client({ name: 'evidence-writer', version: '0.5.0' }, { capabilities: {} });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const work = (async () => {
-      await client.connect(createTransport(source));
+      if (!pooled) await client.connect(createTransport(source));
       let toolName = source.tool_name.trim();
       if (!toolName) {
         const listed = await client.listTools();
@@ -212,14 +213,23 @@ export async function queryMcpSource(
         { ...defaults, q: query },
         { ...defaults, searchQuery: query, topK: limit },
       ];
+      // Remember which argument shape this source accepted: without it every single
+      // verification pays for up to five failed round trips before the working call.
+      const preferred = argShapeCache.get(sourceKey(source));
+      if (preferred !== undefined && preferred < attempts.length) {
+        const [hit] = attempts.splice(preferred, 1);
+        attempts.unshift(hit);
+      }
       let lastError = '';
-      for (const args of attempts) {
+      for (let index = 0; index < attempts.length; index += 1) {
+        const args = attempts[index];
         try {
           const result = await client.callTool({ name: toolName, arguments: args });
           if (result.isError) {
             lastError = extractMcpItems(result.content).map(String).join(' ').slice(0, 200) || 'tool returned isError';
             continue;
           }
+          argShapeCache.set(sourceKey(source), index === 0 && preferred !== undefined ? preferred : index);
           return normalizeMcpPayload(result, source, limit);
         } catch (error) {
           lastError = (error as Error).message.slice(0, 200);
@@ -231,8 +241,62 @@ export async function queryMcpSource(
       timer = setTimeout(() => reject(new Error(`MCP 源「${source.name}」查询超时（${timeoutMs}ms）`)), timeoutMs);
     });
     return await Promise.race([work, timeout]);
+  } catch (error) {
+    // A failure (especially a timeout) may leave an inconsistent session: drop it so
+    // the next call starts clean instead of reusing a broken stream.
+    if (pooled) await dropHttpClient(source);
+    throw error;
   } finally {
     if (timer) clearTimeout(timer);
-    await client.close().catch(() => { /* transport may already be closed */ });
+    if (!pooled) await client.close().catch(() => { /* transport may already be closed */ });
   }
+}
+
+function sourceKey(source: McpSource): string {
+  return `${source.id}|${source.transport}|${source.url ?? ''}|${source.command ?? ''}|${source.tool_name}|${source.default_args ?? ''}`;
+}
+
+/**
+ * HTTP MCP sessions are kept alive briefly.
+ *
+ * SAG (the common source here) speaks Streamable HTTP, and creating a fresh session
+ * for every verification added a full handshake to each claim. Pooling removes it,
+ * with an idle TTL so a stopped server is not held open indefinitely.
+ */
+const HTTP_POOL_IDLE_MS = 5 * 60_000;
+const httpPool = new Map<string, { client: Client; lastUsed: number }>();
+/** Which probe shape each source accepted last time (avoids repeated failed calls). */
+const argShapeCache = new Map<string, number>();
+
+async function acquireHttpClient(source: McpSource): Promise<Client> {
+  const key = sourceKey(source);
+  const existing = httpPool.get(key);
+  if (existing && Date.now() - existing.lastUsed < HTTP_POOL_IDLE_MS) {
+    existing.lastUsed = Date.now();
+    return existing.client;
+  }
+  if (existing) {
+    await existing.client.close().catch(() => { /* already gone */ });
+    httpPool.delete(key);
+  }
+  const client = new Client({ name: 'evidence-writer', version: '0.5.0' }, { capabilities: {} });
+  await client.connect(createTransport(source));
+  httpPool.set(key, { client, lastUsed: Date.now() });
+  return client;
+}
+
+async function dropHttpClient(source: McpSource): Promise<void> {
+  const key = sourceKey(source);
+  const entry = httpPool.get(key);
+  if (!entry) return;
+  httpPool.delete(key);
+  await entry.client.close().catch(() => { /* already gone */ });
+}
+
+/** Close every pooled MCP session (process shutdown). */
+export async function closeMcpClients(): Promise<void> {
+  const entries = [...httpPool.values()];
+  httpPool.clear();
+  argShapeCache.clear();
+  await Promise.all(entries.map((entry) => entry.client.close().catch(() => { /* already gone */ })));
 }

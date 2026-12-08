@@ -25,6 +25,11 @@ async function main(): Promise<void> {
     case 'web': {
       const store = new Store(config);
       const port = Number(process.env.WEB_PORT ?? 5173);
+      // Cheap, once per boot: keep long-lived caches from growing without bound.
+      const pruned = store.pruneStale();
+      if (pruned.snippets || pruned.cache || pruned.usage) {
+        console.log(`pruned: snippets=${pruned.snippets} cache=${pruned.cache} usage=${pruned.usage}`);
+      }
       const staticDir = join(process.cwd(), 'web-dist');
       const addinDir = join(process.cwd(), 'word-addin-dist');
       const addinReady = existsSync(join(addinDir, 'taskpane.html'));

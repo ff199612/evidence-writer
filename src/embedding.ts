@@ -327,6 +327,64 @@ export interface SemanticSearchResult {
 }
 
 /**
+ * Decoded-vector cache.
+ *
+ * Every semantic query used to read and decode the whole vector table from SQLite:
+ * 425 passages is 1.7 MB per query today, and 100k passages would be 400 MB per query.
+ * The cache keeps decoded Float32Arrays for the active key and is invalidated by a
+ * generation counter that the store bumps on any write, so it can never serve a stale
+ * vector. It is skipped entirely once the corpus is too large to hold in memory —
+ * at that point the honest fix is an ANN index (sqlite-vec), not a bigger cache.
+ */
+const VECTOR_CACHE_MAX_FLOATS = 4_000_000; // ~16 MB
+
+interface VectorCacheEntry {
+  generation: number;
+  vectors: Map<number, Float32Array>;
+  floats: number;
+}
+
+const vectorCache = new WeakMap<Store, Map<string, VectorCacheEntry>>();
+
+function loadVectors(
+  store: Store,
+  key: string,
+  ids: number[],
+  dim: number,
+): Map<number, Float32Array> {
+  let perStore = vectorCache.get(store);
+  if (!perStore) {
+    perStore = new Map();
+    vectorCache.set(store, perStore);
+  }
+  const generation = store.embeddingGeneration();
+  let entry = perStore.get(key);
+  if (!entry || entry.generation !== generation) {
+    entry = { generation, vectors: new Map(), floats: 0 };
+    perStore.set(key, entry);
+  }
+
+  const missing = ids.filter((id) => !entry!.vectors.has(id));
+  if (missing.length > 0 && entry.floats < VECTOR_CACHE_MAX_FLOATS) {
+    const loaded = store.readEmbeddings(missing, key, dim);
+    for (const [id, vector] of loaded) {
+      const typed = Float32Array.from(vector);
+      entry.vectors.set(id, typed);
+      entry.floats += typed.length;
+    }
+  }
+  return entry.vectors;
+}
+
+/** Dot product of two equally sized vectors. */
+function dotProduct(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  if (a.length !== b.length) return Number.NaN;
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) sum += a[i] * b[i];
+  return sum;
+}
+
+/**
  * Semantic passage recall: embed the query, then rank passages by cosine
  * similarity. Passages are embedded on first use and cached in SQLite, so
  * repeated queries never recompute. Isolated from the literal FTS path: any
@@ -388,7 +446,7 @@ export async function semanticSearch(
   const [queryVector] = await embedTexts([toSimplified(query)], config, 'query', runtime);
   if (!queryVector) return { ids: [], scores: [], indexed: 0, total: candidates.length };
 
-  const vectors = store.readEmbeddings(candidates.map((row) => row.id), key);
+  const vectors = loadVectors(store, key, candidates.map((row) => row.id), queryVector.length);
   const scored: Array<{ id: number; score: number }> = [];
   for (const row of candidates) {
     const vector = vectors.get(row.id);

@@ -1199,10 +1199,37 @@ function extractConditions(raw: unknown, verdict: Verdict, selfReference: boolea
   return parts.join('；').slice(0, 500);
 }
 
-function evidenceBlock(pointers: EvidencePointer[]): string {
+/**
+ * Model context window as a character budget.
+ *
+ * The block used to be unbounded: 12 pointers × 3500 characters ≈ 40k characters,
+ * which overflows an 8k/16k local model and comes back as a hard 400 that cannot be
+ * retried. Budget is derived from the configured model when it is recognisable, and
+ * allocated across passages so ranking (the order pointers arrive in) decides what
+ * survives rather than the accidental shape of the corpus.
+ */
+function contextCharBudget(config: AppConfig): number {
+  const model = (config.model?.model ?? '').toLowerCase();
+  // 8k tokens ≈ 4k Chinese characters on the safe side; be conservative on purpose.
+  if (!model) return 24_000;
+  if (/128k|131k/.test(model)) return 120_000;
+  if (/64k/.test(model)) return 60_000;
+  if (/32k/.test(model)) return 28_000;
+  if (/16k/.test(model)) return 12_000;
+  if (/8k|7b|8b|qwen2|qwen3/.test(model) && !/32b|72b/.test(model)) return 12_000;
+  return 24_000;
+}
+
+function evidenceBlock(pointers: EvidencePointer[], config?: AppConfig): string {
+  const budget = config ? contextCharBudget(config) : 24_000;
+  // Reserve room for the prompt scaffolding around the block.
+  const available = Math.max(2000, budget - 3000);
+  const perPassage = pointers.length > 0
+    ? Math.max(600, Math.min(3500, Math.floor(available / pointers.length)))
+    : 3500;
   return pointers.map((p, i) => {
     const page = p.page > 1 ? `, page ${p.page}` : '';
-    const truncated = p.text.length > 3500 ? `${p.text.slice(0, 3500)}…[truncated]` : p.text;
+    const truncated = p.text.length > perPassage ? `${p.text.slice(0, perPassage)}…[truncated]` : p.text;
     const selfNote = p.selfReference
       ? '\ntier: self-referential (imported source of this draft) — restates the manuscript, cannot independently support it'
       : '';
@@ -1976,7 +2003,7 @@ export const tools: ToolDefinition[] = [
       if (cached) return cached;
 
       assertQuota(ctx, 'verify_claim');
-      const userContent = `CLAIM:\n${parsed.claim}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`;
+      const userContent = `CLAIM:\n${parsed.claim}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`;
       const { data, result } = await chatJson<{
         verdict?: string;
         reason?: string;
@@ -2105,7 +2132,7 @@ export const tools: ToolDefinition[] = [
       const userContent = [
         `TOPIC:\n${parsed.topic}`,
         parsed.instruction ? `INSTRUCTION:\n${parsed.instruction}` : '',
-        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`,
       ].filter(Boolean).join('\n\n');
 
       const { data, result } = await chatJson<{
@@ -2265,7 +2292,7 @@ export const tools: ToolDefinition[] = [
             evidence?: unknown;
           }>(ctx.config, [
             { role: 'system', content: VERIFY_SYSTEM },
-            { role: 'user', content: `CLAIM:\n${text.slice(0, 2000)}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers)}` },
+            { role: 'user', content: `CLAIM:\n${text.slice(0, 2000)}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}` },
           ], { temperature: 0 });
           lastModel = modelMeta(result);
           recordModelUsage(ctx, 'verify_document', result, parsed.draftId);
@@ -2640,7 +2667,7 @@ export const tools: ToolDefinition[] = [
       const selectionBlock = selection
         ? `SELECTED TEXT (context only — never cite this as an evidence passage):\n${selection.slice(0, 6000)}\n\n`
         : '';
-      const userContent = `${selectionBlock}QUESTION:\n${parsed.question}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`;
+      const userContent = `${selectionBlock}QUESTION:\n${parsed.question}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`;
       const { data, result } = await chatJson<{
         answer?: string;
         evidence?: unknown;
@@ -2691,7 +2718,7 @@ export const tools: ToolDefinition[] = [
       const userContent = [
         `ORIGINAL PARAGRAPH:\n${parsed.text}`,
         parsed.instruction ? `INSTRUCTION:\n${parsed.instruction}` : '',
-        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`,
       ].filter(Boolean).join('\n\n');
       const { data, result } = await chatJson<{
         polished?: string;
@@ -2748,7 +2775,7 @@ export const tools: ToolDefinition[] = [
       const userContent = [
         `PREFIX:\n${parsed.prefix.slice(-4000)}`,
         parsed.suffix ? `SUFFIX:\n${parsed.suffix.slice(0, 1000)}` : '',
-        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`,
       ].filter(Boolean).join('\n\n');
       const { data, result } = await chatJson<{
         suggestion?: string;
@@ -2811,7 +2838,7 @@ export const tools: ToolDefinition[] = [
         `CONTEXT BEFORE:\n${parsed.contextBefore.slice(-6000)}`,
         parsed.contextAfter ? `CONTEXT AFTER:\n${parsed.contextAfter.slice(0, 2000)}` : '',
         parsed.instruction ? `INSTRUCTION:\n${parsed.instruction}` : '',
-        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}`,
+        `EVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`,
       ].filter(Boolean).join('\n\n');
       const { data, result } = await chatJson<{
         text?: string;
@@ -3382,7 +3409,7 @@ export const tools: ToolDefinition[] = [
           : 'SELECTED TEXT: (none — append at the document end)',
         parsed.contextBefore ? `CONTEXT BEFORE (READ-ONLY, never rewrite):\n${parsed.contextBefore.slice(-6000)}` : '',
         parsed.contextAfter ? `CONTEXT AFTER (READ-ONLY, never rewrite):\n${parsed.contextAfter.slice(0, 2500)}` : '',
-        pointers.length ? `EVIDENCE PASSAGES:\n${evidenceBlock(pointers)}` : 'EVIDENCE PASSAGES: (none available — editorial changes only)',
+        pointers.length ? `EVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}` : 'EVIDENCE PASSAGES: (none available — editorial changes only)',
       ].filter(Boolean).join('\n\n');
 
       const { data, result } = await chatJson<{

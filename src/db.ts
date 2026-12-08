@@ -467,6 +467,8 @@ CREATE INDEX IF NOT EXISTS idx_documents_library ON documents(library_id);
 CREATE INDEX IF NOT EXISTS idx_passages_document ON passages(document_id);
 CREATE INDEX IF NOT EXISTS idx_cards_draft ON evidence_cards(draft_id);
 CREATE INDEX IF NOT EXISTS idx_usage_created_at ON usage_events(created_at);
+-- Vector lookups filter by model key alone; without this every query scans all rows.
+CREATE INDEX IF NOT EXISTS idx_embeddings_model ON passage_embeddings(model);
 `;
 
 export function fileHash(content: string | Buffer): string {
@@ -508,6 +510,9 @@ export function rankPassagesByCoverage<T extends { heading: string; text: string
 
 export class Store {
   readonly db: Database.Database;
+
+  /** Bumped on every vector write so in-memory caches can invalidate cheaply. */
+  private embeddingGenerationCounter = 0;
 
   constructor(config: AppConfig) {
     this.db = new Database(config.dbPath);
@@ -1083,14 +1088,18 @@ export class Store {
   }
 
   /** Read many embeddings in one query. Avoids the per-row N+1 scan during ranking. */
-  readEmbeddings(passageIds: number[], model: string): Map<number, number[]> {
+  readEmbeddings(passageIds: number[], model: string, dim?: number): Map<number, number[]> {
     const out = new Map<number, number[]>();
     const ids = [...new Set(passageIds)].filter((id) => Number.isInteger(id) && id > 0);
     if (ids.length === 0) return out;
     const placeholders = ids.map(() => '?').join(',');
-    const rows = this.db.prepare(
-      `SELECT passage_id, vector FROM passage_embeddings WHERE model = ? AND passage_id IN (${placeholders})`,
-    ).all(model, ...ids) as Array<{ passage_id: number; vector: Buffer }>;
+    // Filtering by dim in SQL skips decoding rows from a stale index whose width no
+    // longer matches the query vector (a 512-dim vector can never match a 1024-dim one).
+    const sql = dim
+      ? `SELECT passage_id, vector FROM passage_embeddings WHERE model = ? AND dim = ? AND passage_id IN (${placeholders})`
+      : `SELECT passage_id, vector FROM passage_embeddings WHERE model = ? AND passage_id IN (${placeholders})`;
+    const params = dim ? [model, dim, ...ids] : [model, ...ids];
+    const rows = this.db.prepare(sql).all(...params) as Array<{ passage_id: number; vector: Buffer }>;
     for (const row of rows) {
       const buf = row.vector;
       const vector = new Array<number>(Math.floor(buf.length / 4));
@@ -1116,6 +1125,12 @@ export class Store {
       VALUES (?, ?, ?, ?)
       ON CONFLICT(passage_id, model) DO UPDATE SET dim = excluded.dim, vector = excluded.vector, created_at = datetime('now')
     `).run(passageId, model, vector.length, buf);
+    this.embeddingGenerationCounter += 1;
+  }
+
+  /** Monotonic counter: any cache keyed on it is invalidated by the next vector write. */
+  embeddingGeneration(): number {
+    return this.embeddingGenerationCounter;
   }
 
   /** Passage IDs indexed for a model (optionally restricted to a set of libraries). */
@@ -1155,7 +1170,9 @@ export class Store {
    * whenever the active key is known.
    */
   pruneEmbeddings(keep: string): number {
-    return this.db.prepare('DELETE FROM passage_embeddings WHERE model <> ?').run(keep).changes;
+    const removed = this.db.prepare('DELETE FROM passage_embeddings WHERE model <> ?').run(keep).changes;
+    if (removed > 0) this.embeddingGenerationCounter += 1;
+    return removed;
   }
 
   /**
@@ -1695,10 +1712,16 @@ export class Store {
   }
 
   getVerificationCache(key: string): string | null {
-    const row = this.db.prepare('SELECT payload FROM verification_cache WHERE cache_key = ?').get(key) as
-      | { payload: string } | undefined;
+    const row = this.db.prepare('SELECT payload, last_used_at FROM verification_cache WHERE cache_key = ?').get(key) as
+      | { payload: string; last_used_at: string } | undefined;
     if (!row) return null;
-    this.db.prepare(`UPDATE verification_cache SET hit_count = hit_count + 1, last_used_at = datetime('now') WHERE cache_key = ?`).run(key);
+    // Throttle the hit counter: an UPDATE on every read turns a pure lookup into a
+    // write (and a WAL flush) on the hot path. The first hit always registers, later
+    // ones refresh at most every five minutes.
+    this.db.prepare(`
+      UPDATE verification_cache SET hit_count = hit_count + 1, last_used_at = datetime('now')
+      WHERE cache_key = ? AND (hit_count = 0 OR last_used_at < datetime('now', '-5 minutes'))
+    `).run(key);
     return row.payload;
   }
 
@@ -1726,5 +1749,28 @@ export class Store {
       ? this.db.prepare('DELETE FROM verification_cache WHERE tool = ?').run(tool)
       : this.db.prepare('DELETE FROM verification_cache').run();
     return result.changes;
+  }
+
+  /**
+   * Age out accumulated caches.
+   *
+   * external_snippets, verification_cache and usage_events only ever grew: 229 web
+   * excerpts and 90 cached verdicts stay forever even though the underlying pages
+   * changed and the verdicts are stale. Pruning is time-based and deliberately
+   * conservative so recently useful entries survive.
+   */
+  pruneStale(olderThanDays = { snippets: 30, cache: 14, usage: 400 }): {
+    snippets: number; cache: number; usage: number;
+  } {
+    const snippets = this.db
+      .prepare("DELETE FROM external_snippets WHERE fetched_at < datetime('now', ?)")
+      .run(`-${olderThanDays.snippets} days`).changes;
+    const cache = this.db
+      .prepare("DELETE FROM verification_cache WHERE last_used_at < datetime('now', ?)")
+      .run(`-${olderThanDays.cache} days`).changes;
+    const usage = this.db
+      .prepare("DELETE FROM usage_events WHERE created_at < datetime('now', ?)")
+      .run(`-${olderThanDays.usage} days`).changes;
+    return { snippets, cache, usage };
   }
 }

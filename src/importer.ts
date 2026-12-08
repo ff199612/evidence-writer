@@ -574,6 +574,16 @@ export async function parseDocument(
 const jobs = new Map<string, ImportJob>();
 let jobCounter = 0;
 
+/** Job history is unbounded in a long-running server; keep only recent finished runs. */
+const MAX_FINISHED_JOBS = 30;
+
+function pruneFinishedJobs(): void {
+  const finished = [...jobs.values()]
+    .filter((job) => job.status !== 'running')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  for (const job of finished.slice(MAX_FINISHED_JOBS)) jobs.delete(job.id);
+}
+
 export function getImportJob(id: string): ImportJob | undefined {
   return jobs.get(id);
 }
@@ -610,6 +620,7 @@ export function startImportJob(options: StartImportOptions): ImportJob {
     createdAt: new Date().toISOString(),
   };
   jobs.set(id, job);
+  pruneFinishedJobs();
 
   setImmediate(async () => {
     try {

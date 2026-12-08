@@ -1030,6 +1030,21 @@ export function createWebApp(
     });
   }));
 
+  /** Age out caches that otherwise only ever grow. Safe to call at any time. */
+  app.post('/api/maintenance/prune', wrap(async (req, res) => {
+    const days = req.body?.days ?? {};
+    const result = store.pruneStale({
+      snippets: Number.isFinite(days.snippets) ? Number(days.snippets) : 30,
+      cache: Number.isFinite(days.cache) ? Number(days.cache) : 14,
+      usage: Number.isFinite(days.usage) ? Number(days.usage) : 400,
+    });
+    res.json({
+      ok: true,
+      ...result,
+      message: `已清理联网片段 ${result.snippets} 条、核验缓存 ${result.cache} 条、用量记录 ${result.usage} 条`,
+    });
+  }));
+
   app.get('/api/pdf-map/:docId', wrap(async (req, res) => {
     const doc = store.getDocument(Number(req.params.docId));
     if (!doc) {
