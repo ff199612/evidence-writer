@@ -145,3 +145,55 @@ blockquote {
   color: #2a6386;
   font-size: 12px;
 }
+
+.card.local { border-left-color: #888; }
+.pill {
+  display: inline-block; padding: 2px 7px; border-radius: 10px;
+  font-size: 11px; background: #f1efe8; color: #5f5e5a;
+}
+
+.action-bar { display: flex; flex-wrap: wrap; gap: 5px; }
+.action-chip {
+  background: #fff; color: #b31f1f; border-color: #e0c4c4;
+  padding: 5px 9px; font-size: 12px;
+}
+.action-chip:hover:not(:disabled) { background: #fbeeee; }
+.action-chip.active { background: #b31f1f; color: #fff; border-color: #b31f1f; }
+
+.tier-chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 8px; }
+.tier-chip {
+  background: #fff; color: #666; border-color: #ddd;
+  padding: 3px 8px; font-size: 11px;
+}
+.tier-chip:hover:not(:disabled) { background: #f6f6f6; }
+.tier-chip.active { background: #b31f1f; color: #fff; border-color: #b31f1f; }
+.setting-label { font-size: 12px; color: #666; margin-top: 6px; }
+
+.instruction-input {
+  width: 100%; min-height: 76px; padding: 8px; resize: vertical;
+  border: 1px solid #ccc; border-radius: 5px; font-size: 12px;
+  font-family: inherit; line-height: 1.6;
+}
+.result-input { min-height: 130px; }
+.actions.wrap { flex-wrap: wrap; }
+.actions.wrap button { flex: 1 1 auto; min-width: 88px; }
+
+.ask-box { display: flex; gap: 6px; }
+.ask-box input {
+  flex: 1; min-width: 0; padding: 6px 8px;
+  border: 1px solid #ccc; border-radius: 5px; font-size: 12px;
+}
+.ask-log { display: grid; gap: 6px; margin-top: 9px; max-height: 240px; overflow: auto; }
+.ask-bubble {
+  padding: 7px 9px; border-radius: 6px; font-size: 12px;
+  line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+}
+.ask-bubble.user { background: #fbeeee; color: #7a2020; }
+.ask-bubble.assistant { background: #f4f6f8; color: #333; }
+
+.strength { font-size: 11px; padding: 2px 7px; border-radius: 10px; }
+.strength-strong { background: #e1f5ee; color: #0f6e56; }
+.strength-moderate { background: #faeeda; color: #854f0b; }
+.strength-weak { background: #f1efe8; color: #5f5e5a; }
+.strength-invalid { background: #fcebeb; color: #a32d2d; }
+.selection-panel { padding-bottom: 8px; }

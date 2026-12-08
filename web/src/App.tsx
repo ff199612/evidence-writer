@@ -89,7 +89,7 @@ export default function App() {
   const [cardAdoption, setCardAdoption] = useState<CardAdoptionRequest | null>(null);
   const [verifyMarks, setVerifyMarks] = useState<ParagraphMark[]>([]);
   const [inspectParagraph, setInspectParagraph] = useState<number | null>(null);
-  const [page, setPage] = useState<'writer' | 'library' | 'projects'>('writer');
+  const [page, setPage] = useState<'writer' | 'library' | 'projects'>('projects');
   const [libraryTab, setLibraryTab] = useState<'project' | 'general' | 'mcp'>('general');
   const [importOpen, setImportOpen] = useState(false);
   const [importLockedLibrary, setImportLockedLibrary] = useState<number | null>(null);

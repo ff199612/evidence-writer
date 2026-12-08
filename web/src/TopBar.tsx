@@ -31,13 +31,13 @@ export function TopBar({
         <span className="brand-mark">EW</span>
         <div>
           <h1>evidence-writer</h1>
-          <span className="subtitle">证据写作台 · 本地优先</span>
+          <span className="subtitle">项目与证据管理后台 · 写作请用 Word 插件</span>
         </div>
       </div>
       <nav className="topbar-nav" aria-label="页面切换">
         <button type="button" className={page === 'projects' ? 'active' : ''} onClick={() => onSwitchPage('projects')}>项目库</button>
         <button type="button" className={page === 'library' ? 'active' : ''} onClick={() => onSwitchPage('library')}>证据库</button>
-        <button type="button" className={page === 'writer' ? 'active' : ''} onClick={() => onSwitchPage('writer')}>写作台</button>
+        <button type="button" className={page === 'writer' ? 'active' : ''} onClick={() => onSwitchPage('writer')} title="Word 插件不可用时可在此兜底写作">备用写作台</button>
       </nav>
       <div className="topbar-right">
         <span className={`status-chip ${status?.pdf.available ? 'on' : ''}`}>PDF {status?.pdf.available ? 'ON' : 'OFF'}</span>

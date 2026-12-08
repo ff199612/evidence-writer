@@ -1,0 +1,93 @@
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (path: string) => readFileSync(join(root, path), 'utf8');
+
+const addinApp = read('word-addin/src/App.tsx');
+const addinApi = read('word-addin/src/api.ts');
+const addinWord = read('word-addin/src/word.ts');
+const addinTypes = read('word-addin/src/types.ts');
+const taskpane = read('word-addin/taskpane.html');
+const manifest = read('word-addin/manifest.xml');
+const styles = read('web/src/styles.css');
+const webApp = read('web/src/App.tsx');
+const topBar = read('web/src/TopBar.tsx');
+
+describe('Word add-in is the writing workbench', () => {
+  it('exposes all six selection actions in a persistent action bar', () => {
+    for (const label of ['核验', '改写', '续写', '问AI', '人机双写', '生成段落']) {
+      expect(addinApp).toContain(`label: '${label}'`);
+    }
+    expect(addinApp).toContain('action-bar');
+  });
+
+  it('fires local model-free retrieval as soon as the selection settles', () => {
+    expect(addinApp).toContain('searchTiered(text');
+    expect(addinApp).toContain('setTimeout(async () =>');
+    expect(addinApp).toContain('未调用模型');
+    // Full verification is a separate explicit action: the selection-change
+    // handler only refreshes the selection and local candidates.
+    const selectionEffect = addinApp.slice(
+      addinApp.indexOf('if (!ready) return;'),
+      addinApp.indexOf('const toggleTier'),
+    );
+    expect(selectionEffect).not.toContain('runVerify');
+    expect(selectionEffect).not.toContain('verifyClaim');
+  });
+
+  it('wires every writing API the web workbench already uses', () => {
+    for (const endpoint of ['/api/verify', '/api/search/tiered', '/api/polish',
+      '/api/continue', '/api/ask', '/api/cowrite', '/api/draft']) {
+      expect(addinApi).toContain(endpoint);
+    }
+  });
+
+  it('supports all four co-write write modes and guards replacement', () => {
+    expect(addinWord).toContain("type WriteMode = 'replace' | 'insert_after' | 'insert_before' | 'append'");
+    expect(addinWord).toContain('replaceSelectionIfUnchanged');
+    expect(addinWord).toContain('getSelectionContext');
+    expect(addinApp).toContain("runCowrite('insert_after')");
+    expect(addinApp).toContain("runCowrite('append')");
+  });
+
+  it('shows objective strength and real file names, not the model confidence score', () => {
+    expect(addinTypes).toContain('strength?: EvidenceStrength');
+    expect(addinTypes).toContain('confidenceModel?: number');
+    expect(addinApp).toContain('sourceName(path');
+    expect(addinApp).toContain('sourceStrength(card)');
+    expect(addinApp).not.toContain('Math.round(result.confidence');
+  });
+
+  it('bundles Office.js locally instead of depending on the Microsoft CDN', () => {
+    expect(taskpane).toContain('src="/office.js"');
+    expect(taskpane).not.toContain('appsforoffice.microsoft.com/lib');
+    expect(manifest).toContain('alcdn.msauth.net');
+  });
+
+  it('keeps card badges for every stance including doubt and contradiction', () => {
+    expect(addinApp).toContain("contradict: '不支持'");
+    expect(addinApp).toContain("unclear: '存疑'");
+    expect(addinApp).toContain("qualify: '部分印证'");
+  });
+});
+
+describe('web app is the management back office', () => {
+  it('opens on projects instead of the writing workbench', () => {
+    expect(webApp).toContain("useState<'writer' | 'library' | 'projects'>('projects')");
+  });
+
+  it('weakens the workbench to a fallback entry without deleting it', () => {
+    expect(topBar).toContain('备用写作台');
+    expect(topBar).toContain('写作请用 Word 插件');
+    expect(webApp).toContain("page === 'writer' ? (");
+  });
+
+  it('lays out the workbench as two columns after the recall sidebar was removed', () => {
+    expect(styles).toContain('grid-template-columns: minmax(0, 1fr) 400px');
+    expect(styles).toContain('grid-template-columns: minmax(0, 1fr) 320px');
+    expect(styles).not.toContain('grid-template-columns: 280px minmax(390px, 1fr) 380px');
+  });
+});

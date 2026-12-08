@@ -8,10 +8,11 @@
   <ProviderName>Evidence Writer</ProviderName>
   <DefaultLocale>zh-CN</DefaultLocale>
   <DisplayName DefaultValue="Evidence Writer"/>
-  <Description DefaultValue="证据锚定写作助手：核验选中句、查看证据卡片并把结论写入批注"/>
+  <Description DefaultValue="证据锚定写作助手：在 Word 中划词核验、改写、人机双写，实时查看证据卡片并写入批注"/>
   <SupportUrl DefaultValue="https://github.com/ff199612/evidence-writer"/>
   <AppDomains>
     <AppDomain>http://127.0.0.1</AppDomain>
+    <AppDomain>https://alcdn.msauth.net</AppDomain>
   </AppDomains>
   <Hosts>
     <Host Name="Document"/>

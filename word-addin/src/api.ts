@@ -1,4 +1,7 @@
-import type { VerifyResponse, WebSearchStatus } from './types';
+import type {
+  AskMessage, AskResponse, ContinueResponse, CowriteResponse, DraftResponse,
+  PolishResponse, StatusResponse, TieredResult, VerifyResponse, WebSearchStatus,
+} from './types';
 
 const DEFAULT_BASE = 'http://127.0.0.1:5173';
 const KEY = 'evidence-writer.apiBase';
@@ -48,16 +51,76 @@ export function checkHealth(): Promise<HealthResponse> {
   return request<HealthResponse>('/api/health');
 }
 
+export function getStatus(): Promise<StatusResponse> {
+  return request<StatusResponse>('/api/status');
+}
+
 export interface VerifyOptions {
-  /** Lowest-priority live web fallback. Requires the service to have web search enabled. */
   includeWeb?: boolean;
   tiers?: string[];
+  draftId?: number;
 }
 
 export function verifyClaim(claim: string, options: VerifyOptions = {}): Promise<VerifyResponse> {
   return request<VerifyResponse>('/api/verify', {
     method: 'POST',
     body: JSON.stringify({ claim, ...options }),
+  });
+}
+
+/** Local, model-free retrieval. Used when the selection changes so cards fill in immediately. */
+export function searchTiered(query: string, options: { tiers?: string[]; limit?: number; draftId?: number } = {}): Promise<TieredResult> {
+  const params = new URLSearchParams({ q: query, limit: String(options.limit ?? 8) });
+  if (options.tiers?.length) params.set('tiers', options.tiers.join(','));
+  if (options.draftId) params.set('draftId', String(options.draftId));
+  return request<TieredResult>(`/api/search/tiered?${params.toString()}`);
+}
+
+export function polishText(text: string, options: { instruction?: string; draftId?: number } = {}): Promise<PolishResponse> {
+  return request<PolishResponse>('/api/polish', {
+    method: 'POST',
+    body: JSON.stringify({ text, ...options }),
+  });
+}
+
+export function continueText(contextBefore: string, contextAfter: string, options: { draftId?: number } = {}): Promise<ContinueResponse> {
+  return request<ContinueResponse>('/api/continue', {
+    method: 'POST',
+    body: JSON.stringify({ contextBefore, contextAfter, ...options }),
+  });
+}
+
+export interface CowriteOptions {
+  instruction: string;
+  selection: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  mode?: 'replace' | 'insert_after' | 'insert_before' | 'append';
+  draftId?: number;
+}
+
+export function cowrite(options: CowriteOptions): Promise<CowriteResponse> {
+  return request<CowriteResponse>('/api/cowrite', {
+    method: 'POST',
+    body: JSON.stringify(options),
+  });
+}
+
+export function askQuestion(question: string, options: { selectionText?: string; messages?: AskMessage[]; draftId?: number; tiers?: string[]; includeWeb?: boolean } = {}): Promise<AskResponse> {
+  return request<AskResponse>('/api/ask', {
+    method: 'POST',
+    body: JSON.stringify({ question, ...options }),
+  });
+}
+
+export function generateDraft(topic: string, options: { instruction?: string; draftId?: number } = {}): Promise<DraftResponse> {
+  return request<DraftResponse>('/api/draft', {
+    method: 'POST',
+    body: JSON.stringify({
+      topic,
+      instruction: options.instruction ?? '中文学术写作，简洁严谨，不超出所给证据',
+      ...(options.draftId ? { draftId: options.draftId } : {}),
+    }),
   });
 }
 

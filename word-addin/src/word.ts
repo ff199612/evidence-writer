@@ -6,6 +6,14 @@ export interface MarkupRecord {
   bookmark: string;
 }
 
+export interface SelectionContext {
+  selection: string;
+  before: string;
+  after: string;
+}
+
+export type WriteMode = 'replace' | 'insert_after' | 'insert_before' | 'append';
+
 let sequence = 0;
 
 export async function ensureWord(): Promise<void> {
@@ -24,12 +32,72 @@ export async function getSelectionText(): Promise<string> {
   });
 }
 
-export async function replaceSelection(text: string): Promise<void> {
-  await Word.run(async (context) => {
+/** Read the selection plus surrounding read-only context, for co-writing. */
+export async function getSelectionContext(chars = 3000): Promise<SelectionContext> {
+  return Word.run(async (context) => {
     const selection = context.document.getSelection();
-    selection.insertText(text, Word.InsertLocation.replace);
+    selection.load('text');
+    let before = '';
+    let after = '';
+    const selected = (selection.text || '').trim();
+    try {
+      // 'Whole' is the selection's containing paragraph. Splitting it around the
+      // selection gives read-only context without pulling in the entire document.
+      const paragraph = selection.getRange('Whole');
+      paragraph.load('text');
+      await context.sync();
+      const whole = paragraph.text || '';
+      const at = whole.indexOf(selected) >= 0
+        ? whole.indexOf(selected)
+        : whole.indexOf((selection.text || '').trim());
+      if (at >= 0) {
+        before = whole.slice(Math.max(0, at - chars), at);
+        after = whole.slice(at + selected.length, at + selected.length + chars);
+      }
+    } catch {
+      // Paragraph context is optional; co-writing still works without it.
+      await context.sync();
+    }
+    return { selection: selected, before, after };
+  });
+}
+
+function insertLocation(mode: WriteMode): Word.InsertLocation {
+  if (mode === 'insert_after') return Word.InsertLocation.after;
+  if (mode === 'insert_before') return Word.InsertLocation.before;
+  return Word.InsertLocation.replace;
+}
+
+/** Apply generated text to Word. Only `replace` touches the selected region. */
+export async function applyWrite(text: string, mode: WriteMode): Promise<void> {
+  await Word.run(async (context) => {
+    if (mode === 'append') {
+      context.document.body.insertText(text, Word.InsertLocation.end);
+    } else {
+      const selection = context.document.getSelection();
+      selection.insertText(text, insertLocation(mode));
+    }
     await context.sync();
   });
+}
+
+export async function replaceSelection(text: string): Promise<void> {
+  await applyWrite(text, 'replace');
+}
+
+/**
+ * Replace the selection but verify it has not moved since it was read.
+ * Prevents a stale AI result from overwriting text the author just edited.
+ */
+export async function replaceSelectionIfUnchanged(
+  text: string,
+  expected: string,
+): Promise<void> {
+  const current = await getSelectionText();
+  if (current.replace(/\s/g, '') !== expected.replace(/\s/g, '')) {
+    throw new Error('选区已变化，请重新生成后再采纳');
+  }
+  await replaceSelection(text);
 }
 
 function highlightColor(verdict: Verdict): string {

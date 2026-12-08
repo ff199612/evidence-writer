@@ -90,7 +90,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .workspace {
   flex: 1; min-height: 0;
   display: grid;
-  grid-template-columns: 280px minmax(390px, 1fr) 380px;
+  grid-template-columns: minmax(0, 1fr) 400px;
   gap: 0;
 }
 
@@ -570,7 +570,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .import-footnote { padding: 0 20px 14px; margin: 0; font-size: 10px; color: var(--muted); }
 
 @media (max-width: 1180px) {
-  .workspace { grid-template-columns: 220px minmax(420px, 1fr) 270px; }
+  .workspace { grid-template-columns: minmax(0, 1fr) 320px; }
   .manuscript { padding: 28px 30px; }
   .editor-shell { margin: 0 20px 20px; }
   .draft-head { padding: 18px 20px 8px; }
@@ -580,11 +580,10 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
    squeezing CJK text into an unreadable column. */
 @media (max-width: 1000px) {
   .workspace {
-    grid-template-columns: 240px minmax(560px, 1fr) 320px;
+    grid-template-columns: minmax(560px, 1fr) 320px;
     overflow-x: auto;
     overscroll-behavior-x: contain;
   }
-  .library-panel { min-width: 240px; }
   .center-column { min-width: 560px; }
   .evidence-panel { min-width: 320px; }
   .tier-hint { display: block; float: none; margin-top: 2px; }

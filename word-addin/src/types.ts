@@ -1,25 +1,55 @@
 export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
+export type TierKey = 'project' | 'general' | 'mcp' | 'sag' | 'web';
+export type EvidenceStrengthLevel = 'strong' | 'moderate' | 'weak' | 'invalid';
+
+export interface EvidenceStrength {
+  level: EvidenceStrengthLevel;
+  label: string;
+  reasons: string[];
+}
 
 export interface EvidenceCardView {
   id: number;
   passageId?: number;
   draftId: number | null;
+  documentId: number | null;
   claim: string;
   verdict: Verdict;
   path: string;
+  fileHash: string;
+  offsetStart: number;
+  offsetEnd: number;
   page: number;
   sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
-  tier?: 'project' | 'general' | 'mcp' | 'sag' | 'web';
+  selfReference?: boolean;
+  sourceHeading?: string;
+  epistemicStatus?: 'verified_fact' | 'working_hypothesis' | 'contested' | 'rejected';
+  conditions?: string;
+  tier?: TierKey;
   url?: string;
+  libraryId?: number | null;
+  libraryName?: string;
   lineStart?: number;
   lineEnd?: number;
   quote: string;
   quoteExact: boolean;
-  confidence: number;
+  /** Raw model self-report, audit only — never shown as a reliability score. */
+  confidenceModel?: number;
+  /** Objective strength derived from verifiable signals. */
+  strength?: EvidenceStrength;
+  confidence?: number;
+  stale?: boolean;
+  staleReason?: string;
+  reviewStatus?: 'pending' | 'accepted' | 'superseded' | 'reviewed';
+  decisionId?: number | null;
   suggestion?: string;
   suggestionSource?: '' | 'model' | 'rule';
   suggestionTarget?: string;
   suggestionStatus?: 'pending' | 'accepted' | 'dismissed';
+  alsoSeenIn?: Array<{ name: string; path: string; locator?: string; seenAt?: string }>;
+  relevance?: number;
+  lowRelevance?: boolean;
+  stanceNote?: string;
 }
 
 export interface CardSuggestion {
@@ -35,12 +65,100 @@ export interface VerifyResponse {
   claim?: string;
   verdict?: Verdict;
   reason?: string;
-  confidence?: number;
   suggestion?: CardSuggestion;
   evidenceCards?: EvidenceCardView[];
   rejected?: unknown[];
   cache?: { hit: boolean };
   passagesConsidered?: Array<{ sourceKind?: string; path?: string; url?: string }>;
+}
+
+export interface SearchHit {
+  source: 'local' | 'sag' | 'mcp' | 'web';
+  tier?: TierKey;
+  derived?: boolean;
+  tierLabel?: string;
+  libraryId?: number;
+  libraryName?: string;
+  mcpSourceId?: number;
+  mcpSourceName?: string;
+  url?: string;
+  score?: number;
+  passageId?: number;
+  documentId?: number | null;
+  title?: string;
+  path: string;
+  heading?: string;
+  page?: number;
+  lineStart?: number;
+  lineEnd?: number;
+  sourceKind?: 'local' | 'sag' | 'mcp' | 'web';
+  text: string;
+  rank?: number;
+  warning?: string;
+}
+
+export interface TieredResult {
+  query: string;
+  count: number;
+  counts: Record<string, number>;
+  tiers: Record<string, SearchHit[]>;
+  derived?: { count: number; hits: SearchHit[]; note?: string };
+  warnings: string[];
+  citationNote?: string;
+}
+
+export interface PolishResponse {
+  ok: boolean;
+  error?: string;
+  text?: string;
+  evidenceCards?: EvidenceCardView[];
+  markerMap?: Record<string, number>;
+  warning?: string;
+}
+
+export interface ContinueResponse {
+  ok: boolean;
+  applied: boolean;
+  error?: string;
+  text?: string;
+  markerMap?: Record<string, number>;
+  evidenceCards?: EvidenceCardView[];
+  warning?: string;
+}
+
+export interface CowriteResponse {
+  ok: boolean;
+  applied?: boolean;
+  error?: string;
+  text?: string;
+  mode?: 'replace' | 'insert_after' | 'insert_before' | 'append';
+  markerMap?: Record<string, number>;
+  evidenceCards?: EvidenceCardView[];
+  refusal?: string;
+  warning?: string;
+}
+
+export interface AskResponse {
+  ok: boolean;
+  answer?: string;
+  evidenceCards?: EvidenceCardView[];
+  warning?: string;
+  rejected?: unknown[];
+}
+
+export interface DraftResponse {
+  ok: boolean;
+  draftId?: number;
+  content?: string;
+  cards?: EvidenceCardView[];
+  markerMap?: Record<string, number>;
+  dropped?: unknown[];
+  error?: string;
+}
+
+export interface AskMessage {
+  role: 'user' | 'assistant';
+  content: string;
 }
 
 export interface WebSearchStatus {
@@ -51,4 +169,11 @@ export interface WebSearchStatus {
   configuredInUi: boolean;
   timeoutMs: number;
   maxResults: number;
+}
+
+export interface StatusResponse {
+  ok: boolean;
+  model?: { available: boolean; message?: string };
+  web?: { enabled: boolean };
+  dataDir?: string;
 }
