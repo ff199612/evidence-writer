@@ -4,13 +4,16 @@
   "cases": [
     {
       "id": "zhonghui-title",
+      "category": "fact",
       "claim": "景元四年，魏元帝以钟会为征西大将军，统领西征人马。",
       "expect": ["钟会", "镇西将军"],
+      "expectMinHits": 1,
       "mustNot": [],
       "note": "演义原文：昭遂拜钟会为镇西将军。任命人与官名都不同。"
     },
     {
       "id": "lijue-end",
+      "category": "fact",
       "claim": "建安三年，曹操召集关西诸将征李傕，灭其三族。",
       "expect": ["李傕", "段煨"],
       "mustNot": [],
@@ -18,6 +21,7 @@
     },
     {
       "id": "qixing-blade",
+      "category": "fact",
       "claim": "司徒王允将七星宝刀赠与沛县人曹孟德，使其暗杀董卓。",
       "expect": ["七宝刀", "王允"],
       "mustNot": [],
@@ -25,6 +29,7 @@
     },
     {
       "id": "dengai-plan",
+      "category": "fact",
       "claim": "邓艾出剑阁西百里，去成都三百余里，从阴平小道奇袭成都。",
       "expect": ["邓艾", "阴平"],
       "mustNot": [],
@@ -32,24 +37,140 @@
     },
     {
       "id": "caohuan-title",
+      "category": "fact",
       "claim": "元帝拜钟会为司隶校尉。",
       "expect": ["司隶校尉"],
       "mustNot": [],
       "note": "演义中司隶校尉八处均非钟会。"
     },
     {
+      "id": "taoyuan-oath",
+      "category": "fact",
+      "claim": "刘焉发榜招军，刘备、关羽、张飞在桃园结为兄弟。",
+      "expect": ["桃园", "关羽"],
+      "expectMinHits": 2,
+      "mustNot": [],
+      "note": "第一回「宴桃园豪杰三结义」。正例基线：最著名情节必须命中。"
+    },
+    {
+      "id": "huaxiong-wine",
+      "category": "fact",
+      "claim": "关羽温酒斩华雄，曹操令人斟酒壮行。",
+      "expect": ["华雄", "关羽"],
+      "mustNot": [],
+      "note": "第五回「温酒斩华雄」，原文「其酒尚温」。"
+    },
+    {
+      "id": "sangu-maolu",
+      "category": "fact",
+      "claim": "刘备三顾茅庐，于隆中得见诸葛亮。",
+      "expect": ["隆中", "诸葛亮"],
+      "mustNot": [],
+      "note": "第三十七至三十八回。专名两两成对查询的典型场景。"
+    },
+    {
+      "id": "chibi-huoogng",
+      "category": "fact",
+      "claim": "赤壁之战，黄盖诈降，以火攻焚烧曹操战船。",
+      "expect": ["黄盖", "赤壁"],
+      "mustNot": [],
+      "note": "第四十六至五十回。"
+    },
+    {
+      "id": "mashu-jieting",
+      "category": "fact",
+      "claim": "马谡失街亭，诸葛亮挥泪斩之。",
+      "expect": ["马谡", "街亭"],
+      "mustNot": [],
+      "note": "第九十五至九十六回。"
+    },
+    {
+      "id": "kongcheng-ji",
+      "category": "edge",
+      "claim": "诸葛亮以空城计退司马懿大军。",
+      "expect": ["司马懿", "诸葛亮"],
+      "mustNot": [],
+      "note": "已知局限样本：情节名「空城计」在原文中不逐字出现，检索只能靠专名；而命中段落的原文多用「懿曰」而非「司马懿」，被相关度门槛滤掉。保留此例用于观察门槛调整的连带影响，不计入 fact 平均覆盖。"
+    },
+    {
+      "id": "jiangwei-north",
+      "category": "fact",
+      "claim": "姜维九伐中原，继承诸葛亮遗志。",
+      "expect": ["姜维", "中原"],
+      "mustNot": [],
+      "note": "第一百七回以后。"
+    },
+    {
+      "id": "liushan-surrender",
+      "category": "fact",
+      "claim": "邓艾兵临成都，刘禅从谯周之议出降。",
+      "expect": ["刘禅", "谯周"],
+      "mustNot": [],
+      "note": "第一百十八回。"
+    },
+    {
+      "id": "zhangfei-bridge",
+      "category": "fact",
+      "claim": "张飞据水断桥，喝退曹军。",
+      "expect": ["张飞", "长坂"],
+      "mustNot": [],
+      "note": "第四十二回「张翼德大闹长坂桥」。"
+    },
+    {
       "id": "jikang-guangling",
+      "category": "negative",
       "claim": "钟会至嵇康狱中劝降，嵇康捉虱于麻布宽袍下，最终弹奏《广陵散》而死。",
       "expect": [],
       "mustNot": ["学习材料", "工作报告", "政府工作"],
-      "note": "演义全文无嵇康、无广陵散；此处只能返回空或「证据不足」。负例：不得出现跨库污染。"
+      "note": "演义全文无嵇康、无广陵散；只应返回空或「证据不足」。负例：不得出现跨库污染。"
     },
     {
       "id": "neg-cross-corpus",
+      "category": "negative",
       "claim": "曹奂禅位司马炎，改元泰始，曹魏遂亡。",
       "expect": [],
       "mustNot": ["学习材料", "工作报告"],
       "note": "负例：不得命中政府材料类无关文档。"
+    },
+    {
+      "id": "neg-song-dynasty",
+      "category": "negative",
+      "claim": "元祐三年，汴京大雨，蔡京主持新法。",
+      "expect": [],
+      "mustNot": ["蔡京"],
+      "note": "宋代人事，演义与政府材料都不该提供「蔡京」原文。"
+    },
+    {
+      "id": "neg-modern-science",
+      "category": "negative",
+      "claim": "量子退火芯片在低温下完成纠错。",
+      "expect": [],
+      "mustNot": ["退火", "量子"],
+      "note": "全语料（本地三库 + SAG 知识库）均无量子计算/半导体内容，实测 union 中两词皆缺。注意：银行类断言不适用作负例（SAG 知识库里确有银行材料），「祝融」也不适用（演义有祝融夫人）。"
+    },
+    {
+      "id": "edge-no-noun",
+      "category": "edge",
+      "claim": "此处所言之将于某年率军出征，兵败退守孤城，终为追兵所获。",
+      "expect": [],
+      "mustNot": [],
+      "note": "无专名长句：不应崩溃、不应把整句当专名，允许返回空。"
+    },
+    {
+      "id": "edge-single-name",
+      "category": "edge",
+      "claim": "诸葛亮",
+      "expect": ["诸葛亮"],
+      "mustNot": [],
+      "note": "单词查询走字面分支，不应被拆成空查询。"
+    },
+    {
+      "id": "edge-enumeration",
+      "category": "edge",
+      "claim": "钟会、邓艾、姜维、诸葛绪、师纂分道伐蜀，各领人马。",
+      "expect": ["钟会", "邓艾"],
+      "mustNot": [],
+      "note": "顿号并列句：即使总长不足 16 字也要拆成两两配对，而不是整句发送。"
     }
   ]
 }
