@@ -12,6 +12,30 @@ import type { RetrievalTrace } from '../retrieval.js';
 import { classifyEpistemicStatus, downgradeSelfReference, extractConditions, isIndependentEvidence, markSelfReference, readVerificationCache, saveVerificationCache, verificationCacheKey } from '../verification.js';
 import { VERIFY_SYSTEM, assertQuota, emptyDistribution, evidenceBlock, modelMeta, preview, publicCard, recordModelUsage } from '../prompting.js';
 
+/**
+ * The sentence as it actually sits in the manuscript: the claim plus its
+ * neighbouring text. A rewrite that ignores this sounds like a generic caveat
+ * ("建议收窄表述范围") instead of a replacement that fits the surrounding
+ * argument. Located by substring so it works even when the author paraphrased
+ * slightly when selecting the sentence.
+ */
+function claimContext(claim: string, draftId: number | undefined, ctx: { store: { getDraft(id: number): { content: string } | undefined } }): string {
+  if (!draftId) return '';
+  const content = ctx.store.getDraft(draftId)?.content ?? '';
+  if (!content) return '';
+  const needle = claim.replace(/\s*(?:\[E[^\]]+\]|\[\d+\])+\s*$/, '').trim().slice(0, 120);
+  const at = needle ? content.indexOf(needle) : -1;
+  if (at < 0) return '';
+  const from = Math.max(0, at - 220);
+  const to = Math.min(content.length, at + claim.length + 220);
+  return content.slice(from, to).replace(/\s+/g, ' ').trim();
+}
+
+function withContext(claim: string, context: string): string {
+  if (!context) return `CLAIM:\n${claim}`;
+  return `CLAIM:\n${claim}\n\nMANUSCRIPT CONTEXT (the claim in place; a rewrite must fit here):\n…${context}…`;
+}
+
 export const verifyClaimTool: ToolDefinition = {
     name: 'verify_claim',
     description: 'Verify a claim against real evidence passages. Returns support/contradict/qualify/unclear with evidence cards that carry verifiable source pointers. Citations that cannot be traced to real passages are discarded.',
@@ -96,7 +120,8 @@ export const verifyClaimTool: ToolDefinition = {
       if (cached) return cached;
 
       assertQuota(ctx, 'verify_claim');
-      const userContent = `CLAIM:\n${parsed.claim}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`;
+      const context = claimContext(parsed.claim, parsed.draftId, ctx);
+      const userContent = `${withContext(parsed.claim, context)}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`;
       const { data, result } = await chatJson<{
         verdict?: string;
         reason?: string;
@@ -112,7 +137,10 @@ export const verifyClaimTool: ToolDefinition = {
 
       const allowed: Verdict[] = ['support', 'contradict', 'qualify', 'unclear'];
       let verdict: Verdict = allowed.includes(data.verdict as Verdict) ? data.verdict as Verdict : 'unclear';
-      const validation = validateCitations(data.evidence, pointers, parsed.claim);
+      // Keep verbatim quotes the model actually used, even when lexical overlap
+      // is weak. A counter-example ("only hints at X") is exactly the card the
+      // author wants to see; dropping it produced "0 cards" for a real finding.
+      const validation = validateCitations(data.evidence, pointers, parsed.claim, { keepLowRelevance: true });
       if (validation.accepted.length === 0) verdict = 'unclear';
       const rawReason = typeof data.reason === 'string' ? data.reason : '';
       const graded = downgradeSelfReference(verdict, validation.accepted, rawReason);
@@ -128,8 +156,14 @@ export const verifyClaimTool: ToolDefinition = {
         verdict,
         quote: validation.accepted[0]?.quote ?? '',
         modelSuggestion: data.suggestion,
+        allowRuleFallback: false,
       });
-      const cards = validation.accepted.map((citation) => {
+      // Strongest lexical match first, weak/located-only quotes last. The author
+      // decides what to trust; ordering just keeps the useful material on top.
+      const ordered = [...validation.accepted].sort((a, b) =>
+        (b.relevance ?? 0) - (a.relevance ?? 0)
+        || Number(Boolean(a.lowRelevance)) - Number(Boolean(b.lowRelevance)));
+      const cards = ordered.map((citation) => {
         const card = ctx.store.addEvidenceCard({
           draft_id: parsed.draftId ?? null,
           claim: parsed.claim,
@@ -152,6 +186,8 @@ export const verifyClaimTool: ToolDefinition = {
           suggestion: suggestion.text,
           suggestion_source: suggestion.source,
           suggestion_target: suggestion.target,
+          relevance: citation.relevance ?? 0,
+          low_relevance: Boolean(citation.lowRelevance),
         });
         return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
       });
@@ -274,14 +310,14 @@ export const verifyDocumentTool: ToolDefinition = {
             evidence?: unknown;
           }>(ctx.config, [
             { role: 'system', content: VERIFY_SYSTEM },
-            { role: 'user', content: `CLAIM:\n${text.slice(0, 2000)}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}` },
+            { role: 'user', content: `${withContext(text.slice(0, 2000), claimContext(text, parsed.draftId, ctx))}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}` },
           ], { temperature: 0 });
           lastModel = modelMeta(result);
           recordModelUsage(ctx, 'verify_document', result, parsed.draftId);
 
           const allowed: Verdict[] = ['support', 'contradict', 'qualify', 'unclear'];
           let verdict: Verdict = allowed.includes(data.verdict as Verdict) ? data.verdict as Verdict : 'unclear';
-          const validation = validateCitations(data.evidence, pointers, text);
+          const validation = validateCitations(data.evidence, pointers, text, { keepLowRelevance: true });
           if (validation.accepted.length === 0) verdict = 'unclear';
           const graded = downgradeSelfReference(
             verdict, validation.accepted, typeof data.reason === 'string' ? data.reason : ''
@@ -295,9 +331,13 @@ export const verifyDocumentTool: ToolDefinition = {
             verdict,
             quote: validation.accepted[0]?.quote ?? '',
             modelSuggestion: data.suggestion,
+            allowRuleFallback: false,
           });
 
-          const cards = validation.accepted.map((citation) => {
+          const ordered = [...validation.accepted].sort((a, b) =>
+            (b.relevance ?? 0) - (a.relevance ?? 0)
+            || Number(Boolean(a.lowRelevance)) - Number(Boolean(b.lowRelevance)));
+          const cards = ordered.map((citation) => {
             const card = ctx.store.addEvidenceCard({
               draft_id: parsed.draftId ?? null,
               claim: text.slice(0, 500),
@@ -320,6 +360,8 @@ export const verifyDocumentTool: ToolDefinition = {
               suggestion: suggestion.text,
               suggestion_source: suggestion.source,
               suggestion_target: suggestion.target,
+              relevance: citation.relevance ?? 0,
+              low_relevance: Boolean(citation.lowRelevance),
             });
             return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
           });

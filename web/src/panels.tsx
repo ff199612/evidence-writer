@@ -373,12 +373,19 @@ export function EvidencePanel({
       : card.sourceKind === 'web' ? 'web' : 'general');
     return tier === 'sag' ? 'mcp' : tier;
   };
-  // Self-referential cards only restate the manuscript itself, never independent evidence.
-  const independent = cards.filter((card) => !card.selfReference);
-  const selfRefCount = cards.length - independent.length;
-  const bySource = independent.filter((card) => sourceFilter.includes(cardTier(card)));
+  // Every located quote becomes a card — including self-referential and weakly
+  // related ones — so the author can judge for themselves. They are marked and
+  // ordered last instead of hidden; hiding them was how a real counter-example
+  // ("only hints at the deposition") ended up looking like "nothing was found".
+  const byRelevance = [...cards].sort((a, b) =>
+    (b.relevance ?? 0) - (a.relevance ?? 0)
+    || Number(Boolean(a.lowRelevance)) - Number(Boolean(b.lowRelevance))
+    || Number(Boolean(a.selfReference)) - Number(Boolean(b.selfReference)));
+  const independent = byRelevance.filter((card) => !card.selfReference);
+  const selfRefCount = byRelevance.length - independent.length;
+  const bySource = byRelevance.filter((card) => sourceFilter.includes(cardTier(card)));
   const visible = filter === 'all' ? bySource : bySource.filter((card) => card.verdict === filter);
-  const staleCount = independent.filter((card) => card.stale).length;
+  const staleCount = byRelevance.filter((card) => card.stale).length;
   const toggleSource = (tier: string) => {
     setSourceFilter((current) => {
       const next = current.includes(tier)
@@ -412,7 +419,7 @@ export function EvidencePanel({
       <div className="panel-head evidence-head">
         <div className="head-title">
           <span className="eyebrow">EVIDENCE CARDS</span>
-          <h2>证据卡片 <span className="head-count">{independent.length}</span></h2>
+          <h2>证据卡片 <span className="head-count">{byRelevance.length}</span></h2>
         </div>
         <div className="bundle-actions">
           <button type="button" className="action-btn small subtle" onClick={onExportBundle} disabled={cards.length === 0}>
@@ -452,7 +459,7 @@ export function EvidencePanel({
         ))}
       </div>
       {selfRefCount > 0 && (
-        <div className="selfref-hidden-note">已隐藏 {selfRefCount} 条同源自证卡片（不能独立佐证）</div>
+        <div className="selfref-kept-note">其中 {selfRefCount} 条为本稿自引，仅供比对</div>
       )}
 
       {conflicts.length > 0 && (
@@ -503,7 +510,7 @@ export function EvidencePanel({
             : card.page > 1 ? `p.${card.page}` : '文本';
           const expanded = isExpanded(card.id);
           return (
-            <article key={card.id} className={`evidence-card ${meta.cls} ${card.stale ? 'stale' : ''} ${expanded ? '' : 'collapsed'}`}>
+            <article key={card.id} className={`evidence-card ${meta.cls} ${card.stale ? 'stale' : ''} ${card.lowRelevance ? 'weak' : ''} ${expanded ? '' : 'collapsed'}`}>
               <div
                 className={`card-top ${collapsible ? 'clickable' : ''}`}
                 role={collapsible ? 'button' : undefined}
@@ -524,6 +531,12 @@ export function EvidencePanel({
                   {cardTier(card) === 'project' ? '项目库' : cardTier(card) === 'general' ? '通用库' : cardTier(card) === 'mcp' ? '外部 MCP' : cardTier(card) === 'web' ? '联网核查' : '外部 MCP'}
                 </span>
                 <span className="confidence">{card.stale ? '失效' : `${Math.round(card.confidence * 100)}%`}</span>
+                {card.lowRelevance && (
+                  <span className="pill low-relevance" title="引文逐字存在，但与本句措辞重叠较弱；请自行判断是否采信">弱相关</span>
+                )}
+                {card.selfReference && (
+                  <span className="pill self-ref" title="证据来自本稿自身，不能独立佐证，仅供比对">本稿自引</span>
+                )}
                 {(card.alsoSeenIn?.length ?? 0) > 0 && (
                   <span
                     className="pill also-seen"
@@ -547,7 +560,7 @@ export function EvidencePanel({
               {expanded && (
                 <>
                   {card.selfReference && (
-                    <p className="self-ref-warning">同源自证 · 证据来自该稿件自身，不能独立佐证</p>
+                    <p className="self-ref-warning">本稿自引 · 仅供比对，不能独立佐证</p>
                   )}
                   <h3>{card.claim}</h3>
                   <blockquote>“{card.quote}”</blockquote>

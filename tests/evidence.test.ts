@@ -60,6 +60,33 @@ describe('evidence validation', () => {
     expect(result.rejected[0].reason).toContain('not related to the claim');
   });
 
+  it('keeps a weak-but-verbatim counter-quote when verification opts in', () => {
+    // The model quotes "已怀废立之意" to show a claim about an actual deposition
+    // is NOT fully supported. Dropping it produced "0 cards" for a real finding.
+    const pointers = [pointer(11, '卓暗奇之，已怀废立之意。')];
+    const evidence = [{ passageId: 11, quote: '已怀废立之意' }];
+    const claim = '中平六年，董卓废汉少帝，立陈留王刘协为帝，自为相国。';
+    const strict = validateCitations(evidence, pointers, claim);
+    expect(strict.accepted).toHaveLength(0);
+
+    const forCards = validateCitations(evidence, pointers, claim, { keepLowRelevance: true });
+    expect(forCards.accepted).toHaveLength(1);
+    expect(forCards.accepted[0].lowRelevance).toBe(true);
+    expect(forCards.accepted[0].quoteExact).toBe(true);
+  });
+
+  it('still rejects a fabricated quote even with weak-relevance kept', () => {
+    const pointers = [pointer(12, '卓暗奇之，已怀废立之意。')];
+    const result = validateCitations(
+      [{ passageId: 12, quote: '这句话从未出现在原文中' }],
+      pointers,
+      '任意论断',
+      { keepLowRelevance: true },
+    );
+    expect(result.accepted).toHaveLength(0);
+    expect(result.rejected[0].reason).toContain('does not appear in the source passage');
+  });
+
   it('rejects an opening-sentence quote that never states the Chinese claim', () => {
     const opening = '本行于1996年1月29日在北京市工商行政管理局注册登记领取《企业法人营业执照》。';
     const pointers = [

@@ -91,6 +91,8 @@ function cardView(card: EvidenceCardStatus) {
     suggestionTarget: card.suggestion_target,
     suggestionStatus: card.suggestion_status,
     alsoSeenIn: parseSightings(card.also_seen_in),
+    relevance: card.relevance ?? 0,
+    lowRelevance: Boolean(card.low_relevance),
   };
 }
 
@@ -834,11 +836,15 @@ export function createWebApp(
 
   app.get('/api/cards', wrap(async (req, res) => {
     const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
-    // Self-referential cards only restate the manuscript itself and can never
-    // independently support a claim; never expose them to the evidence UI.
+    // Return every located card, including self-referential ones: whether a
+    // passage can be trusted is the author's call, not the server's. The UI
+    // marks self-citations and sorts them last instead of hiding them.
+    // Ordered strongest-first so a reload keeps the same reading order.
     const cards = store.listEvidenceCardsWithStatus(draftId)
-      .filter((card) => !card.self_reference)
-      .map(cardView);
+      .map(cardView)
+      .sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0)
+        || Number(Boolean(a.lowRelevance)) - Number(Boolean(b.lowRelevance))
+        || Number(Boolean(a.selfReference)) - Number(Boolean(b.selfReference)));
     res.json({ ok: true, cards });
   }));
 

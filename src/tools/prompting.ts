@@ -186,16 +186,19 @@ export function publicCard(card: EvidenceCard, quoteExact: boolean): Record<stri
     // Same passage, additional servers: shown as corroboration, never as a citable
     // sub-source (each entry is an unverifiable external locator of its own).
     alsoSeenIn: parseSightings(card.also_seen_in),
+    relevance: card.relevance ?? 0,
+    lowRelevance: Boolean(card.low_relevance),
   };
 }
 
 export const VERIFY_SYSTEM = `You are a strict evidence verifier. Judge the claim ONLY against the numbered evidence passages supplied by the user.
 Return STRICT JSON only, no markdown fences, with this shape:
-{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"one short Chinese rewrite of the claim (<=120 chars)","conditions":"applicability boundary and/or evidence still needed (<=120 chars, empty if none)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
+{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"a concrete rewrite of the claim as it should read IN THIS MANUSCRIPT (<=120 chars), or empty string","conditions":"applicability boundary and/or evidence still needed (<=120 chars, empty if none)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
 Rules:
-- suggestion must be a concrete but cautious rewrite grounded ONLY in the supplied passages; no new facts, numbers, URLs or citation markers. It is a draft for human review, not a verified claim.
+- suggestion must be a ready-to-use replacement sentence that fits the claim's surrounding CONTEXT (register, tense, the point the paragraph is making) and is grounded ONLY in the supplied passages. No new facts, numbers, URLs or citation markers. It is a draft for human review, not a verified claim.
+- If you cannot write a genuinely better, context-fitting sentence from the supplied passages, return "" for suggestion. Do NOT invent a generic "建议收窄表述/补充证据" note — that belongs in conditions, not in the rewrite.
+- If the claim is fully supported and already reads well in context, return "" for suggestion (nothing to improve) rather than paraphrasing it.
 - conditions must state when the claim does NOT hold or what extra evidence is still required; never invent facts.
-- If the claim is fully supported, the suggestion may say to keep the wording and add the source pointer.
 - passageId MUST be one of the IDs listed in the evidence block. Never invent or guess an ID.
 - quote MUST be copied verbatim from that passage. Do not paraphrase.
 - support = the passage directly confirms the WHOLE claim; contradict = the passage states the opposite;

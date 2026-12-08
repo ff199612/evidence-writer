@@ -212,10 +212,24 @@ function singleAlignment(claim: string, quote: string, relaxed: boolean): ClaimQ
  * Validate every model-produced citation against real stored passages.
  * A citation that cannot be traced back to a real passage is dropped, never written.
  */
+export interface CitationValidationOptions {
+  /**
+   * Keep a verbatim, correctly-located quote even when its lexical overlap with
+   * the claim is weak, marking it `lowRelevance` instead of dropping it.
+   * Verification cards use this: the model already judged the passage relevant
+   * (often as a *counter*-example, e.g. "only hints at the deposition" vs a claim
+   * that asserts the deposition happened). Dropping it erases exactly the
+   * doubt/refutation the author asked to see. Callers that need strict support
+   * (drafting/cowriting) leave this off.
+   */
+  keepLowRelevance?: boolean;
+}
+
 export function validateCitations(
   raw: unknown,
   pointers: EvidencePointer[],
-  claim?: string
+  claim?: string,
+  options: CitationValidationOptions = {},
 ): CitationValidation {
   const accepted: ValidatedCitation[] = [];
   const rejected: RejectedCitation[] = [];
@@ -263,7 +277,7 @@ export function validateCitations(
     }
 
     if (!quote) {
-      if (lowRelevance) {
+      if (lowRelevance && !options.keepLowRelevance) {
         rejected.push({
           passageId: id, quote: '', reason: `quote is not related to the claim (relevance ${relevance?.toFixed(3)})`,
         });
@@ -283,14 +297,14 @@ export function validateCitations(
       rejected.push({ passageId: id, quote, reason: 'quote does not appear in the source passage' });
       continue;
     }
-    if (lowRelevance) {
-        rejected.push({
-          passageId: id, quote,
-          reason: `quote is not related to the claim (${alignment?.reason ?? `relevance ${relevance?.toFixed(3)}`})`,
-        });
-        continue;
-      }
-      accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance });
+    if (lowRelevance && !options.keepLowRelevance) {
+      rejected.push({
+        passageId: id, quote,
+        reason: `quote is not related to the claim (${alignment?.reason ?? `relevance ${relevance?.toFixed(3)}`})`,
+      });
+      continue;
+    }
+    accepted.push({ passageId: id as number, pointer, quote, quoteExact: true, relevance, lowRelevance });
   }
 
   return { accepted, rejected };
@@ -353,7 +367,7 @@ export function validateParagraphs(raw: unknown, pointers: EvidencePointer[]): P
 export interface CardSuggestion {
   /** Short rewrite shown on the evidence card; never treated as verified fact. */
   text: string;
-  source: 'model' | 'rule';
+  source: '' | 'model' | 'rule';
   /** Exact manuscript substring the rewrite is meant to replace, markers removed. */
   target: string;
 }
@@ -416,11 +430,19 @@ export function buildCardSuggestion(input: {
   verdict: string;
   quote?: string;
   modelSuggestion?: unknown;
+  /**
+   * Verification cards set this to false: a generic rule-of-thumb rewrite ("建议
+   * 收窄表述范围…") is not a useful answer to "how should THIS sentence read in
+   * THIS manuscript". When the model has no concrete, context-aware rewrite, the
+   * card simply shows no suggestion. Drafting helpers may keep the rule fallback.
+   */
+  allowRuleFallback?: boolean;
 }): CardSuggestion {
   const target = input.claim.replace(/\s*(?:\[E[^\]]+\]|\[\d+\])+\s*$/, '').trim();
   const fromModel = sanitizeSuggestion(input.modelSuggestion, target);
-  const text = fromModel || ruleSuggestion(target, input.verdict, input.quote ?? '');
-  return { text: clip(text, SUGGESTION_MAX), source: fromModel ? 'model' : 'rule', target };
+  if (fromModel) return { text: clip(fromModel, SUGGESTION_MAX), source: 'model', target };
+  if (input.allowRuleFallback === false) return { text: '', source: '', target };
+  return { text: clip(ruleSuggestion(target, input.verdict, input.quote ?? ''), SUGGESTION_MAX), source: 'rule', target };
 }
 
 export function renderDraft(paragraphs: ValidatedParagraph[]): string {

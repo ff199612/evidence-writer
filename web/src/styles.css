@@ -322,16 +322,16 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border-color: var(--red); color: var(--red); background: var(--red-soft); font-weight: 600;
 }
 .source-chip:hover { border-color: var(--red); }
-.selfref-hidden-note {
+.selfref-hidden-note, .selfref-kept-note {
   font-size: 10px; color: var(--muted); padding: 5px 14px;
   background: var(--paper-3); border-bottom: 1px solid var(--line);
 }
 .verify-note {
-  font-size: 10.5px; line-height: 1.5; color: var(--muted);
-  padding: 6px 14px; background: var(--red-soft);
+  font-size: 10px; line-height: 1.5; color: var(--muted);
+  padding: 5px 14px; background: var(--paper-2);
   border-bottom: 1px solid var(--line);
 }
-.verify-note::before { content: '核验参考 · '; color: var(--red); font-weight: 700; }
+.verify-note::before { content: '检索概要 · '; color: var(--muted); font-weight: 600; }
 
 .card-list { flex: 1; overflow: auto; padding: 8px 12px 20px; }
 .empty-state { text-align: center; color: var(--muted); padding: 48px 16px; }
@@ -388,10 +388,13 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .source-link .arrow { font-size: 13px; flex: 0 0 auto; }
 .card-foot { display: flex; justify-content: space-between; margin-top: 8px; font-size: 9px; color: var(--muted); }
 .self-ref-warning {
-  margin: 0 0 8px; padding: 7px 9px; border-radius: 6px;
-  background: var(--amber-soft); color: var(--amber);
-  font-size: 11px; line-height: 1.5;
+  margin: 0 0 8px; color: var(--muted);
+  font-size: 10.5px; line-height: 1.4;
 }
+.pill.low-relevance { color: var(--muted); background: var(--paper-3); border: 1px dashed var(--line); cursor: help; }
+.pill.self-ref { color: var(--purple); background: var(--purple-soft); cursor: help; }
+.evidence-card.weak { opacity: 0.82; }
+.evidence-card.weak .verdict-badge { opacity: 0.85; }
 .card-heading { margin: 0 0 6px; font-size: 10px; color: var(--muted); }
 .epistemic-pill {
   padding: 2px 6px; border-radius: 10px; font-size: 9px; font-weight: 600; white-space: nowrap;

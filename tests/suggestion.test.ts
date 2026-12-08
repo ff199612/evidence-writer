@@ -32,7 +32,7 @@ describe('evidence card revision suggestions', () => {
     expect(result.target).toBe('全部情形均成立');
   });
 
-  it('falls back to a deterministic rule suggestion', () => {
+  it('falls back to a deterministic rule suggestion for drafting helpers', () => {
     const result = buildCardSuggestion({
       claim: '该政策显著提升效率',
       verdict: 'contradict',
@@ -41,6 +41,32 @@ describe('evidence card revision suggestions', () => {
     expect(result.source).toBe('rule');
     expect(result.text).toContain('不一致');
     expect(result.text.length).toBeLessThanOrEqual(180);
+  });
+
+  it('emits no suggestion for a card when the model had no context-aware rewrite', () => {
+    // A generic "建议收窄表述范围" is not a useful answer to "how should THIS
+    // sentence read in THIS manuscript" — absence is better than a boilerplate.
+    const result = buildCardSuggestion({
+      claim: '中平六年，董卓废汉少帝，立陈留王为帝。',
+      verdict: 'qualify',
+      quote: '已怀废立之意',
+      modelSuggestion: '',
+      allowRuleFallback: false,
+    });
+    expect(result.text).toBe('');
+    expect(result.source).toBe('');
+    expect(result.target).toBe('中平六年，董卓废汉少帝，立陈留王为帝。');
+  });
+
+  it('still uses a model rewrite when one is supplied for a card', () => {
+    const result = buildCardSuggestion({
+      claim: '中平六年，董卓废汉少帝，立陈留王为帝。',
+      verdict: 'qualify',
+      modelSuggestion: '演义仅载董卓怀废立之意，未言废立已成，宜改为「阴有废立之谋」。',
+      allowRuleFallback: false,
+    });
+    expect(result.source).toBe('model');
+    expect(result.text).toContain('阴有废立之谋');
   });
 });
 

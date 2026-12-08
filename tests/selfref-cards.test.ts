@@ -47,12 +47,15 @@ describe('self-reference cards are removed at the data boundary', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('/api/cards excludes self-referential cards but keeps independent ones', async () => {
+  it('/api/cards keeps self-referential cards, marked and after independent ones', async () => {
+    // The author decides what to trust. Hiding self-citations server-side made a
+    // genuine counter-example look like "nothing was found"; now they are shown
+    // with a badge and sorted last.
     const response = await fetch(`${base}/api/cards`);
     const body = await response.json() as { ok: boolean; cards: Array<{ selfReference: boolean; claim: string }> };
     expect(body.ok).toBe(true);
-    expect(body.cards.length).toBe(1);
-    expect(body.cards[0].selfReference).toBe(false);
+    expect(body.cards.length).toBe(2);
+    expect(body.cards.map((c) => c.selfReference)).toEqual([false, true]);
     expect(body.cards[0].claim).toBe('independent claim');
   });
 

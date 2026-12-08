@@ -157,6 +157,10 @@ export interface EvidenceCardView {
   suggestionStatus?: 'pending' | 'accepted' | 'dismissed';
   /** Other external sources that returned the same passage (corroboration). */
   alsoSeenIn?: Array<{ name: string; path: string; locator?: string; seenAt?: string }>;
+  /** Lexical relevance to the claim (0..1); cards are ordered strongest first. */
+  relevance?: number;
+  /** Located verbatim but weak wording overlap — shown last for the author to judge. */
+  lowRelevance?: boolean;
 }
 
 /** One-click adoption request passed from a card to the editor. */

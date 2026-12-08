@@ -453,7 +453,7 @@ export default function App() {
         `丢弃 ${result.rejected?.length ?? 0}`,
       ];
       if (independentCount < result.evidenceCards.length) {
-        parts.push(`同源自证隐藏 ${result.evidenceCards.length - independentCount}`);
+        parts.push(`本稿自引 ${result.evidenceCards.length - independentCount}`);
       }
       if (considered.length) parts.push(`已查 ${considered.length}${webHits ? `（联网 ${webHits}）` : ''}`);
       if (rewritten.length) parts.push(`改写 ${Math.min(rewritten.length, 4)} 角度`);
@@ -472,7 +472,9 @@ export default function App() {
       }
       if (result.cache?.hit) parts.push('缓存命中');
       setNotice('');
-      setVerifyNote(`${parts.join(' · ')} · 仅供参考，非定论，须回验原文${result.reason ? `：${result.reason}` : ''}`);
+      // Keep this strip short and low-key: the full reasoning lives on the cards
+      // themselves. A red banner repeating the verdict drowned out the evidence.
+      setVerifyNote(parts.join(' · '));
     } catch (error) {
       if (!isAbort(error)) setNotice(String(error));
     } finally {
