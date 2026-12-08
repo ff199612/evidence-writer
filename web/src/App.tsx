@@ -13,6 +13,8 @@ import {
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
 import { NoticeBar, TopBar } from './TopBar';
+import { DraftSaver } from './draft-save';
+import { htmlToPlainText, planAdoption } from './card-adopt';
 import type { SettingsTab } from './SettingsCenter';
 
 const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
@@ -102,10 +104,20 @@ export default function App() {
     } catch { return ['project', 'general']; }
   });
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
-  const saveTimer = useRef<number | null>(null);
   const lastMentionLoad = useRef(0);
-  /** Unsaved edit waiting on the 800 ms debounce; flushed on page hide/unload. */
-  const pendingSave = useRef<{ draftId: number; html: string; title: string } | null>(null);
+  /**
+   * Autosave lives in a tested state machine (`draft-save.ts`) rather than in a
+   * ref plus a `setTimeout`: the in-flight window and the "content unchanged"
+   * check are the parts that silently lose work when they are wrong.
+   */
+  const saver = useMemo(() => new DraftSaver({
+    save: (snapshot) => put(`/api/drafts/${snapshot.draftId}`, {
+      content: snapshot.html,
+      title: snapshot.title,
+    }),
+    onSaved: () => setSavedAt(new Date()),
+    onError: (error) => setNotice(`保存失败：${error}`),
+  }), []);
   /** Cancels the previous long-running request so a project switch cannot land stale results. */
   const inflight = useRef<AbortController | null>(null);
 
@@ -159,10 +171,10 @@ export default function App() {
   // Never lose the last edit: warn on unload and flush with keepalive while the page hides.
   useEffect(() => {
     const flush = () => {
-      const pending = pendingSave.current;
+      const pending = saver.forUnload();
       if (!pending) return;
-      pendingSave.current = null;
-      // keepalive lets the request survive the page being torn down.
+      // keepalive lets the request survive the page being torn down. `forUnload`
+      // still reports an in-flight write, because that request may never land.
       fetch(`/api/drafts/${pending.draftId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -171,7 +183,7 @@ export default function App() {
       }).catch(() => undefined);
     };
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!pendingSave.current) return;
+      if (!saver.hasUnsaved) return;
       event.preventDefault();
       event.returnValue = '';
     };
@@ -182,9 +194,10 @@ export default function App() {
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', flush);
       flush();
+      saver.dispose();
       inflight.current?.abort();
     };
-  }, []);
+  }, [saver]);
 
   useEffect(() => {
     refreshStatus();
@@ -200,24 +213,36 @@ export default function App() {
           draft = created.draft;
           setDrafts([draft]);
         }
+        const loadedHtml = draft.content || '<p></p>';
         setDraftId(draft.id);
         setDraftTitle(draft.title);
-        setInitialHtml(draft.content || '<p></p>');
+        setInitialHtml(loadedHtml);
+        // `latestHtml` starts as the placeholder draft. Saving anything before the
+        // first edit reads it, so it must hold the loaded manuscript from here on.
+        latestHtml.current = loadedHtml;
+        // The editor takes `content` only at mount, so remount once the real
+        // manuscript is known. Without this the first screen shows a placeholder
+        // whenever the lazily-loaded editor chunk wins the race against the fetch.
+        setEditorKey((key) => key + 1);
+        saver.openDraft({ draftId: draft.id, html: loadedHtml, title: draft.title });
         refreshProjectLibrary(draft.id);
         refreshCards(draft.id);
         refreshConflicts(draft.id);
         refreshProjects();
       })
       .catch((error) => setNotice(String(error)));
-  }, [refreshStatus, refreshLibraries, refreshProjects, refreshProjectLibrary, refreshCards, refreshConflicts]);
+  }, [refreshStatus, refreshLibraries, refreshProjects, refreshProjectLibrary, refreshCards, refreshConflicts, saver]);
 
   /** Switch the editor to a manuscript created by batch import without leaking a pending autosave. */
   const openImportedDraft = (draft: Draft) => {
-    if (saveTimer.current) {
-      window.clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
     const html = draft.content || '<p></p>';
+    // Switching drafts used to clear the debounce timer without writing, so a
+    // pending keystroke or a rename on the previous draft vanished.
+    const orphan = saver.openDraft({ draftId: draft.id, html, title: draft.title });
+    if (orphan) {
+      put(`/api/drafts/${orphan.draftId}`, { content: orphan.html, title: orphan.title })
+        .catch((error) => setNotice(`上一份稿件的最后修改未保存：${error}`));
+    }
     setDraftId(draft.id);
     setDrafts((current) => current.some((item) => item.id === draft.id) ? current : [...current, draft]);
     setDraftTitle(draft.title);
@@ -253,16 +278,7 @@ export default function App() {
     latestHtml.current = html;
     // Editing invalidates cached per-paragraph verdicts; re-run full verification.
     setVerifyMarks((current) => (current.length ? [] : current));
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    if (draftId) pendingSave.current = { draftId, html, title: draftTitle };
-    saveTimer.current = window.setTimeout(() => {
-      const pending = pendingSave.current;
-      if (!pending) return;
-      pendingSave.current = null;
-      put(`/api/drafts/${pending.draftId}`, { content: pending.html, title: pending.title })
-        .then(() => setSavedAt(new Date()))
-        .catch((error) => setNotice(`保存失败：${error}`));
-    }, 800);
+    if (draftId) saver.edit({ draftId, html, title: draftTitle });
   };
 
   /** Abort whatever is still running and hand back a fresh signal. */
@@ -479,13 +495,7 @@ export default function App() {
     : [], [tiered]);
 
   const flushDraft = () => {
-    if (!saveTimer.current) return;
-    window.clearTimeout(saveTimer.current);
-    saveTimer.current = null;
-    if (draftId) {
-      put(`/api/drafts/${draftId}`, { content: latestHtml.current, title: draftTitle })
-        .catch((error) => setNotice(`保存失败：${error}`));
-    }
+    void saver.flushNow();
   };
 
   const switchPage = (next: 'writer' | 'library' | 'projects') => {
@@ -674,15 +684,13 @@ export default function App() {
   };
 
   const adoptCardSuggestion = (card: EvidenceCardView) => {
-    if (!card.suggestion || !card.suggestionTarget) {
-      setNotice('该卡片没有可采纳的修改建议');
+    const plan = planAdoption(card, htmlToPlainText(latestHtml.current));
+    if (plan.kind === 'none') {
+      setNotice(plan.reason);
       return;
     }
-    // A claim typed into "核验选中句" may not exist verbatim in the draft. In that case
-    // replacing would silently fail; offer the suggestion as an inserted paragraph instead.
-    const plainDraft = latestHtml.current.replace(/<[^>]+>/g, '').replace(/&[a-z]+;/gi, ' ');
-    if (!plainDraft.includes(card.suggestionTarget)) {
-      setInsertion({ html: `<p>${escapeHtml(card.suggestion)}</p>`, mode: 'insert', token: Date.now() });
+    if (plan.kind === 'insert') {
+      setInsertion({ html: plan.html, mode: 'insert', token: Date.now() });
       post(`/api/cards/${card.id}/suggestion`, { status: 'accepted' })
         .then(() => setCards((current) => current.map((item) => item.id === card.id
           ? { ...item, suggestionStatus: 'accepted' } : item)))
@@ -694,10 +702,15 @@ export default function App() {
     }
     setCardAdoption({
       cardId: card.id,
-      target: card.suggestionTarget,
-      replacement: card.suggestion,
+      target: plan.target,
+      replacement: plan.replacement,
       token: Date.now(),
     });
+    // The editor replaces the *first* occurrence, so flag a target that repeats
+    // instead of quietly rewriting the wrong paragraph.
+    if (plan.occurrences > 1) {
+      setNotice(`该论断在正文中出现 ${plan.occurrences} 次，将替换第一处，请核对替换位置`);
+    }
   };
 
   /** Called by the editor once the exact manuscript substring has been replaced. */
@@ -1050,7 +1063,23 @@ export default function App() {
           <div className="draft-head">
             <div>
               <span className="eyebrow">YOUR DRAFT</span>
-              <input className="draft-title" value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} />
+              <input
+                className="draft-title"
+                value={draftTitle}
+                onChange={(e) => {
+                  const title = e.target.value;
+                  setDraftTitle(title);
+                  // Renaming used to persist only as a side effect of a later
+                  // keystroke in the body; on its own it was never written.
+                  // The body comes from the saver's baseline, which is seeded by
+                  // `openDraft`, so a rename right after opening cannot write a
+                  // stale or empty body over the real manuscript.
+                  const current = saver.state.latest;
+                  if (draftId && current?.draftId === draftId) {
+                    saver.edit({ draftId, html: current.html, title });
+                  }
+                }}
+              />
             </div>
             <div className="draft-meta">
               {savedAt ? `已保存 ${savedAt.toLocaleTimeString()}` : '等待编辑'} · 草稿 #{draftId ?? '—'}
