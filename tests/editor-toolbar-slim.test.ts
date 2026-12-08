@@ -64,4 +64,33 @@ describe('editor toolbar keeps only non-redundant actions', () => {
     expect(app).not.toContain('useState<Suggestion | null>');
     expect(app).not.toContain('onAutocomplete={autocomplete}');
   });
+
+  it('does not render the redundant 召回 / 提问 / 引用 toolbar buttons', () => {
+    // 召回/提问 are reachable from the bubble menu (召回 / 问AI) and TopBar;
+    // 引用 is handled by typing @ in the editor. No dedicated toolbar buttons.
+    expect(editor).not.toContain('label="召回"');
+    expect(editor).not.toContain('label="提问"');
+    expect(editor).not.toContain('label="引用"');
+    expect(editor).not.toContain('onReferences');
+    expect(editor).not.toContain('或点工具栏「引用」解析');
+  });
+
+  it('keeps 召回 / 问AI in the bubble menu and 清除高亮 for recall highlights', () => {
+    expect(editor).toContain('onRecall(selection())');
+    expect(editor).toContain('onAsk(selection())');
+    expect(editor).toContain('问AI');
+    expect(editor).toContain('label="清除高亮"');
+  });
+
+  it('has no orphaned ReferencesPanel / loadReferences / insertReference code', () => {
+    const app = readFileSync(join(root, 'web/src/App.tsx'), 'utf8');
+    const panels = readFileSync(join(root, 'web/src/panels.tsx'), 'utf8');
+    expect(app).not.toContain('ReferencesPanel');
+    expect(app).not.toContain('referencesOpen');
+    expect(app).not.toContain('const loadReferences =');
+    expect(app).not.toContain('const insertReference =');
+    expect(app).not.toContain('onReferences={loadReferences}');
+    expect(panels).not.toContain('export function ReferencesPanel');
+    expect(panels).not.toContain('BibliographyEntry');
+  });
 });

@@ -42,7 +42,6 @@ interface EditorProps {
   onGenerate: (text: string) => void;
   onRecall: (text: string) => void;
   onAsk: (text: string, question?: string) => void;
-  onReferences: (text: string) => void;
   onMentionOpen: (text: string) => void;
   onMentionInsert: (entry: BibliographyEntry, range: EditorRange) => void;
   references: BibliographyEntry[];
@@ -96,7 +95,7 @@ function ToolButton({
 
 export function Editor({
   content, onChange, onCitationClick, onVerifySelection, onVerifyFull, onGenerate,
-  onRecall, onAsk, onReferences, onMentionOpen, onMentionInsert, references,
+  onRecall, onAsk, onMentionOpen, onMentionInsert, references,
   onContinue, insertion, onInserted, busy, jumpTo,
   verifyMarks, highlightKeywords, onVerifyGutterClick, onClearHighlights,
   cardAdoption, onCardAdopted, draftId, tiers, onCowriteApplied,
@@ -720,13 +719,12 @@ export function Editor({
               <ToolButton label="删表" title="删除整个表格" onClick={run(() => editor.chain().focus().deleteTable().run())} />
             </>
           )}
-          <span className="tool-sep" />
-          <ToolButton label="召回" title="根据正文上下文召回证据片段" flow onClick={() => onRecall(editor.getText())} disabled={busy} />
           {highlightKeywords.length > 0 && (
-            <ToolButton label="清除高亮" title="清除正文召回关键词高亮" onClick={onClearHighlights} />
+            <>
+              <span className="tool-sep" />
+              <ToolButton label="清除高亮" title="清除正文召回关键词高亮" onClick={onClearHighlights} />
+            </>
           )}
-          <ToolButton label="提问" title="带证据上下文提问" flow onClick={() => onAsk('')} disabled={busy} />
-          <ToolButton label="引用" title="解析参考文献并插入引用" flow onClick={() => onReferences(editor.getText())} disabled={busy} />
           <span className="tool-sep" />
           <ToolButton label={revisionOn ? '● 修订中' : '○ 修订'} title="开启后记录所有增删改，可逐条接受或拒绝" active={revisionOn} onClick={toggleRevisionMode} />
           <ToolButton label={`修订 ${revisions.length}`} title="查看修订列表" active={revisionsOpen} onClick={() => { setRevisionsOpen(!revisionsOpen); refreshRevisions(); }} />
@@ -754,7 +752,7 @@ export function Editor({
             <span className="hint">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
           </div>
           {mentionEntries.length === 0 && (
-            <p className="muted">无匹配文献。先在正文写入「参考文献」段落，或点工具栏「引用」解析。</p>
+            <p className="muted">无匹配文献。先在正文写入「参考文献」段落，再输入 @ 查找。</p>
           )}
           {mentionEntries.map((entry, index) => (
             <button

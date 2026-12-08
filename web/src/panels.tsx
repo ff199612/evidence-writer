@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, post, put } from './api';
 import type {
-  AskMessage, BatchResult, BibliographyEntry, CacheStats, ConflictAction, ConflictDecision,
+  AskMessage, BatchResult, CacheStats, ConflictAction, ConflictDecision,
   ConflictGroup, EvidenceCardView, EvidenceTier, LibraryView, McpSourceView, SearchHit,
   Status, TieredResult, TierKey, UsageData, Verdict, WebSearchConfigView,
 } from './api';
@@ -851,33 +851,6 @@ export function AskPanel({ messages, busy, contextCount, selectionText, onAsk, o
             disabled={busy || !question.trim()}
             onClick={() => { onAsk(question.trim()); setQuestion(''); }}
           >提问</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function ReferencesPanel({ entries, onInsert, onClose }: {
-  entries: BibliographyEntry[];
-  onInsert: (entry: BibliographyEntry) => void;
-  onClose: () => void;
-}) {
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal references-modal" onClick={(event) => event.stopPropagation()}>
-        <div className="modal-head">
-          <div><span className="eyebrow">REFERENCES</span><h3>参考文献 · {entries.length} 条</h3></div>
-          <button type="button" className="action-btn small" onClick={onClose}>关闭</button>
-        </div>
-        <div className="reference-list">
-          {entries.length === 0 && <p className="muted">未在稿件中找到 References / Bibliography / 参考文献 段落。</p>}
-          {entries.map((entry) => (
-            <article key={`${entry.key}-${entry.label}`} className="reference-card">
-              <div className="reference-meta"><span className="pill">[{entry.label}]</span>{entry.year && <span className="pill">{entry.year}</span>}</div>
-              <p>{entry.raw}</p>
-              <button type="button" className="text-link" onClick={() => onInsert(entry)}>在光标处插入 [{entry.label}]</button>
-            </article>
-          ))}
         </div>
       </div>
     </div>

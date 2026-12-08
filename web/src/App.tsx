@@ -9,7 +9,7 @@ import {
 } from './api';
 import {
   AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel,
-  ParagraphInspectPanel, ReferencesPanel, SagPreview,
+  ParagraphInspectPanel, SagPreview,
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
 import { NoticeBar, TopBar } from './TopBar';
@@ -85,7 +85,6 @@ export default function App() {
   const [askOpen, setAskOpen] = useState(false);
   const [askMessages, setAskMessages] = useState<AskMessage[]>([]);
   const [askSelection, setAskSelection] = useState('');
-  const [referencesOpen, setReferencesOpen] = useState(false);
   const [references, setReferences] = useState<BibliographyEntry[]>([]);
   const [usage, setUsage] = useState<UsageData | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -837,24 +836,6 @@ export default function App() {
     if (result.warning) setNotice(result.warning);
   }, [draftId, refreshConflicts, refreshUsage]);
 
-  const loadReferences = async (text: string) => {
-    setBusy(true);
-    try {
-      const result = await post<{ entries: BibliographyEntry[] }>('/api/references', { text });
-      setReferences(result.entries ?? []);
-      setReferencesOpen(true);
-    } catch (error) {
-      setNotice(String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const insertReference = (entry: BibliographyEntry) => {
-    setInsertion({ html: `[${entry.label}]`, mode: 'insert', token: Date.now() });
-    setNotice(`已在光标处插入 [${entry.label}]`);
-  };
-
   /** Lazy bibliography load when the writer types @; throttled so typing stays responsive. */
   const loadReferencesForMention = (text: string) => {
     if (Date.now() - lastMentionLoad.current < 1500) return;
@@ -1148,7 +1129,6 @@ export default function App() {
                 setAskMessages([]);
                 setAskOpen(true);
               }}
-              onReferences={loadReferences}
               onMentionOpen={loadReferencesForMention}
               onMentionInsert={insertMentionReference}
               references={references}
@@ -1362,7 +1342,6 @@ export default function App() {
           onClose={() => setAskOpen(false)}
         />
       )}
-      {referencesOpen && <ReferencesPanel entries={references} onInsert={insertReference} onClose={() => setReferencesOpen(false)} />}
       {importOpen && (
         <Suspense fallback={<div className="modal-backdrop"><div className="modal">正在载入导入面板…</div></div>}>
           <ImportPanel
