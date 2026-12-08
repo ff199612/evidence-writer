@@ -102,12 +102,25 @@ export default function App() {
   const [importLockedLibrary, setImportLockedLibrary] = useState<number | null>(null);
   const [importMode, setImportMode] = useState<'draft' | 'evidence'>('draft');
   const [activeTiers, setActiveTiers] = useState<EvidenceTier[]>(() => {
+    // v2 adds the MCP tier. The v1 whitelist hard-coded ['project','general','web'],
+    // so nobody who saved tiers before this fix could ever query SAG from the UI —
+    // the verify request silently omitted 'mcp' even though the backend supported it.
+    // Migrate the v1 choice by adding mcp once, then honour whatever the user picks.
+    const allowed = ['project', 'general', 'mcp', 'web'];
+    const defaults: EvidenceTier[] = ['project', 'general', 'mcp'];
     try {
-      const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers') ?? 'null') as EvidenceTier[] | null;
-      const allowed = ['project', 'general', 'web'];
-      const filtered = (saved ?? []).filter((tier) => allowed.includes(tier));
-      return filtered.length ? filtered as EvidenceTier[] : ['project', 'general'];
-    } catch { return ['project', 'general']; }
+      const current = localStorage.getItem('evidence-writer:tiers:v2');
+      if (current !== null) {
+        const parsed = JSON.parse(current) as EvidenceTier[];
+        const filtered = (parsed ?? []).filter((tier) => allowed.includes(tier));
+        return filtered.length ? filtered : defaults;
+      }
+      const legacy = JSON.parse(localStorage.getItem('evidence-writer:tiers') ?? 'null') as EvidenceTier[] | null;
+      const migrated = (legacy ?? []).filter((tier) => allowed.includes(tier));
+      if (!migrated.includes('mcp')) migrated.push('mcp');
+      localStorage.setItem('evidence-writer:tiers:v2', JSON.stringify(migrated));
+      return migrated.length ? migrated : defaults;
+    } catch { return defaults; }
   });
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const lastMentionLoad = useRef(0);
@@ -375,7 +388,7 @@ export default function App() {
       const next = current.includes(tier)
         ? (current.length === 1 ? current : current.filter((item) => item !== tier))
         : [...current, tier];
-      localStorage.setItem('evidence-writer:tiers', JSON.stringify(next));
+      localStorage.setItem('evidence-writer:tiers:v2', JSON.stringify(next));
       return next;
     });
     setNotice('比对维度已更新，请重新检索或召回');

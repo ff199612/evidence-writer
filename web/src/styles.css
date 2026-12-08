@@ -636,6 +636,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 }
 .tier-chip.active.tier-project { border-color: var(--green); color: var(--green); background: var(--green-soft); }
 .tier-chip.active.tier-general { border-color: var(--purple); color: var(--purple); background: var(--purple-soft); }
+.tier-chip.active.tier-mcp { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
 .tier-chip.active.tier-sag { border-color: var(--purple); color: var(--purple); background: var(--purple-soft); }
 .tier-chip.active.tier-web { border-color: #2a6386; color: #2a6386; background: #e7f0f7; }
 .tier-chip.reference-only { border-style: dashed; color: var(--amber); cursor: default; }

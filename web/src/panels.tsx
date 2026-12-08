@@ -164,7 +164,7 @@ export function LibraryPanel({
       <div className="search-block">
         <span className="eyebrow">RECALL PASSAGES</span>
         <div className="tier-chips" aria-label="参与比对的证据维度">
-          {(['project', 'general', 'web'] as EvidenceTier[]).map((tier) => (
+          {(['project', 'general', 'mcp', 'web'] as EvidenceTier[]).map((tier) => (
             <button
               key={tier}
               type="button"
@@ -173,10 +173,9 @@ export function LibraryPanel({
               title={tierMeta.find((item) => item.key === tier)?.hint}
               onClick={() => onToggleTier(tier)}
             >
-              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : '联网'}
+              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : tier === 'mcp' ? 'MCP 参考' : '联网'}
             </button>
           ))}
-          <span className="tier-chip reference-only" title="外部 MCP 实时检索（含本机知识库），仅作比对参考">MCP 仅参考</span>
         </div>
         <div className="search-row">
           <input

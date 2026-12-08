@@ -66,7 +66,7 @@ export interface McpSourceHealth {
 export type TierKey = 'project' | 'general' | 'mcp' | 'sag' | 'web';
 
 /** Tiers the user can toggle for recall/verification. MCP and web are external, lower confidence. */
-export type EvidenceTier = 'project' | 'general' | 'sag' | 'web';
+export type EvidenceTier = 'project' | 'general' | 'mcp' | 'sag' | 'web';
 
 export interface WebSearchConfigView {
   enabled: boolean;
