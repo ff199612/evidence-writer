@@ -2010,6 +2010,7 @@ export const tools: ToolDefinition[] = [
           // show that a complex claim was checked under multiple wordings.
           rewritten: searchTrace.rewritten ?? [],
           semanticHits: searchTrace.semanticHits ?? 0,
+          reranked: searchTrace.reranked === true,
         },
       };
       saveVerificationCache(ctx, cacheKey, 'verify_claim', value);

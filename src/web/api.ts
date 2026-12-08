@@ -867,8 +867,11 @@ export function createWebApp(
       res.status(400).json({ ok: false, error: '请先启用语义检索' });
       return;
     }
-    const { embeddingModelKey, passageEmbedText, embedTexts } = await import('../embedding.js');
-    const key = embeddingModelKey(config);
+    const { resolveEmbeddingRuntime, passageEmbedText, embedTexts } = await import('../embedding.js');
+    // Build with the same runtime retrieval will use, so a degraded service does
+    // not leave the index keyed to a model that is no longer serving queries.
+    const runtime = await resolveEmbeddingRuntime(config);
+    const key = runtime.key;
     try {
       const rows = store.db.prepare(`
         SELECT p.id, d.title, p.heading, p.text FROM passages p
@@ -885,6 +888,7 @@ export function createWebApp(
           chunk.map((row) => passageEmbedText(row.title, row.heading, row.text)),
           config,
           'passage',
+          runtime,
         );
         for (let j = 0; j < chunk.length; j += 1) {
           if (vectors[j]) { store.writeEmbedding(chunk[j].id, key, vectors[j]!); done += 1; }

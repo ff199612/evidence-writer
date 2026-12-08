@@ -7,7 +7,7 @@ import { findTool } from '../src/tools/registry.js';
 import type { ToolContext as Ctx } from '../src/tools/registry.js';
 import type { AppConfig } from '../src/config.js';
 import { reciprocalRankFusion, rrfScores, RRF_K } from '../src/fusion.js';
-import { passageEmbedText, queryPrefixFor, embeddingModelKey } from '../src/embedding.js';
+import { passageEmbedText, queryPrefixFor, embeddingModelKey, resolveEmbeddingRuntime } from '../src/embedding.js';
 import { startMockModel, completion } from './mock-model.js';
 
 let mock: Awaited<ReturnType<typeof startMockModel>> | null = null;
@@ -219,5 +219,23 @@ describe('library scoping', () => {
     const rows = ctx.store.searchPassages('钟会 太学 嵇康', 20, { libraryIds: [generalLib.id] });
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((row) => row.library_id === generalLib.id)).toBe(true);
+  });
+});
+
+describe('vector service degradation', () => {
+  it('falls back to the in-process model and its own vector key when the service is unreachable', async () => {
+    const config = setup();
+    config.semantic = {
+      enabled: true,
+      model: 'Xenova/bge-small-zh-v1.5',
+      provider: 'remote',
+      baseUrl: 'http://127.0.0.1:9',
+      remoteModel: 'bge-m3',
+    };
+    const runtime = await resolveEmbeddingRuntime(config);
+    expect(runtime.provider).toBe('local');
+    expect(runtime.key).toContain('local:Xenova/bge-small-zh-v1.5');
+    // A remote index must never be scored with local vectors.
+    expect(runtime.key).not.toBe(embeddingModelKey(config));
   });
 });

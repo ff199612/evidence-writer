@@ -67,7 +67,42 @@ export function semanticProvider(config: AppConfig): { provider: 'local' | 'remo
  */
 export function embeddingModelKey(config: AppConfig): string {
   const { provider, name } = semanticProvider(config);
+  return keyFor(provider, name);
+}
+
+function keyFor(provider: 'local' | 'remote', name: string): string {
   return `${provider}:${name}#${EMBED_TEXT_VERSION}`;
+}
+
+export interface EmbeddingRuntime {
+  provider: 'local' | 'remote';
+  name: string;
+  key: string;
+}
+
+/** Remote outages are remembered briefly so we do not re-probe on every query. */
+let remoteDownUntil = 0;
+const REMOTE_PROBE_TTL_MS = 30_000;
+
+/**
+ * Which provider will actually serve this call. A configured remote service that
+ * is down degrades to the in-process model — and crucially the vector key degrades
+ * with it, because a 512-dim local vector must never be compared against a
+ * 1024-dim remote index.
+ */
+export async function resolveEmbeddingRuntime(config: AppConfig): Promise<EmbeddingRuntime> {
+  const { provider, name } = semanticProvider(config);
+  const localName = config.semantic?.model?.trim() || DEFAULT_EMBED_MODEL;
+  const local: EmbeddingRuntime = { provider: 'local', name: localName, key: keyFor('local', localName) };
+  if (provider === 'local') return local;
+  if (Date.now() < remoteDownUntil) return local;
+  try {
+    await embedRemote(['语义检索连通性探测'], config);
+    return { provider: 'remote', name, key: keyFor('remote', name) };
+  } catch {
+    remoteDownUntil = Date.now() + REMOTE_PROBE_TTL_MS;
+    return local;
+  }
 }
 
 /** BGE v1.5 retrieval models want an instruction on the query side; m3 does not. */
@@ -191,19 +226,21 @@ async function embedRemote(texts: string[], config: AppConfig): Promise<number[]
 
 /**
  * Embed a batch. Remote first when configured, local otherwise; a dead service
- * degrades to the in-process model instead of losing semantic recall.
+ * degrades to the in-process model instead of losing semantic recall. Pass a
+ * resolved runtime so the caller and the vector store agree on which model ran.
  */
 export async function embedTexts(
   texts: string[],
   config: AppConfig,
   kind: 'query' | 'passage' = 'passage',
+  runtime?: EmbeddingRuntime,
 ): Promise<Array<number[] | undefined>> {
   if (texts.length === 0) return [];
-  const { provider, name } = semanticProvider(config);
-  const prefix = kind === 'query' ? queryPrefixFor(name) : '';
+  const active = runtime ?? await resolveEmbeddingRuntime(config);
+  const prefix = kind === 'query' ? queryPrefixFor(active.name) : '';
   const prepared = prefix ? texts.map((text) => `${prefix}${text}`) : texts;
 
-  if (provider === 'remote') {
+  if (active.provider === 'remote') {
     try {
       const out: Array<number[] | undefined> = [];
       for (let i = 0; i < prepared.length; i += REMOTE_BATCH) {
@@ -212,7 +249,8 @@ export async function embedTexts(
       }
       return out;
     } catch {
-      // Service unreachable: fall through to the in-process model.
+      // Service died mid-call: degrade for the next window and use the local model.
+      remoteDownUntil = Date.now() + REMOTE_PROBE_TTL_MS;
     }
   }
   return embedLocal(prepared, config);
@@ -281,7 +319,8 @@ export async function semanticSearch(
   config: AppConfig,
   options: SemanticSearchOptions,
 ): Promise<SemanticSearchResult> {
-  const key = embeddingModelKey(config);
+  const runtime = await resolveEmbeddingRuntime(config);
+  const key = runtime.key;
   const limit = Math.max(1, options.limit);
 
   // Gather candidate passage IDs from the requested libraries, with the document
@@ -311,6 +350,7 @@ export async function semanticSearch(
         chunk.map((row) => passageEmbedText(row.title, row.heading, row.text)),
         config,
         'passage',
+        runtime,
       );
       for (let j = 0; j < chunk.length; j += 1) {
         if (vectors[j]) store.writeEmbedding(chunk[j].id, key, vectors[j]!);
@@ -318,7 +358,7 @@ export async function semanticSearch(
     }
   }
 
-  const [queryVector] = await embedTexts([query], config, 'query');
+  const [queryVector] = await embedTexts([query], config, 'query', runtime);
   if (!queryVector) return { ids: [], scores: [], indexed: 0, total: candidates.length };
 
   const vectors = store.readEmbeddings(candidates.map((row) => row.id), key);
