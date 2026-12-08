@@ -1,0 +1,273 @@
+// Prompt assembly and result shaping: context budgeting, evidence blocks, usage and
+// quota accounting, and the system prompts for each model-backed tool.
+
+import type { Verdict, EvidenceCard } from '../db.js';
+import { type ChatResult } from '../model.js';
+import { buildCardSuggestion, type EvidencePointer, type ValidatedCitation } from '../evidence.js';
+import type { AppConfig } from '../config.js';
+import type { ToolContext } from './context.js';
+import { headingForCitation } from './chunking.js';
+import { classifyEpistemicStatus } from './verification.js';
+
+/**
+ * Model context window as a character budget.
+ *
+ * The block used to be unbounded: 12 pointers × 3500 characters ≈ 40k characters,
+ * which overflows an 8k/16k local model and comes back as a hard 400 that cannot be
+ * retried. Budget is derived from the configured model when it is recognisable, and
+ * allocated across passages so ranking (the order pointers arrive in) decides what
+ * survives rather than the accidental shape of the corpus.
+ */
+export function contextCharBudget(config: AppConfig): number {
+  const model = (config.model?.model ?? '').toLowerCase();
+  // 8k tokens ≈ 4k Chinese characters on the safe side; be conservative on purpose.
+  if (!model) return 24_000;
+  if (/128k|131k/.test(model)) return 120_000;
+  if (/64k/.test(model)) return 60_000;
+  if (/32k/.test(model)) return 28_000;
+  if (/16k/.test(model)) return 12_000;
+  if (/8k|7b|8b|qwen2|qwen3/.test(model) && !/32b|72b/.test(model)) return 12_000;
+  return 24_000;
+}
+
+export function evidenceBlock(pointers: EvidencePointer[], config?: AppConfig): string {
+  const budget = config ? contextCharBudget(config) : 24_000;
+  // Reserve room for the prompt scaffolding around the block.
+  const available = Math.max(2000, budget - 3000);
+  const perPassage = pointers.length > 0
+    ? Math.max(600, Math.min(3500, Math.floor(available / pointers.length)))
+    : 3500;
+  return pointers.map((p, i) => {
+    const page = p.page > 1 ? `, page ${p.page}` : '';
+    const truncated = p.text.length > perPassage ? `${p.text.slice(0, perPassage)}…[truncated]` : p.text;
+    const selfNote = p.selfReference
+      ? '\ntier: self-referential (imported source of this draft) — restates the manuscript, cannot independently support it'
+      : '';
+    const tierNote = p.sourceKind === 'web'
+      ? `\ntier: web (lowest priority, live internet excerpt, fetched ${p.fetchedAt ?? 'unknown'} — must be qualified and verified manually)`
+      : p.sourceKind === 'mcp'
+        ? '\ntier: mcp (external knowledge base, comparison only — must be qualified and verified manually)'
+        : `\ntier: ${p.sourceKind === 'sag' ? 'sag wiki' : 'local library'}`;
+    return `--- passage ${i + 1} ---\npassageId: ${p.passageId}\nsource: ${p.path}${page}${tierNote}${selfNote}\noffset: ${p.offsetStart}-${p.offsetEnd}\nheading: ${p.heading || '(none)'}\ntext:\n${truncated}`;
+  }).join('\n\n');
+}
+
+export function emptyDistribution(): Record<Verdict, number> {
+  return { support: 0, contradict: 0, qualify: 0, unclear: 0 };
+}
+
+export function preview(text: string, max = 160): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+export function modelMeta(result: ChatResult): Record<string, unknown> {
+  return {
+    model: result.model,
+    usage: result.usage,
+    jsonModeFallback: result.jsonModeFallback,
+  };
+}
+
+export function monthStartUtc(): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+    .toISOString().slice(0, 19).replace('T', ' ');
+}
+
+export function assertQuota(ctx: ToolContext, tool: string): void {
+  const quota = ctx.config.usage?.monthlyTokenQuota ?? 0;
+  if (!quota || quota <= 0) return;
+  const used = ctx.store.usageSummary(monthStartUtc()).totalTokens;
+  if (used >= quota) {
+    throw new Error(`${tool}：本月本地 AI 额度已用尽（${used}/${quota} tokens）。可更换模型端点、调高 EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA，或改用检索/核验等离线功能。`);
+  }
+}
+
+export function recordModelUsage(ctx: ToolContext, tool: string, result: ChatResult, draftId?: number): void {
+  try {
+    ctx.store.recordUsage({
+      tool,
+      model: result.model,
+      promptTokens: result.usage?.promptTokens,
+      completionTokens: result.usage?.completionTokens,
+      totalTokens: result.usage?.totalTokens,
+      draftId,
+    });
+  } catch {
+    // Usage accounting must never break a writing operation.
+  }
+}
+
+export function cardsFromCitations(
+  citations: ValidatedCitation[],
+  ctx: ToolContext,
+  options: {
+    claim: string;
+    verdict: 'support' | 'qualify';
+    draftId?: number;
+    confidence?: number;
+    modelSuggestion?: unknown;
+    conditions?: string;
+    rejected?: Array<{ reason: string }>;
+  }
+): Array<Record<string, unknown>> {
+  return citations.map((citation) => {
+    const suggestion = buildCardSuggestion({
+      claim: options.claim,
+      verdict: options.verdict,
+      quote: citation.quote,
+      modelSuggestion: options.modelSuggestion,
+    });
+    const card = ctx.store.addEvidenceCard({
+      draft_id: options.draftId ?? null,
+      claim: options.claim.slice(0, 500),
+      verdict: options.verdict,
+      source_document_id: citation.pointer.documentId >= 0 ? citation.pointer.documentId : null,
+      source_path: citation.pointer.path,
+      source_file_hash: citation.pointer.fileHash,
+      offset_start: citation.pointer.offsetStart,
+      offset_end: citation.pointer.offsetEnd,
+      page: citation.pointer.page,
+      quote: citation.quote,
+      confidence: options.confidence ?? (citation.quoteExact ? 1 : 0.6),
+      source_kind: citation.pointer.sourceKind,
+      self_reference: citation.pointer.selfReference,
+      source_heading: headingForCitation(citation.pointer, citation.quote),
+      epistemic_status: classifyEpistemicStatus(
+        options.verdict, [citation], options.rejected ?? []
+      ),
+      conditions: options.conditions ?? '',
+      line_start: citation.pointer.lineStart,
+      line_end: citation.pointer.lineEnd,
+      suggestion: suggestion.text,
+      suggestion_source: suggestion.source,
+      suggestion_target: suggestion.target,
+    });
+    return { ...publicCard(card, citation.quoteExact), passageId: citation.pointer.passageId };
+  });
+}
+
+export function publicCard(card: EvidenceCard, quoteExact: boolean): Record<string, unknown> {
+  return {
+    id: card.id,
+    draftId: card.draft_id,
+    documentId: card.source_document_id,
+    claim: card.claim,
+    verdict: card.verdict,
+    path: card.source_path,
+    fileHash: card.source_file_hash,
+    offsetStart: card.offset_start,
+    offsetEnd: card.offset_end,
+    page: card.page,
+    sourceKind: card.source_kind,
+    selfReference: Boolean(card.self_reference),
+    citationInvalid: Boolean(card.citation_invalid),
+    sourceHeading: card.source_heading,
+    epistemicStatus: card.epistemic_status,
+    conditions: card.conditions,
+    tier: card.source_kind === 'web' ? 'web'
+      : card.source_kind === 'mcp' ? 'mcp'
+        : card.source_kind === 'sag' ? 'sag' : undefined,
+    ...(card.source_kind === 'web' && /^https?:\/\//i.test(card.source_path)
+      ? { url: card.source_path } : {}),
+    lineStart: card.line_start,
+    lineEnd: card.line_end,
+    quote: card.quote,
+    quoteExact,
+    confidence: card.confidence,
+    reviewStatus: card.review_status,
+    decisionId: card.decision_id,
+    suggestion: card.suggestion,
+    suggestionSource: card.suggestion_source,
+    suggestionTarget: card.suggestion_target,
+    suggestionStatus: card.suggestion_status,
+  };
+}
+
+export const VERIFY_SYSTEM = `You are a strict evidence verifier. Judge the claim ONLY against the numbered evidence passages supplied by the user.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"verdict":"support|contradict|qualify|unclear","reason":"short explanation in Chinese","confidence":0.0,"suggestion":"one short Chinese rewrite of the claim (<=120 chars)","conditions":"applicability boundary and/or evidence still needed (<=120 chars, empty if none)","evidence":[{"passageId":123,"quote":"verbatim excerpt from that passage"}]}
+Rules:
+- suggestion must be a concrete but cautious rewrite grounded ONLY in the supplied passages; no new facts, numbers, URLs or citation markers. It is a draft for human review, not a verified claim.
+- conditions must state when the claim does NOT hold or what extra evidence is still required; never invent facts.
+- If the claim is fully supported, the suggestion may say to keep the wording and add the source pointer.
+- passageId MUST be one of the IDs listed in the evidence block. Never invent or guess an ID.
+- quote MUST be copied verbatim from that passage. Do not paraphrase.
+- support = the passage directly confirms the WHOLE claim; contradict = the passage states the opposite;
+  qualify = the passage confirms only PART of the claim or adds an important limitation; unclear = no passage addresses the claim at all.
+- IMPORTANT for long multi-clause claims: if a passage verbatim corroborates even ONE clause
+  (a named person, place, event or relationship), that is partial corroboration. Return verdict
+  "qualify", include that passage's verbatim quote in evidence, and use "conditions" to spell out
+  exactly which clauses are NOT yet supported. Do NOT call this "unclear" — an empty evidence array
+  is only correct when no supplied passage touches any part of the claim.
+- For passages that restate the claim's own source, name the gap in "conditions" (e.g. 该细节为文学
+  创作/未见于可查史料，需独立史料核实) so the author sees why it is not treated as confirmed.
+- Prefer local library passages. For passages marked tier "mcp" or "web", never claim certainty:
+  choose "qualify" and say the excerpt needs independent verification; cite the URL/path as shown.
+- Do not use outside knowledge. Output in Chinese for reason.`;
+
+/**
+ * Co-writing prompt. The model is a proposer, never an authority: the server re-verifies every
+ * citation, and unverified prose is recorded as a working hypothesis with visible provenance.
+ */
+
+/**
+ * Co-writing prompt. The model is a proposer, never an authority: the server re-verifies every
+ * citation, and unverified prose is recorded as a working hypothesis with visible provenance.
+ */
+export const COWRITE_SYSTEM = `You are an inline co-writer embedded in the author's manuscript. The author gives a natural-language instruction and may select text; you rewrite ONLY that text or append at the document end.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"text":"replacement text in Chinese","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"conditions":"applicability boundary or evidence still needed (<=120 chars, empty if none)","note":"very short explanation of what you changed"}
+Rules:
+- CONTEXT BEFORE and CONTEXT AFTER are READ-ONLY. Never restate them, never claim to have edited them, and never change anything outside the target region.
+- Rewrite ONLY the SELECTED TEXT (or append at the end when the selection is empty). Do not add headings, summaries or commentary the author did not ask for.
+- passageId and quote MUST come from the supplied evidence passages. Never invent either. quote must be copied verbatim.
+- Do NOT put citation markers in the text; the server handles traceability.
+- If the instruction is purely stylistic (typo, tone, compression, formatting), an empty evidence array is acceptable — but then set conditions to indicate the change is editorial, not factual.
+- If you introduce a factual claim not present in the supplied passages, return an empty evidence array and say so in conditions. Never invent facts, numbers, dates or URLs.
+- Preserve the author's voice and technical terms. Output in Chinese.`;
+
+export const DRAFT_SYSTEM = `You are an academic writer. Write a coherent Chinese draft using ONLY the numbered evidence passages supplied by the user.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"paragraphs":[{"text":"paragraph text","evidence":[{"passageId":123,"quote":"verbatim excerpt"}]}],"notes":"optional note"}
+Rules:
+- Each paragraph MUST cite at least one passageId from the evidence block. Uncited paragraphs are rejected.
+- passageId and quote MUST come from the supplied passages. Never invent either.
+- Do NOT put citation markers inside text; the server inserts them automatically.
+- Do not make factual claims that the supplied passages do not support.
+- Keep the writing style required by the user's instruction. Output text in Chinese.`;
+
+export const ASK_SYSTEM = `You are a research assistant answering questions about a manuscript. Use ONLY the numbered evidence passages supplied by the user.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"answer":"Chinese answer","evidence":[{"passageId":123,"quote":"verbatim excerpt"}]}
+Rules:
+- passageId and quote MUST come from the supplied passages; never invent either.
+- If the passages do not answer the question, say so plainly and return an empty evidence array.
+- Keep the answer concise and directly useful for academic writing.`;
+
+export const POLISH_SYSTEM = `You are an academic writing editor. Polish the supplied paragraph WITHOUT changing its factual commitments beyond the supplied evidence.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"polished":"polished paragraph","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"note":"short note"}
+Rules:
+- Improve clarity, discourse function and claim calibration, not merely wording.
+- passageId and quote MUST come from the supplied passages; never invent either.
+- Do NOT add citation markers to the polished text; the server inserts them.
+- Preserve the paragraph's language and technical terms. Output in Chinese.`;
+
+export const AUTOCOMPLETE_SYSTEM = `You are an inline academic autocomplete engine. Suggest the NEXT SHORT CONTINUATION after the caret, grounded in the supplied evidence.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"suggestion":"one short sentence or clause","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"note":"optional"}
+Rules:
+- Do not repeat the prefix. Do not write a survey or a new paragraph.
+- passageId and quote MUST come from the supplied passages; never invent either.
+- Do NOT put citation markers in the suggestion text.
+- Output only the suggestion itself in Chinese, not explanations.`;
+
+export const CONTINUE_SYSTEM = `You are an academic co-writer. Continue the current paragraph with representative evidence and tight synthesis, matching its section and line of argument.
+Return STRICT JSON only, no markdown fences, with this shape:
+{"text":"new continuation text","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"note":"optional"}
+Rules:
+- Continue from the supplied context; do not repeat it and do not drift into a mini literature survey.
+- passageId and quote MUST come from the supplied passages; never invent either.
+- Do NOT put citation markers in the text; the server inserts them.
+- Output in Chinese and keep terminology consistent with the context.`;
