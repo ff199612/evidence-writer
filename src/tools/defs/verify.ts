@@ -193,6 +193,11 @@ export const verifyClaimTool: ToolDefinition = {
           rewritten: searchTrace.rewritten ?? [],
           semanticHits: searchTrace.semanticHits ?? 0,
           reranked: searchTrace.reranked === true,
+          // Whether the live external tier was consulted, and what each MCP source
+          // returned. Without this a "0 外部片段" result is indistinguishable from
+          // a misconfigured source, a query that failed, and a genuinely empty corpus.
+          externalGate: searchTrace.externalGate ?? null,
+          mcp: searchTrace.mcp ?? [],
         },
       };
       saveVerificationCache(ctx, cacheKey, 'verify_claim', value);

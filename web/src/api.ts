@@ -21,8 +21,41 @@ export interface McpSourceView {
   headers: Record<string, string>;
   toolName: string;
   defaultArgs?: Record<string, unknown>;
+  /** Folders/collections this source may search; empty = whole corpus. */
+  paths?: string[];
+  /** Fusion weight; 1 is neutral. */
+  weight?: number;
+  /** Query shapes sent per retrieval (1..3). */
+  maxQueries?: number;
+  /** Relevance floor; snippets scoring lower are dropped. */
+  minCoverage?: number;
+  /** Last capability probe read from the tool's own inputSchema. */
+  capabilities?: {
+    toolName?: string;
+    queryArg?: string;
+    limitArg?: string;
+    scopeArg?: string;
+    origin?: 'schema' | 'fallback';
+    probedAt?: string;
+  } | null;
   enabled: boolean;
   description: string;
+}
+
+/** Per-source call counts and latency, from the live process. */
+export interface McpSourceHealth {
+  sourceId: number;
+  name: string;
+  calls: number;
+  errors: number;
+  empty: number;
+  filtered: number;
+  hits: number;
+  lastMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  lastError: string;
+  lastAt: string;
 }
 
 export type TierKey = 'project' | 'general' | 'mcp' | 'sag' | 'web';

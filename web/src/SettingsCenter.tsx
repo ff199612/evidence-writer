@@ -23,7 +23,8 @@ interface SettingsCenterProps {
   onAdd: (body: Record<string, unknown>) => Promise<void>;
   onRemove: (id: number) => Promise<void>;
   onToggle: (id: number, enabled: boolean) => Promise<void>;
-  onTest: (body: Record<string, unknown>) => Promise<{ hits: SearchHit[] }>;
+  onTest: (body: Record<string, unknown>) => Promise<{ hits: SearchHit[]; plan?: { queries: string[]; labels: string[] } | null; capabilities?: Record<string, unknown> | null; ms?: number }>;
+  onPolicy: (id: number, patch: Record<string, unknown>) => Promise<void>;
   usage: UsageData | null;
   cacheStats: CacheStats | null;
   onRefreshUsage: () => void;
@@ -42,7 +43,7 @@ const TABS: Array<{ key: SettingsTab; label: string; hint: string; icon: string 
 
 export default function SettingsCenter({
   status, initialTab = 'model', onClose, onModelSave, onWebChanged, onTierOrderChanged, onSemanticChanged, onExportLayoutChanged,
-  mcpSources, onAdd, onRemove, onToggle, onTest,
+  mcpSources, onAdd, onRemove, onToggle, onTest, onPolicy,
   usage, cacheStats, onRefreshUsage, onClearCache,
 }: SettingsCenterProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -125,6 +126,7 @@ export default function SettingsCenter({
                   onRemove={onRemove}
                   onToggle={onToggle}
                   onTest={onTest}
+                  onPolicy={onPolicy}
                   onClose={onClose}
                 />
               </section>

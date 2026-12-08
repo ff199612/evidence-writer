@@ -12,6 +12,9 @@ import { reciprocalRankFusion, type RankedList } from '../fusion.js';
 import { rerankCandidates } from '../rerank.js';
 import { extractKeywords, expandKeywords, extractProperNouns, splitClaimClauses, bridgeTerms, type EvidencePointer } from '../evidence.js';
 import { queryMcpSource } from '../mcp-bridge.js';
+import { textFingerprint } from '../mcp/normalize.js';
+import { allocateQueryBudget } from '../mcp/plan.js';
+import { parseScopePaths } from '../mcp/scope.js';
 import { webConfig } from './context.js';
 import type { ToolContext } from './context.js';
 import type { EvidenceScopeInput, EvidenceTier } from './schema.js';
@@ -25,29 +28,124 @@ export function defaultTiers(input: EvidenceScopeInput): EvidenceTier[] {
   return ['project', 'general', 'mcp', 'sag'];
 }
 
-export async function collectLiveMcp(query: string, limit: number, ctx: ToolContext): Promise<number[]> {
-  const ids: number[] = [];
-  for (const source of ctx.store.listMcpSources(true)) {
-    try {
-      const hits = await queryMcpSource(source, query, Math.min(limit, 6));
-      for (const hit of hits) {
-        const text = hit.text.trim();
-        if (!text) continue;
-        const snippet = ctx.store.addExternalSnippet({
-          kind: 'mcp',
-          sourcePath: hit.path || `mcp://${source.name}`,
-          title: hit.title,
-          url: hit.url,
-          text,
-          fetchedAt: new Date().toISOString(),
-        });
-        if (snippet) ids.push(EXTERNAL_ID_BASE + snippet.id);
-      }
-    } catch {
-      // One failing MCP source must not break the whole verification.
+/** One source's ranked contribution plus the trace entry describing what it did. */
+export interface McpSourceOutcome {
+  name: string;
+  hits: number;
+  queries: string[];
+  /** Snippets dropped because an earlier source already returned the same text. */
+  duplicates?: number;
+  error?: string;
+}
+
+export interface McpChannel {
+  /** One ranked list per source, best first; feeds RRF alongside the local channels. */
+  lists: RankedList[];
+  /** External ids in overall source order, for callers that need them directly. */
+  ids: number[];
+  sources: McpSourceOutcome[];
+}
+
+function parsePaths(raw: string | undefined): string[] {
+  // Stored scopes may predate normalisation, so clean them on the way out too.
+  return raw ? parseScopePaths(raw) : [];
+}
+
+/**
+ * Collect the live MCP tier.
+ *
+ * Each source returns a *ranked list* rather than a bag of ids: the bridge scores
+ * every snippet (provider score when present, query-term coverage otherwise) and
+ * keeps the order, so the fusion stage can compare MCP hits against local ones
+ * instead of appending them behind a 12-pointer cap. Per-source weight comes from
+ * config; a source that returns nothing contributes no list at all.
+ */
+export async function collectLiveMcp(
+  query: string,
+  limit: number,
+  ctx: ToolContext,
+  options: { rewritten?: string[] } = {},
+): Promise<McpChannel> {
+  const sources = ctx.store.listMcpSources(true);
+  // Total fan-out is budgeted, not just per source: see allocateQueryBudget.
+  const budgets = allocateQueryBudget(
+    sources.map((source) => ({ weight: source.weight, maxQueries: source.max_queries })),
+  );
+  const settled = await Promise.allSettled(sources.map(async (source, sourceIndex) => {
+    const plans: string[] = [];
+    const hits = await queryMcpSource(source, query, Math.min(limit, 8), 4000, {
+      rewritten: options.rewritten,
+      scopePaths: parsePaths(source.paths),
+      maxQueries: budgets[sourceIndex] ?? 1,
+      ...(source.min_coverage !== undefined && source.min_coverage !== null
+        ? { minCoverage: source.min_coverage } : {}),
+      onProbed: (caps) => {
+        try {
+          ctx.store.setMcpCapabilities(source.id, JSON.stringify(caps));
+        } catch {
+          // Persisting the probe is an optimization; never fail a search over it.
+        }
+      },
+      onPlan: (plan) => plans.push(...plan.queries),
+    });
+    return { hits, plans };
+  }));
+
+  const channel: McpChannel = { lists: [], ids: [], sources: [] };
+  // Sources are consumed in configured order (which is also preference order), so
+  // when two servers index the same book the earlier one keeps the passage.
+  const claimed = new Map<string, string>();
+  settled.forEach((result, index) => {
+    if (result.status !== 'fulfilled') {
+      // One failing MCP source must not break the whole verification, but it must
+      // not vanish silently either: the trace keeps the reason.
+      channel.sources.push({
+        name: sources[index].name,
+        hits: 0,
+        queries: [],
+        error: (result.reason as Error).message.slice(0, 200),
+      });
+      return;
     }
-  }
-  return ids;
+    const ids: number[] = [];
+    let duplicates = 0;
+    for (const hit of result.value.hits) {
+      const text = hit.text.trim();
+      if (!text) continue;
+      // Same paragraph, different server: content fingerprint, not path.
+      const fingerprint = textFingerprint(text);
+      const owner = claimed.get(fingerprint);
+      if (owner) {
+        duplicates += 1;
+        continue;
+      }
+      claimed.set(fingerprint, sources[index].name);
+      const snippet = ctx.store.addExternalSnippet({
+        kind: 'mcp',
+        sourcePath: hit.path || `mcp://${sources[index].name}`,
+        title: hit.title,
+        url: hit.url,
+        heading: hit.heading,
+        lineStart: hit.lineStart,
+        lineEnd: hit.lineEnd,
+        text,
+        fetchedAt: new Date().toISOString(),
+      });
+      if (snippet) ids.push(EXTERNAL_ID_BASE + snippet.id);
+    }
+    const unique = [...new Set(ids)];
+    if (unique.length > 0) {
+      channel.lists.push({ ids: unique, weight: sources[index].weight ?? 1 } as RankedList);
+    }
+    channel.ids.push(...unique);
+    channel.sources.push({
+      name: sources[index].name,
+      hits: unique.length,
+      queries: result.value.plans,
+      ...(duplicates > 0 ? { duplicates } : {}),
+    });
+  });
+  return channel;
 }
 
 export async function collectLiveWeb(query: string, limit: number, ctx: ToolContext): Promise<number[]> {
@@ -173,6 +271,10 @@ export interface RetrievalTrace {
   semanticHits?: number;
   /** A cross-encoder reordered the fused candidate pool. */
   reranked?: boolean;
+  /** Why the live external tier was or was not consulted. */
+  externalGate?: { consulted: boolean; reason: string; independentLocal: number };
+  /** Per-source outcome of the live MCP tier (queries actually sent, hits, errors). */
+  mcp?: Array<{ name: string; hits: number; queries: string[]; duplicates?: number; error?: string }>;
 }
 
 /**
@@ -282,54 +384,56 @@ export async function collectEvidence(
     return ctx.store.listLibraries('general').map((library) => library.id);
   };
 
-  // Tier ladder in the user-configured order (Settings > 核查顺序). A tier is
-  // consulted only while the tiers above it did not produce enough passages;
-  // once `enough` is reached, lower tiers are skipped. Default order is the
-  // historical project > general > mcp > web, so behaviour is unchanged unless
-  // the user customizes it. SAG is an independent local dimension, not in the ladder.
+  // Recall order in the user-configured sequence (Settings > 核查顺序). Local
+  // tiers run first because they are free; external tiers are consulted in the
+  // same configured relative order, but only when the coverage gate opens.
+  // SAG is an independent local dimension, not in the ladder.
   const order: OrderedTier[] = ctx.config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER;
   const localTiersInOrder = order.filter((tier) => tier === 'project' || tier === 'general');
+  const externalTiersInOrder = order.filter((tier) => tier === 'mcp' || tier === 'web');
 
   /** Ranked local recall channels; fused with RRF after all of them have run. */
   const localLists: RankedList[] = [];
-  /** Live external ids (MCP / web) and legacy SAG, kept in tier order. */
+  /** Ranked external lists (MCP per source, web as one list). */
+  const externalLists: RankedList[] = [];
+  /** Paraphrased angles the local rewrite stage produced; reusable by the MCP planner. */
+  const rewrittenAngles: string[] = [];
+  /** Ids that must stay behind the fused list: legacy SAG snippets. */
   const externalIds: number[] = [];
+  /** All local rows returned, including self-referential ones. */
   let found = 0;
+  /**
+   * Local rows that may corroborate the claim. Self-referential (the draft's own
+   * imported source) and preview-only rows do not count: three echoes of the
+   * manuscript's own text used to satisfy the gate, which is why the external
+   * tier was never consulted on a project that already held the source document.
+   */
+  let independent = 0;
+  const draft = input.draftId ? ctx.store.getDraft(input.draftId) : undefined;
+  const ownPath = draft?.source_path ? draft.source_path.replace(/\\/g, '/').toLowerCase() : '';
+  const ownHash = draft?.source_hash ?? '';
+  const isOwnSource = (row: { document_path?: string; file_hash?: string; preview_only?: number }): boolean => {
+    if (row.preview_only) return true;
+    if (ownHash && row.file_hash === ownHash) return true;
+    return Boolean(ownPath && (row.document_path ?? '').replace(/\\/g, '/').toLowerCase() === ownPath);
+  };
 
-  for (const tier of order) {
-    // Enough evidence already found: stop consulting lower-priority tiers.
-    if (found >= enough) break;
-
-    if (tier === 'project' || tier === 'general') {
-      if (!tiers.includes(tier)) continue;
-      const scopedIds = localIdsFor(tier);
-      if (scopedIds.length > 0) {
-        const rows = ctx.store.searchPassages(fts, pool, { libraryIds: scopedIds });
-        if (rows.length > 0) localLists.push({ ids: rows.map((row) => row.id), weight: 1 });
-        found += rows.length;
-      }
-    } else if (tier === 'mcp') {
-      if (tiers.includes('mcp')) {
-        const live = await collectLiveMcp(query, neededForExternal(input), ctx);
-        externalIds.push(...live);
-        found += live.length;
-      }
-    } else if (tier === 'web') {
-      // Web stays opt-in no matter where it sits in the ladder.
-      if (tiers.includes('web') && input.includeWeb !== false && webConfig(ctx).enabled) {
-        // Full Chinese sentences retrieve poorly from web engines: they carry
-        // no word boundaries and get tokenized into common single characters.
-        // Search with identifying proper nouns/keywords for complex claims, and
-        // record them in the trace so the UI can show what was actually queried.
-        const complex = query.length > 40 || splitClaimClauses(query).length > 1;
-        const keywords = complex ? queryKeywords(query) : [];
-        const webQuery = keywords.length > 0 ? keywords.join(' ') : query;
-        if (trace && keywords.length > 0) trace.usedKeywords = keywords;
-        const live = await collectLiveWeb(webQuery, neededForExternal(input), ctx);
-        externalIds.push(...live);
-        found += live.length;
-      }
+  for (const tier of localTiersInOrder) {
+    if (!tiers.includes(tier)) continue;
+    const scopedIds = localIdsFor(tier);
+    if (scopedIds.length === 0) continue;
+    const rows = ctx.store.searchPassages(fts, pool, { libraryIds: scopedIds });
+    if (rows.length > 0) {
+      // The configured order is a priority, not an absolute wall: a slightly
+      // higher weight keeps the first tier's rank-1 hit ahead of the second
+      // tier's rank-1 hit, while a much stronger hit from the lower tier can
+      // still surface. The ladder used to stop at the first sufficient tier,
+      // which meant the lower tier was never read at all.
+      const rank = localTiersInOrder.indexOf(tier);
+      localLists.push({ ids: rows.map((row) => row.id), weight: 1 - 0.02 * Math.max(0, rank) });
     }
+    found += rows.length;
+    independent += rows.filter((row) => !isOwnSource(row)).length;
   }
 
   // Local enhancement channels. They used to live inside the tier loop and were
@@ -385,6 +489,7 @@ export async function collectEvidence(
       const rewritten = await rewriteQueries(query, ctx.store, ctx.config);
       if (rewritten.queries.length > 0) {
         if (trace) trace.rewritten = rewritten.queries;
+        rewrittenAngles.push(...rewritten.queries);
         const angleIds: number[] = [];
         for (const angle of rewritten.queries) {
           const angleFts = escapeFtsQuery(angle);
@@ -425,20 +530,68 @@ export async function collectEvidence(
     }
   }
 
-  // Fuse every channel by rank, not by insertion order, so a semantic hit that
-  // ranks 2nd in its own channel is not buried behind keyword hits.
-  let localIds = reciprocalRankFusion(localLists).slice(0, pool);
+  // ---- External tiers -------------------------------------------------------
+  //
+  // Coverage gate. The old rule stopped as soon as three local rows came back,
+  // which on a project that had already imported its own source document meant
+  // three echoes of the manuscript satisfied the gate and no external corpus was
+  // ever asked. Coverage now counts only rows that can corroborate, and a long
+  // claim always asks: that is exactly where independent material changes the
+  // verdict.
+  const complexClaim = query.length > 40 || splitClaimClauses(query).length > 1;
+  const mcpWanted = tiers.includes('mcp') && externalTiersInOrder.includes('mcp');
+  const webWanted = tiers.includes('web') && input.includeWeb !== false
+    && webConfig(ctx).enabled && externalTiersInOrder.includes('web');
+  const consultExternal = independent < enough || complexClaim;
+  if (trace) {
+    trace.externalGate = {
+      consulted: consultExternal && (mcpWanted || webWanted),
+      reason: !consultExternal
+        ? `本地独立命中 ${independent} 条，已达 ${enough} 条门槛`
+        : independent < enough
+          ? `本地独立命中仅 ${independent} 条，不足 ${enough} 条`
+          : '长断言：即使本地命中充足也需外部独立印证',
+      independentLocal: independent,
+    };
+  }
+
+  if (consultExternal) {
+    for (const tier of externalTiersInOrder) {
+      if (tier === 'mcp' && mcpWanted) {
+        const channel = await collectLiveMcp(query, neededForExternal(input), ctx, {
+          rewritten: rewrittenAngles,
+        });
+        externalLists.push(...channel.lists);
+        if (trace) trace.mcp = channel.sources;
+      } else if (tier === 'web' && webWanted) {
+        // Full Chinese sentences retrieve poorly from web engines: they carry
+        // no word boundaries and get tokenized into common single characters.
+        // Search with identifying proper nouns/keywords for complex claims, and
+        // record them in the trace so the UI can show what was actually queried.
+        const keywords = complexClaim ? queryKeywords(query) : [];
+        const webQuery = keywords.length > 0 ? keywords.join(' ') : query;
+        if (trace && keywords.length > 0) trace.usedKeywords = keywords;
+        const live = await collectLiveWeb(webQuery, neededForExternal(input), ctx);
+        if (live.length > 0) externalLists.push({ ids: [...new Set(live)], weight: 0.8 });
+      }
+    }
+  }
+
+  // Fuse every channel by rank, not by insertion order: an external snippet that
+  // ranks 2nd in its own list now competes with a local passage that ranks 2nd in
+  // its, instead of being appended behind the 12-pointer cap.
+  let fusedIds = reciprocalRankFusion([...localLists, ...externalLists]).slice(0, pool);
 
   // Cross-encoder rerank over the fused pool: the biggest precision lever, and it
   // only reorders what retrieval already found. The rerank window is capped so a
   // CPU cross-encoder cannot dominate verification latency.
-  if (localIds.length > 1 && ctx.config.semantic?.rerank?.enabled === true) {
-    const head = localIds.slice(0, RERANK_WINDOW);
+  if (fusedIds.length > 1 && ctx.config.semantic?.rerank?.enabled === true) {
+    const head = fusedIds.slice(0, RERANK_WINDOW);
     const candidates = ctx.store.getEvidencePointers(head)
       .map((pointer) => ({ id: pointer.passageId, text: pointer.text }));
     const outcome = await rerankCandidates(query, candidates, ctx.config, POINTER_LIMIT);
     if (outcome.applied) {
-      localIds = [...outcome.ids, ...localIds.slice(RERANK_WINDOW)];
+      fusedIds = [...outcome.ids, ...fusedIds.slice(RERANK_WINDOW)];
       if (trace) trace.reranked = true;
     }
   }
@@ -458,7 +611,28 @@ export async function collectEvidence(
     }
   }
 
-  return ctx.store.getEvidencePointers([...localIds, ...externalIds]).slice(0, POINTER_LIMIT);
+  // Rank fusion alone cannot surface external evidence when the local channel is
+  // full of the draft's own text: a passage that appears in four local lists
+  // accumulates four RRF contributions, while an external snippet appears in one
+  // and loses every tie to the smaller local ids. With a 12-pointer window that
+  // meant zero external passages reached the model even though the gate had just
+  // decided they were necessary. When local coverage is entirely self-referential,
+  // reserve room for the independent material instead of trusting the ranks.
+  const externalCandidates = externalLists.flatMap((list) => list.ids);
+  let finalIds = fusedIds;
+  if (independent === 0 && externalCandidates.length > 0) {
+    const reserved = Math.min(RESERVED_EXTERNAL_POINTERS, externalCandidates.length);
+    const externalSet = new Set(externalCandidates);
+    const localHead = fusedIds.filter((id) => !externalSet.has(id));
+    const keep = Math.max(0, POINTER_LIMIT - reserved);
+    finalIds = [
+      ...localHead.slice(0, keep),
+      ...externalCandidates.slice(0, reserved),
+      ...localHead.slice(keep),
+    ];
+  }
+
+  return ctx.store.getEvidencePointers([...finalIds, ...externalIds]).slice(0, POINTER_LIMIT);
 }
 
 /** How many fused candidates a cross-encoder may reorder, and how many pointers the model sees. */
@@ -467,6 +641,13 @@ export async function collectEvidence(
 export const RERANK_WINDOW = 16;
 
 export const POINTER_LIMIT = 12;
+
+/**
+ * Slots kept for live external evidence when every local hit is self-referential.
+ * Four is enough for the model to see corroboration or contradiction without
+ * pushing the draft's own wording out of the request.
+ */
+export const RESERVED_EXTERNAL_POINTERS = 4;
 
 /** External (MCP / web) channels keep their original narrow width: they cost money and latency. */
 

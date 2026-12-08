@@ -2,6 +2,14 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { McpSource } from './db.js';
+import { MCP_ID_BASE, cleanSnippetText, extractMcpItems, normalizeMcpPayload, snippetKey, type McpEvidenceHit } from './mcp/normalize.js';
+import { planMcpQueries, type McpQueryPlan } from './mcp/plan.js';
+import {
+  argumentFallbacks, buildToolArguments, capabilitiesFromTool, fallbackCapabilities,
+  pickSearchTool, sourceFingerprint, type McpCapabilities, type ProbeTool,
+} from './mcp/probe.js';
+import { coverageScore, queryTerms, DEFAULT_MIN_COVERAGE } from './mcp/score.js';
+import { recordMcpCall } from './mcp/stats.js';
 
 /**
  * External MCP knowledge bases are queried live. Their snippets are NEVER written into
@@ -9,33 +17,31 @@ import type { McpSource } from './db.js';
  * them, so citation validation must reject them. The synthetic passageId exists only
  * as a stable React key and as an explicit "do not cite" marker.
  */
-export const MCP_ID_BASE = 2_000_000_000;
+export { MCP_ID_BASE, extractMcpItems, normalizeMcpPayload };
+export type { McpEvidenceHit };
 
-export interface McpEvidenceHit {
-  source: 'mcp';
-  tier: 'mcp';
-  mcpSourceId: number;
-  mcpSourceName: string;
-  passageId: number;
-  title: string;
-  path: string;
-  url?: string;
-  text: string;
-  score?: number;
-  warning: string;
+export interface McpQueryOptions {
+  /** Paraphrased angles produced by the LLM rewrite stage, if it already ran. */
+  rewritten?: string[];
+  /** Folder / collection scope, passed through only when the tool declares such an argument. */
+  scopePaths?: string[];
+  maxQueries?: number;
+  /** Relevance floor in [0, 1]; snippets below it are dropped. */
+  minCoverage?: number;
+  /** Called once per configuration fingerprint so the caller can persist the probe. */
+  onProbed?: (caps: McpCapabilities) => void;
+  /** Timeout for one tool call; defaults to 60% of the overall budget. */
+  callTimeoutMs?: number;
+  /** Receives the executed query plan, for the retrieval trace. */
+  onPlan?: (plan: McpQueryPlan) => void;
 }
 
-function stableId(sourceId: number, text: string): number {
-  let hash = 2166136261;
-  const input = `${sourceId}:${text}`;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  // Use the full 32-bit space: the old %100_000_000 threw away 97 digits of entropy
-  // and started colliding at a few thousand snippets.
-  return MCP_ID_BASE + (hash >>> 0);
-}
+/** Environment variables an MCP child process legitimately needs to start. */
+const MCP_ENV_ALLOWLIST = [
+  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'windir', 'COMSPEC',
+  'HOME', 'USERPROFILE', 'USERNAME', 'USER', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
+  'LANG', 'LC_ALL', 'SHELL', 'TERM', 'NODE_OPTIONS',
+];
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -45,98 +51,6 @@ function parseJson<T>(raw: string, fallback: T): T {
     return fallback;
   }
 }
-
-function unwrapText(payload: unknown): unknown {
-  if (Array.isArray(payload)) {
-    const texts = payload
-      .map((entry) => (entry && typeof entry === 'object' && (entry as { type?: unknown }).type === 'text'
-        ? (entry as { text?: unknown }).text : undefined))
-      .filter((value): value is string => typeof value === 'string');
-    if (texts.length === 0) return payload;
-    const parsed = texts.map((text) => {
-      try { return JSON.parse(text) as unknown; } catch { return text; }
-    });
-    return parsed.length === 1 ? parsed[0] : parsed;
-  }
-  return payload;
-}
-
-/** Accept common MCP search payload shapes: arrays, {results}, {structuredContent}, plain text. */
-export function extractMcpItems(payload: unknown): unknown[] {
-  const value = unwrapText(payload);
-  if (Array.isArray(value)) return value;
-  if (value && typeof value === 'object') {
-    const object = value as Record<string, unknown>;
-    for (const key of ['results', 'items', 'hits', 'documents', 'chunks', 'matches', 'snippets', 'data']) {
-      if (Array.isArray(object[key])) return object[key] as unknown[];
-    }
-    for (const key of ['structuredContent', 'content', 'result']) {
-      if (object[key] !== undefined) {
-        const nested = extractMcpItems(object[key]);
-        if (nested.length) return nested;
-      }
-    }
-  }
-  if (typeof value === 'string' && value.trim()) return [value];
-  return [];
-}
-
-function pickString(item: Record<string, unknown>, keys: string[]): string {
-  for (const key of keys) {
-    const value = item[key];
-    if (typeof value === 'string' && value.trim()) return value.trim();
-  }
-  return '';
-}
-
-function pickNumber(item: Record<string, unknown>, keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = item[key];
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value);
-  }
-  return undefined;
-}
-
-/** Normalize an arbitrary MCP tool payload into display-only evidence hits. */
-export function normalizeMcpPayload(
-  payload: unknown,
-  source: McpSource,
-  limit = 8,
-): McpEvidenceHit[] {
-  const warning = '外部知识库片段：无本地页码与字符偏移，仅供比对参考，不可作为可回验引用';
-  const hits: McpEvidenceHit[] = [];
-  for (const raw of extractMcpItems(payload)) {
-    const item = (raw && typeof raw === 'object' ? raw : { text: raw }) as Record<string, unknown>;
-    const text = pickString(item, ['text', 'content', 'snippet', 'body', 'excerpt', 'chunk', 'value', 'summary']);
-    if (!text) continue;
-    const path = pickString(item, ['path', 'uri', 'url', 'source', 'file', 'filePath', 'link', 'id']);
-    const url = pickString(item, ['url', 'link', 'href']) || (/^https?:\/\//i.test(path) ? path : '');
-    hits.push({
-      source: 'mcp',
-      tier: 'mcp',
-      mcpSourceId: source.id,
-      mcpSourceName: source.name,
-      passageId: stableId(source.id, text),
-      title: pickString(item, ['title', 'name', 'fileName', 'filename', 'heading', 'source']) || source.name,
-      path: path || `mcp://${source.name}`,
-      ...(url ? { url } : {}),
-      text: text.slice(0, 4000),
-      ...(pickNumber(item, ['score', 'relevance', 'rank']) !== undefined
-        ? { score: pickNumber(item, ['score', 'relevance', 'rank']) } : {}),
-      warning,
-    });
-    if (hits.length >= limit) break;
-  }
-  return hits;
-}
-
-/** Environment variables an MCP child process legitimately needs to start. */
-const MCP_ENV_ALLOWLIST = [
-  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'windir', 'COMSPEC',
-  'HOME', 'USERPROFILE', 'USERNAME', 'USER', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
-  'LANG', 'LC_ALL', 'SHELL', 'TERM', 'NODE_OPTIONS',
-];
 
 /**
  * Third-party MCP servers must not inherit this process's secrets.
@@ -182,68 +96,186 @@ function createTransport(source: McpSource) {
   });
 }
 
-/** Query one MCP source with a short timeout; a failing source never breaks the whole search. */
+/** Probe cache keyed by configuration fingerprint, so a config tweak re-probes once. */
+const capabilityCache = new Map<string, McpCapabilities>();
+
+async function resolveCapabilities(
+  client: Client,
+  source: McpSource,
+  onProbed?: (caps: McpCapabilities) => void,
+): Promise<McpCapabilities> {
+  const fingerprint = sourceFingerprint(source);
+  // A persisted probe survives restarts; that is the whole point of storing it.
+  const persisted = parseJson<McpCapabilities | null>(source.capabilities ?? '', null);
+  if (persisted && persisted.fingerprint === fingerprint && persisted.toolName) return persisted;
+  const cached = capabilityCache.get(fingerprint);
+  if (cached) return cached;
+
+  const pinned = (source.tool_name ?? '').trim();
+  let caps: McpCapabilities;
+  try {
+    const listed = await client.listTools();
+    const tool = pickSearchTool(listed.tools as ProbeTool[], pinned);
+    if (!tool) {
+      throw new Error(`MCP 源「${source.name}」没有可识别的检索工具，请在配置中指定 toolName`);
+    }
+    caps = capabilitiesFromTool(tool, fingerprint);
+  } catch (error) {
+    // A server that refuses listTools (or advertises nothing usable) still works
+    // through the historical argument shape — but only when a tool name is pinned,
+    // because there is nothing left to guess from.
+    if (!pinned) throw error;
+    caps = fallbackCapabilities(pinned, fingerprint);
+  }
+  capabilityCache.set(fingerprint, caps);
+  onProbed?.(caps);
+  return caps;
+}
+
+interface CallOutcome {
+  hits: McpEvidenceHit[];
+  filtered: number;
+}
+
+async function callWithTimeout(
+  client: Client,
+  name: string,
+  args: Record<string, unknown>,
+  budgetMs: number,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      client.callTool({ name, arguments: args }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`单次查询超时（${budgetMs}ms）`)), budgetMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Query one MCP source with a short overall timeout; a failing source never breaks
+ * the whole search.
+ *
+ * One call now runs a query plan (up to `maxQueries` shapes of the same claim) in
+ * parallel against a single session, then normalizes, scores and deduplicates the
+ * union. Sources that return no score get a coverage score so the fusion stage can
+ * rank them against local channels instead of appending them at the tail.
+ */
 export async function queryMcpSource(
   source: McpSource,
   query: string,
   limit = 8,
   timeoutMs = 8000,
+  options: McpQueryOptions = {},
 ): Promise<McpEvidenceHit[]> {
+  const started = Date.now();
   const pooled = source.transport === 'http' ? await acquireHttpClient(source) : null;
   const client = pooled ?? new Client({ name: 'evidence-writer', version: '0.5.0' }, { capabilities: {} });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const work = (async () => {
+    const work = (async (): Promise<CallOutcome> => {
       if (!pooled) await client.connect(createTransport(source));
-      let toolName = source.tool_name.trim();
-      if (!toolName) {
-        const listed = await client.listTools();
-        const found = listed.tools.find((tool) => /search|query|find|retriev|lookup/i.test(tool.name));
-        if (!found) {
-          throw new Error(`MCP 源「${source.name}」没有可识别的检索工具，请在配置中指定 toolName`);
-        }
-        toolName = found.name;
-      }
-      // Sources may pin fixed tool arguments (e.g. SAG MCP requires mode=fast because
-      // deep search needs a separately configured decision model). Merge them into
-      // every attempt so query-key probing still works without dropping the pin.
+      const caps = await resolveCapabilities(client, source, options.onProbed);
+      const plan = planMcpQueries(query, {
+        max: options.maxQueries ?? source.max_queries ?? 3,
+        rewritten: options.rewritten,
+      });
+      if (plan.queries.length === 0) return { hits: [], filtered: 0 };
+      options.onPlan?.(plan);
+
       const defaults = parseJson<Record<string, unknown>>(source.default_args ?? '{}', {});
-      const attempts: Array<Record<string, unknown>> = [
-        { ...defaults, query, limit },
-        { ...defaults, query },
-        { ...defaults, q: query, limit },
-        { ...defaults, q: query },
-        { ...defaults, searchQuery: query, topK: limit },
-      ];
-      // Remember which argument shape this source accepted: without it every single
-      // verification pays for up to five failed round trips before the working call.
-      const preferred = argShapeCache.get(sourceKey(source));
-      if (preferred !== undefined && preferred < attempts.length) {
-        const [hit] = attempts.splice(preferred, 1);
-        attempts.unshift(hit);
-      }
+      const callBudget = Math.max(800, options.callTimeoutMs ?? Math.floor(timeoutMs * 0.6));
+      const settled = await Promise.allSettled(plan.queries.map(async (term) => {
+        const primary = buildToolArguments(caps, defaults, {
+          query: term, limit, scopePaths: options.scopePaths,
+        });
+        const attempts: Array<Record<string, unknown>> = [primary];
+        for (const shape of argumentFallbacks(caps, term, limit)) {
+          const merged = { ...defaults, ...shape };
+          if (JSON.stringify(merged) === JSON.stringify(primary)) continue;
+          attempts.push(merged);
+        }
+        let lastError = '';
+        for (const args of attempts) {
+          try {
+            const result = await callWithTimeout(client, caps.toolName, args, callBudget);
+            if (result.isError) {
+              lastError = extractMcpItems(result.content).map(String).join(' ').slice(0, 200) || 'tool returned isError';
+              continue;
+            }
+            return { query: term, hits: normalizeMcpPayload(result, source, limit * 2, caps) };
+          } catch (error) {
+            lastError = (error as Error).message.slice(0, 200);
+          }
+        }
+        throw new Error(`MCP 源「${source.name}」工具 ${caps.toolName} 调用失败：${lastError}`);
+      }));
+
+      // Two scores, deliberately separate:
+      //
+      // - relevance to the *executed* query decides whether the snippet is kept.
+      //   Judging a narrow two-name query against the whole claim would drop every
+      //   hit (one name out of six is under the floor) — that is how a query that
+      //   demonstrably returns the right passage ended up reporting "0 hits".
+      // - relevance to the *whole claim* orders the merged set, so a snippet that
+      //   covers more of what the claim asserts outranks one that caught a single
+      //   name.
+      const claimTerms = queryTerms(query);
+      const floor = options.minCoverage ?? source.min_coverage ?? DEFAULT_MIN_COVERAGE;
+      const merged: McpEvidenceHit[] = [];
+      const seen = new Set<string>();
       let lastError = '';
-      for (let index = 0; index < attempts.length; index += 1) {
-        const args = attempts[index];
-        try {
-          const result = await client.callTool({ name: toolName, arguments: args });
-          if (result.isError) {
-            lastError = extractMcpItems(result.content).map(String).join(' ').slice(0, 200) || 'tool returned isError';
+      let filtered = 0;
+      for (const outcome of settled) {
+        if (outcome.status === 'rejected') {
+          lastError = String(outcome.reason).slice(0, 200);
+          continue;
+        }
+        const localTerms = queryTerms(outcome.value.query);
+        for (const raw of outcome.value.hits) {
+          const hit = { ...raw, text: cleanSnippetText(raw.text) };
+          const key = snippetKey(hit);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (coverageScore(localTerms, hit.text) < floor) {
+            filtered += 1;
             continue;
           }
-          argShapeCache.set(sourceKey(source), index === 0 && preferred !== undefined ? preferred : index);
-          return normalizeMcpPayload(result, source, limit);
-        } catch (error) {
-          lastError = (error as Error).message.slice(0, 200);
+          merged.push({
+            ...hit,
+            score: hit.score ?? (claimTerms.length ? coverageScore(claimTerms, hit.text) : 0.5),
+          });
         }
       }
-      throw new Error(`MCP 源「${source.name}」工具 ${toolName} 调用失败：${lastError}`);
+      if (merged.length === 0) {
+        // Every planned query failed: surface the reason so the settings page can.
+        if (lastError) throw new Error(lastError);
+        return { hits: [], filtered };
+      }
+
+      merged.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+      const kept = merged.slice(0, limit);
+      return { hits: kept, filtered };
     })();
+
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`MCP 源「${source.name}」查询超时（${timeoutMs}ms）`)), timeoutMs);
     });
-    return await Promise.race([work, timeout]);
+    const outcome = await Promise.race([work, timeout]);
+    recordMcpCall({
+      sourceId: source.id, name: source.name, ms: Date.now() - started,
+      hits: outcome.hits.length, filtered: outcome.filtered,
+    });
+    return outcome.hits;
   } catch (error) {
+    recordMcpCall({
+      sourceId: source.id, name: source.name, ms: Date.now() - started,
+      hits: 0, error: (error as Error).message,
+    });
     // A failure (especially a timeout) may leave an inconsistent session: drop it so
     // the next call starts clean instead of reusing a broken stream.
     if (pooled) await dropHttpClient(source);
@@ -267,8 +299,6 @@ function sourceKey(source: McpSource): string {
  */
 const HTTP_POOL_IDLE_MS = 5 * 60_000;
 const httpPool = new Map<string, { client: Client; lastUsed: number }>();
-/** Which probe shape each source accepted last time (avoids repeated failed calls). */
-const argShapeCache = new Map<string, number>();
 
 async function acquireHttpClient(source: McpSource): Promise<Client> {
   const key = sourceKey(source);
@@ -299,6 +329,6 @@ async function dropHttpClient(source: McpSource): Promise<void> {
 export async function closeMcpClients(): Promise<void> {
   const entries = [...httpPool.values()];
   httpPool.clear();
-  argShapeCache.clear();
+  capabilityCache.clear();
   await Promise.all(entries.map((entry) => entry.client.close().catch(() => { /* already gone */ })));
 }

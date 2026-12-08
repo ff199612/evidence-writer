@@ -467,6 +467,25 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .source-row-head strong { font-size: 12px; }
 .source-row-meta { margin-top: 5px; word-break: break-all; line-height: 1.5; color: var(--muted); }
 .source-row-actions { display: flex; gap: 6px; margin-top: 9px; }
+.source-policy { margin-top: 8px; }
+.source-policy > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  list-style: none;
+}
+.source-policy > summary::-webkit-details-marker { display: none; }
+.source-policy > summary::before { content: '▸ '; }
+.source-policy[open] > summary::before { content: '▾ '; }
+.source-policy label { display: block; margin-top: 8px; font-size: 12px; }
+.source-policy textarea,
+.source-policy input { width: 100%; margin-top: 4px; }
+.source-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.source-policy .action-btn { margin-top: 8px; }
 .source-test-row { display: flex; gap: 7px; margin-top: 12px; }
 .source-test-row input {
   flex: 1; border: 1px solid var(--line); border-radius: 7px;

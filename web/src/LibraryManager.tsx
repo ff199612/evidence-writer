@@ -47,7 +47,8 @@ interface LibraryManagerProps {
   onMcpAdd: (body: Record<string, unknown>) => Promise<void>;
   onMcpRemove: (id: number) => Promise<void>;
   onMcpToggle: (id: number, enabled: boolean) => Promise<void>;
-  onMcpTest: (body: Record<string, unknown>) => Promise<{ hits: SearchHit[] }>;
+  onMcpTest: (body: Record<string, unknown>) => Promise<{ hits: SearchHit[]; plan?: { queries: string[]; labels: string[] } | null; capabilities?: Record<string, unknown> | null; ms?: number }>;
+  onMcpPolicy: (id: number, patch: Record<string, unknown>) => Promise<void>;
 }
 
 const tabMeta: Array<{ key: ManagerTab; label: string; eyebrow: string; hint: string }> = [
@@ -59,7 +60,7 @@ const tabMeta: Array<{ key: ManagerTab; label: string; eyebrow: string; hint: st
 export default function LibraryManager({
   initialTab = 'general', libraries, mcpSources, drafts, activeLibraryId, activeDraftId, projectLibraryId,
   onBack, onSelectLibrary, onCreateLibrary, onRenameLibrary, onDeleteLibrary,
-  onOpenImport, onOpenProject, onMcpAdd, onMcpRemove, onMcpToggle, onMcpTest,
+  onOpenImport, onOpenProject, onMcpAdd, onMcpRemove, onMcpToggle, onMcpTest, onMcpPolicy,
 }: LibraryManagerProps) {
   const [tab, setTab] = useState<ManagerTab>(initialTab);
   const [filter, setFilter] = useState('');
@@ -237,6 +238,7 @@ export default function LibraryManager({
           onRemove={onMcpRemove}
           onToggle={onMcpToggle}
           onTest={onMcpTest}
+          onPolicy={onMcpPolicy}
           onClose={() => undefined}
         />
       ) : (

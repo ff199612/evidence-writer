@@ -37,6 +37,19 @@ export interface McpSource {
   tool_name: string;
   /** JSON object of arguments merged into every tool call (e.g. {"mode":"fast"} for SAG MCP). */
   default_args: string;
+  /**
+   * JSON of the last capability probe: query/limit/scope argument names read from
+   * the tool's own inputSchema. Persisted so a restart does not re-probe.
+   */
+  capabilities?: string;
+  /** JSON array of folder/collection paths this source may search; empty = whole corpus. */
+  paths?: string;
+  /** Fusion weight for this source's ranked list; 1 is neutral. */
+  weight?: number;
+  /** How many query shapes one retrieval may send to this source (1..3). */
+  max_queries?: number;
+  /** Relevance floor in [0,1]; snippets scoring lower are dropped before fusion. */
+  min_coverage?: number;
   enabled: number;
   description: string;
   created_at: string;
@@ -136,6 +149,9 @@ export interface ExternalSnippet {
   source_path: string;
   title: string;
   url: string;
+  heading: string;
+  line_start: number;
+  line_end: number;
   text: string;
   file_hash: string;
   fetched_at: string;
@@ -336,6 +352,9 @@ CREATE TABLE IF NOT EXISTS external_snippets (
   source_path TEXT NOT NULL,
   title TEXT NOT NULL DEFAULT '',
   url TEXT NOT NULL DEFAULT '',
+  heading TEXT NOT NULL DEFAULT '',
+  line_start INTEGER NOT NULL DEFAULT 0,
+  line_end INTEGER NOT NULL DEFAULT 0,
   text TEXT NOT NULL,
   file_hash TEXT NOT NULL,
   fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -440,6 +459,11 @@ CREATE TABLE IF NOT EXISTS mcp_sources (
   headers TEXT NOT NULL DEFAULT '{}',
   tool_name TEXT NOT NULL DEFAULT '',
   default_args TEXT NOT NULL DEFAULT '{}',
+  capabilities TEXT NOT NULL DEFAULT '{}',
+  paths TEXT NOT NULL DEFAULT '[]',
+  weight REAL NOT NULL DEFAULT 1,
+  max_queries INTEGER NOT NULL DEFAULT 3,
+  min_coverage REAL NOT NULL DEFAULT 0.2,
   enabled INTEGER NOT NULL DEFAULT 1,
   description TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -758,6 +782,36 @@ export class Store {
     if (!mcpColumns.some((c) => c.name === 'default_args')) {
       this.db.exec("ALTER TABLE mcp_sources ADD COLUMN default_args TEXT NOT NULL DEFAULT '{}'");
     }
+    // Capability probe result + per-source retrieval policy. Without these the
+    // bridge had to brute-force argument shapes on every call and could not
+    // scope a search to one folder or weight one source above another.
+    if (!mcpColumns.some((c) => c.name === 'capabilities')) {
+      this.db.exec("ALTER TABLE mcp_sources ADD COLUMN capabilities TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!mcpColumns.some((c) => c.name === 'paths')) {
+      this.db.exec("ALTER TABLE mcp_sources ADD COLUMN paths TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!mcpColumns.some((c) => c.name === 'weight')) {
+      this.db.exec('ALTER TABLE mcp_sources ADD COLUMN weight REAL NOT NULL DEFAULT 1');
+    }
+    if (!mcpColumns.some((c) => c.name === 'max_queries')) {
+      this.db.exec('ALTER TABLE mcp_sources ADD COLUMN max_queries INTEGER NOT NULL DEFAULT 3');
+    }
+    if (!mcpColumns.some((c) => c.name === 'min_coverage')) {
+      this.db.exec('ALTER TABLE mcp_sources ADD COLUMN min_coverage REAL NOT NULL DEFAULT 0.2');
+    }
+    // External snippets now keep the locator the server reported, so a human can
+    // re-check a snippet even though it cannot be cited with local offsets.
+    const snippetColumns = this.db.prepare('PRAGMA table_info(external_snippets)').all() as Array<{ name: string }>;
+    if (!snippetColumns.some((c) => c.name === 'heading')) {
+      this.db.exec("ALTER TABLE external_snippets ADD COLUMN heading TEXT NOT NULL DEFAULT ''");
+    }
+    if (!snippetColumns.some((c) => c.name === 'line_start')) {
+      this.db.exec('ALTER TABLE external_snippets ADD COLUMN line_start INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!snippetColumns.some((c) => c.name === 'line_end')) {
+      this.db.exec('ALTER TABLE external_snippets ADD COLUMN line_end INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   close(): void {
@@ -879,13 +933,43 @@ export class Store {
 
   addMcpSource(source: Omit<McpSource, 'id' | 'created_at' | 'enabled'> & { enabled?: number }): McpSource {
     const info = this.db.prepare(`
-      INSERT INTO mcp_sources (name, transport, command, args, url, headers, tool_name, default_args, enabled, description)
-      VALUES (?,?,?,?,?,?,?,?,?,?)
+      INSERT INTO mcp_sources
+        (name, transport, command, args, url, headers, tool_name, default_args,
+         capabilities, paths, weight, max_queries, min_coverage, enabled, description)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       source.name, source.transport, source.command, source.args, source.url,
-      source.headers, source.tool_name, source.default_args ?? '{}', source.enabled ?? 1, source.description
+      source.headers, source.tool_name, source.default_args ?? '{}',
+      source.capabilities ?? '{}', source.paths ?? '[]',
+      source.weight ?? 1, source.max_queries ?? 3, source.min_coverage ?? 0.2,
+      source.enabled ?? 1, source.description
     );
     return this.getMcpSource(Number(info.lastInsertRowid))!;
+  }
+
+  /** Persist a capability probe so the next process start skips the round trip. */
+  setMcpCapabilities(id: number, capabilities: string): boolean {
+    return this.db.prepare('UPDATE mcp_sources SET capabilities = ? WHERE id = ?')
+      .run(capabilities, id).changes > 0;
+  }
+
+  /** Update the per-source retrieval policy (scope paths, weight, query budget). */
+  updateMcpSourcePolicy(
+    id: number,
+    patch: { paths?: string; weight?: number; maxQueries?: number; minCoverage?: number },
+  ): McpSource | undefined {
+    const existing = this.getMcpSource(id);
+    if (!existing) return undefined;
+    this.db.prepare(`
+      UPDATE mcp_sources SET paths = ?, weight = ?, max_queries = ?, min_coverage = ? WHERE id = ?
+    `).run(
+      patch.paths ?? existing.paths ?? '[]',
+      patch.weight ?? existing.weight ?? 1,
+      patch.maxQueries ?? existing.max_queries ?? 3,
+      patch.minCoverage ?? existing.min_coverage ?? 0.2,
+      id,
+    );
+    return this.getMcpSource(id);
   }
 
   removeMcpSource(id: number): boolean {
@@ -1531,14 +1615,33 @@ export class Store {
     sourcePath: string;
     title?: string;
     url?: string;
+    heading?: string;
+    lineStart?: number;
+    lineEnd?: number;
     text: string;
     fetchedAt?: string;
   }): ExternalSnippet {
     const hash = fileHash(`${hit.kind}:${hit.sourcePath}:${hit.text}`);
     this.db.prepare(`
-      INSERT OR IGNORE INTO external_snippets (kind, source_path, title, url, text, file_hash, fetched_at)
-      VALUES (?,?,?,?,?,?,?)
-    `).run(hit.kind, hit.sourcePath, hit.title ?? '', hit.url ?? '', hit.text, hash, hit.fetchedAt ?? new Date().toISOString());
+      INSERT OR IGNORE INTO external_snippets
+        (kind, source_path, title, url, heading, line_start, line_end, text, file_hash, fetched_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      hit.kind, hit.sourcePath, hit.title ?? '', hit.url ?? '',
+      hit.heading ?? '', hit.lineStart ?? 0, hit.lineEnd ?? 0,
+      hit.text, hash, hit.fetchedAt ?? new Date().toISOString(),
+    );
+    // The same snippet can be seen twice: once without a locator (e.g. from an
+    // earlier code path) and once with one. Fill the gap instead of overwriting.
+    if (hit.heading || hit.lineStart) {
+      this.db.prepare(`
+        UPDATE external_snippets
+        SET heading = CASE WHEN heading = '' THEN ? ELSE heading END,
+            line_start = CASE WHEN line_start = 0 THEN ? ELSE line_start END,
+            line_end = CASE WHEN line_end = 0 THEN ? ELSE line_end END
+        WHERE kind = ? AND source_path = ? AND file_hash = ?
+      `).run(hit.heading ?? '', hit.lineStart ?? 0, hit.lineEnd ?? 0, hit.kind, hit.sourcePath, hash);
+    }
     return this.db.prepare(`
       SELECT * FROM external_snippets
       WHERE kind = ? AND source_path = ? AND file_hash = ?
@@ -1597,12 +1700,12 @@ export class Store {
         path: row.url || row.source_path,
         fileHash: row.file_hash,
         title: row.title || row.source_path,
-        heading: '',
+        heading: row.heading ?? '',
         page: 1,
         offsetStart: 0,
         offsetEnd: row.text.length,
-        lineStart: 0,
-        lineEnd: 0,
+        lineStart: row.line_start ?? 0,
+        lineEnd: row.line_end ?? 0,
         text: row.text,
         sourceKind: row.kind,
         ...(row.url ? { url: row.url } : {}),

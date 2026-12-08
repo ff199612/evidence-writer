@@ -403,7 +403,15 @@ export default function App() {
         evidenceCards: EvidenceCardView[];
         rejected: unknown[];
         passagesConsidered?: Array<{ sourceKind?: string; selfReference?: boolean }>;
-        search?: { query: string; keywords: string[]; hops?: number; rewritten?: string[]; semanticHits?: number };
+        search?: {
+          query: string;
+          keywords: string[];
+          hops?: number;
+          rewritten?: string[];
+          semanticHits?: number;
+          externalGate?: { consulted: boolean; reason: string; independentLocal: number };
+          mcp?: Array<{ name: string; hits: number; queries: number; duplicates?: number; error?: string }>;
+        };
         cache?: { hit: boolean };
       }>('/api/verify', {
         claim: text,
@@ -422,6 +430,9 @@ export default function App() {
       const considered = result.passagesConsidered ?? [];
       const webHits = considered.filter((p) => p.sourceKind === 'web').length;
       const rewritten = result.search?.rewritten ?? [];
+      const gate = result.search?.externalGate;
+      const mcpTrace = result.search?.mcp ?? [];
+      const clip = (value: string, max: number) => (value.length > max ? `${value.slice(0, max)}…` : value);
       // Pinned above the cards: compact retrieval summary without raw query terms.
       const parts: string[] = [
         result.verdict,
@@ -434,6 +445,18 @@ export default function App() {
       if (considered.length) parts.push(`已查 ${considered.length}${webHits ? `（联网 ${webHits}）` : ''}`);
       if (rewritten.length) parts.push(`改写 ${Math.min(rewritten.length, 4)} 角度`);
       if (result.search?.semanticHits) parts.push(`语义召回 ${result.search.semanticHits}`);
+      // External tiers are gated: "0 external snippets" may mean "never asked",
+      // which is a different problem from "asked and got nothing". Say which.
+      if (gate) {
+        if (!gate.consulted) parts.push(`未问外部（${clip(gate.reason, 18)}）`);
+        else if (mcpTrace.length === 0) parts.push('已问外部 · 无可用来源');
+      }
+      if (mcpTrace.length) {
+        const mcpHits = mcpTrace.reduce((sum, item) => sum + (item.hits ?? 0), 0);
+        const deduped = mcpTrace.reduce((sum, item) => sum + (item.duplicates ?? 0), 0);
+        const failures = mcpTrace.filter((item) => item.error).length;
+        parts.push(`外部 ${mcpTrace.length} 源 ${mcpHits} 命中${deduped ? `（跨源去重 ${deduped}）` : ''}${failures ? ` · ${failures} 源异常` : ''}`);
+      }
       if (result.cache?.hit) parts.push('缓存命中');
       setNotice('');
       setVerifyNote(`${parts.join(' · ')} · 仅供参考，非定论，须回验原文${result.reason ? `：${result.reason}` : ''}`);
@@ -1273,7 +1296,12 @@ export default function App() {
               await post(`/api/mcp-sources/${id}/toggle`, { enabled });
               await refreshLibraries();
             }}
-            onMcpTest={(body) => post<{ hits: SearchHit[] }>('/api/mcp-sources/test', body)}
+            onMcpTest={(body) => post<{ hits: SearchHit[]; plan?: { queries: string[]; labels: string[] } | null; capabilities?: Record<string, unknown> | null; ms?: number }>('/api/mcp-sources/test', body)}
+            onMcpPolicy={async (id, patch) => {
+              await api(`/api/mcp-sources/${id}/policy`, { method: 'PATCH', body: JSON.stringify(patch) });
+              await refreshLibraries();
+              setNotice('MCP 检索策略已更新');
+            }}
           />
         </Suspense>
       )}
@@ -1387,7 +1415,11 @@ export default function App() {
             onAdd={async (body) => { await post('/api/mcp-sources', body); refreshLibraries(); }}
             onRemove={async (id) => { await api(`/api/mcp-sources/${id}`, { method: 'DELETE' }); refreshLibraries(); }}
             onToggle={async (id, enabled) => { await post(`/api/mcp-sources/${id}/toggle`, { enabled }); refreshLibraries(); }}
-            onTest={(body) => post<{ hits: SearchHit[] }>('/api/mcp-sources/test', body)}
+            onTest={(body) => post<{ hits: SearchHit[]; plan?: { queries: string[]; labels: string[] } | null; capabilities?: Record<string, unknown> | null; ms?: number }>('/api/mcp-sources/test', body)}
+            onPolicy={async (id, patch) => {
+              await api(`/api/mcp-sources/${id}/policy`, { method: 'PATCH', body: JSON.stringify(patch) });
+              await refreshLibraries();
+            }}
             usage={usage}
             cacheStats={cacheStats}
             onRefreshUsage={refreshUsage}

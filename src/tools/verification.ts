@@ -13,7 +13,15 @@ import type { ToolContext } from './context.js';
  * change. It invalidates stored results so an algorithm upgrade is actually visible
  * instead of being masked by a cached verdict from the old code.
  */
-export const VERIFICATION_ALGO_VERSION = '2026-12-08-rrf-rerank-v3';
+/**
+ * Bump this whenever the verification prompt, citation guards or retrieval logic
+ * change. It invalidates stored results so an algorithm upgrade is actually visible
+ * instead of being masked by a cached verdict from the old code.
+ *
+ * rrf-rerank-v4: the external tier now takes part in rank fusion, the coverage gate
+ * counts only corroborating local rows, and MCP hits are scored/deduplicated.
+ */
+export const VERIFICATION_ALGO_VERSION = '2026-12-08-rrf-rerank-v4';
 
 export function verificationCacheKey(
   tool: 'verify_claim' | 'verify_document',

@@ -30,6 +30,10 @@ import {
   type ImportOne, type ImportOneResult,
 } from '../importer.js';
 import { queryMcpSource } from '../mcp-bridge.js';
+import { parseScopePaths } from '../mcp/scope.js';
+import type { McpCapabilities } from '../mcp/probe.js';
+import type { McpQueryPlan } from '../mcp/plan.js';
+import { mcpSourceMetrics } from '../mcp/stats.js';
 import { recognizeImage, type OcrRect } from '../ocr.js';
 import { readImage, saveImage } from '../image-store.js';
 import { assertImportPathAllowed, hostGuard, HttpError, loadSecuritySettings, tokenGuard } from './security.js';
@@ -90,16 +94,29 @@ function cardView(card: EvidenceCardStatus) {
 }
 
 function mcpSourceView(source: McpSource) {
+  const parse = <T,>(raw: string | undefined, fallback: T): T => {
+    try { return JSON.parse(raw || '') as T; } catch { return fallback; }
+  };
+  const capabilities = parse<Record<string, unknown> | null>(source.capabilities, null);
+  // An empty object is the column default, not a probe result.
+  const probed = capabilities && typeof capabilities === 'object' && Object.keys(capabilities).length > 0
+    ? capabilities
+    : null;
   return {
     id: source.id,
     name: source.name,
     transport: source.transport,
     command: source.command,
-    args: (() => { try { return JSON.parse(source.args || '[]') as string[]; } catch { return []; } })(),
+    args: parse<string[]>(source.args, []),
     url: source.url,
-    headers: (() => { try { return JSON.parse(source.headers || '{}') as Record<string, string>; } catch { return {}; } })(),
+    headers: parse<Record<string, string>>(source.headers, {}),
     toolName: source.tool_name,
-    defaultArgs: (() => { try { return JSON.parse(source.default_args || '{}') as Record<string, unknown>; } catch { return {}; } })(),
+    defaultArgs: parse<Record<string, unknown>>(source.default_args, {}),
+    paths: parseScopePaths(source.paths),
+    weight: source.weight ?? 1,
+    maxQueries: source.max_queries ?? 3,
+    minCoverage: source.min_coverage ?? 0.2,
+    capabilities: probed,
     enabled: Boolean(source.enabled),
     description: source.description,
   };
@@ -127,6 +144,11 @@ function parseMcpBody(body: Record<string, unknown>): Omit<McpSource, 'id' | 'cr
   const defaultArgs = rawDefaultArgs && typeof rawDefaultArgs === 'object' && !Array.isArray(rawDefaultArgs)
     ? rawDefaultArgs as Record<string, unknown>
     : (() => { try { return JSON.parse(String(rawDefaultArgs ?? '{}')) as Record<string, unknown>; } catch { return {}; } })();
+  const rawPaths = body.paths;
+  const paths = parseScopePaths(rawPaths);
+  const weight = Number(body.weight);
+  const maxQueries = Number(body.maxQueries ?? body.max_queries);
+  const minCoverage = Number(body.minCoverage ?? body.min_coverage);
   return {
     name,
     transport,
@@ -136,6 +158,10 @@ function parseMcpBody(body: Record<string, unknown>): Omit<McpSource, 'id' | 'cr
     headers: JSON.stringify(headers),
     tool_name: String(body.toolName ?? body.tool_name ?? ''),
     default_args: JSON.stringify(defaultArgs),
+    paths: JSON.stringify(paths),
+    weight: Number.isFinite(weight) && weight > 0 ? weight : 1,
+    max_queries: Number.isFinite(maxQueries) ? Math.max(1, Math.min(3, Math.round(maxQueries))) : 3,
+    min_coverage: Number.isFinite(minCoverage) ? Math.max(0, Math.min(1, minCoverage)) : 0.2,
     enabled: body.enabled === false ? 0 : 1,
     description: String(body.description ?? ''),
   };
@@ -331,6 +357,11 @@ export function createWebApp(
     res.json({ ok: true, sources: store.listMcpSources().map(mcpSourceView) });
   }));
 
+  /** Per-source call counts, latency percentiles and last error. */
+  app.get('/api/mcp-sources/health', wrap(async (_req, res) => {
+    res.json({ ok: true, sources: mcpSourceMetrics() });
+  }));
+
   app.post('/api/mcp-sources', wrap(async (req, res) => {
     const source = store.addMcpSource(parseMcpBody(req.body ?? {}));
     res.json({ ok: true, source: mcpSourceView(source) });
@@ -344,8 +375,39 @@ export function createWebApp(
       ? saved
       : { ...parseMcpBody(req.body ?? {}), id: 0, created_at: '' };
     const query = String(req.body?.query ?? 'evidence');
-    const hits = await queryMcpSource(source, query, Number(req.body?.limit ?? 3), 8000);
-    res.json({ ok: true, hits });
+    const started = Date.now();
+    let capabilities: McpCapabilities | null = null;
+    let plan: McpQueryPlan | null = null;
+    const hits = await queryMcpSource(source, query, Number(req.body?.limit ?? 3), 20000, {
+      // A saved source keeps the probe so the next verification skips the round trip.
+      onProbed: (caps) => {
+        capabilities = caps;
+        if (saved) store.setMcpCapabilities(saved.id, JSON.stringify(caps));
+      },
+      onPlan: (value) => { plan = value; },
+    });
+    res.json({ ok: true, hits, capabilities, plan, ms: Date.now() - started });
+  }));
+
+  /** Retrieval policy: which folders this source may search, its fusion weight, query budget. */
+  app.patch('/api/mcp-sources/:id/policy', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const body = req.body ?? {};
+    // An explicit array (even empty) replaces the scope; anything else leaves it untouched.
+    const hasPaths = Array.isArray(body.paths);
+    const updated = store.updateMcpSourcePolicy(id, {
+      ...(hasPaths ? { paths: JSON.stringify(parseScopePaths(body.paths)) } : {}),
+      ...(Number.isFinite(Number(body.weight)) ? { weight: Math.max(0.1, Math.min(3, Number(body.weight))) } : {}),
+      ...(Number.isFinite(Number(body.maxQueries))
+        ? { maxQueries: Math.max(1, Math.min(3, Math.round(Number(body.maxQueries)))) } : {}),
+      ...(Number.isFinite(Number(body.minCoverage))
+        ? { minCoverage: Math.max(0, Math.min(1, Number(body.minCoverage))) } : {}),
+    });
+    if (!updated) {
+      res.status(404).json({ ok: false, error: `MCP source ${id} not found` });
+      return;
+    }
+    res.json({ ok: true, source: mcpSourceView(updated) });
   }));
 
   app.post('/api/mcp-sources/:id/toggle', wrap(async (req, res) => {
