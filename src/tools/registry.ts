@@ -1029,9 +1029,9 @@ function readVerificationCache<T extends Record<string, unknown>>(ctx: ToolConte
   try {
     const value = JSON.parse(raw) as T;
     const record = value as Record<string, unknown>;
-    const refresh = (card: Record<string, unknown>) => {
+    const refresh = (card: Record<string, unknown>): Record<string, unknown> | null => {
       const current = typeof card.id === 'number' ? ctx.store.getEvidenceCard(card.id) : undefined;
-      if (!current) return card;
+      if (!current) return null; // deleted since caching: a ghost card must not resurface
       return {
         ...card,
         reviewStatus: current.review_status,
@@ -1040,13 +1040,17 @@ function readVerificationCache<T extends Record<string, unknown>>(ctx: ToolConte
       };
     };
     if (Array.isArray(record.evidenceCards)) {
-      record.evidenceCards = (record.evidenceCards as Array<Record<string, unknown>>).map(refresh);
+      record.evidenceCards = (record.evidenceCards as Array<Record<string, unknown>>)
+        .map(refresh)
+        .filter((card): card is Record<string, unknown> => Boolean(card));
     }
     if (Array.isArray(record.paragraphs)) {
       record.paragraphs = (record.paragraphs as Array<Record<string, unknown>>).map((paragraph) => ({
         ...paragraph,
         evidenceCards: Array.isArray(paragraph.evidenceCards)
-          ? (paragraph.evidenceCards as Array<Record<string, unknown>>).map(refresh)
+          ? (paragraph.evidenceCards as Array<Record<string, unknown>>)
+            .map(refresh)
+            .filter((card): card is Record<string, unknown> => Boolean(card))
           : paragraph.evidenceCards,
       }));
     }
@@ -1269,7 +1273,7 @@ function assertQuota(ctx: ToolContext, tool: string): void {
   if (!quota || quota <= 0) return;
   const used = ctx.store.usageSummary(monthStartUtc()).totalTokens;
   if (used >= quota) {
-    throw new Error(`本月本地 AI 额度已用尽（${used}/${quota} tokens）。可更换模型端点、调高 EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA，或改用检索/核验等离线功能。`);
+    throw new Error(`${tool}：本月本地 AI 额度已用尽（${used}/${quota} tokens）。可更换模型端点、调高 EVIDENCE_WRITER_MONTHLY_TOKEN_QUOTA，或改用检索/核验等离线功能。`);
   }
 }
 
@@ -1941,7 +1945,6 @@ export const tools: ToolDefinition[] = [
       // A local-only result made entirely of self-reference cannot corroborate anything.
       // When web is opted in, fall back to the lowest-priority external tier for independent
       // material. External hits are always qualify-only and need human review downstream.
-      const tiers = defaultTiers(parsed);
       // Web is opt-in and is NOT part of defaultTiers() (which is why the old
       // `tiers.includes('web')` guard here was always false and the fallback
       // never ran). Mirror collectEvidence: includeWeb=true is the switch.

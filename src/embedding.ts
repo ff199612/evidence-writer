@@ -376,14 +376,6 @@ function loadVectors(
   return entry.vectors;
 }
 
-/** Dot product of two equally sized vectors. */
-function dotProduct(a: ArrayLike<number>, b: ArrayLike<number>): number {
-  if (a.length !== b.length) return Number.NaN;
-  let sum = 0;
-  for (let i = 0; i < a.length; i += 1) sum += a[i] * b[i];
-  return sum;
-}
-
 /**
  * Semantic passage recall: embed the query, then rank passages by cosine
  * similarity. Passages are embedded on first use and cached in SQLite, so

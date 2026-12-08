@@ -32,7 +32,9 @@ function stableId(sourceId: number, text: string): number {
     hash ^= input.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return MCP_ID_BASE + (hash >>> 0) % 100_000_000;
+  // Use the full 32-bit space: the old %100_000_000 threw away 97 digits of entropy
+  // and started colliding at a few thousand snippets.
+  return MCP_ID_BASE + (hash >>> 0);
 }
 
 function parseJson<T>(raw: string, fallback: T): T {

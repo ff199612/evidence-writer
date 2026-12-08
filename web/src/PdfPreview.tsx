@@ -64,7 +64,6 @@ export default function PdfPreview({ docId, page, path, quote, offsetStart, offs
   const [map, setMap] = useState<PdfMap | null>(null);
   const [currentPage, setCurrentPage] = useState(Math.max(1, page));
   const [boxes, setBoxes] = useState<Box[]>([]);
-  const [scale, setScale] = useState(1.4);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -126,7 +125,6 @@ export default function PdfPreview({ docId, page, path, quote, offsetStart, offs
         const base = page.getViewport({ scale: 1 });
         const available = wrapRef.current?.clientWidth ?? 800;
         const fitted = Math.min(2.2, Math.max(0.6, (available - 32) / base.width));
-        setScale(fitted);
         const viewport = page.getViewport({ scale: fitted });
         const canvas = canvasRef.current!;
         const context = canvas.getContext('2d');
@@ -155,7 +153,7 @@ export default function PdfPreview({ docId, page, path, quote, offsetStart, offs
         if (quote && quote.trim().length >= 6) needles.push(quote.trim());
 
         const blocks = pageMap.blocks ?? [];
-        let matched: Box[] = [];
+        const matched: Box[] = [];
         for (const needle of needles) {
           const normalizedNeedle = normalize(needle).slice(0, 120);
           if (normalizedNeedle.length < 6) continue;

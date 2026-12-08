@@ -794,6 +794,11 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .review-pill.accepted { background: #e5f4ea; color: #256c3f; }
 .review-pill.superseded { background: #f6e8eb; color: #9d2d43; }
 .review-pill.reviewed { background: #f3effb; color: var(--purple); }
+.review-pill.muted { background: #f1f1ef; color: var(--muted); }
+.card-suggestion { margin-top: 10px; padding: 10px 11px; border-radius: 8px; background: var(--paper-3); border: 1px dashed var(--line); }
+.card-suggestion-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.card-suggestion p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--ink); }
+.card-suggestion-actions { display: flex; gap: 6px; margin-top: 8px; }
 
 /* --- selection bubble menu (Flowing-style ask / polish / continue on selection) --- */
 .bubble-menu {

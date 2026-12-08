@@ -1140,6 +1140,8 @@ export default function App() {
           onConflictClick={() => setConflictOpen(true)}
           onExportBundle={exportBundle}
           onImportBundle={importBundle}
+          onAdoptSuggestion={adoptCardSuggestion}
+          onDismissSuggestion={dismissCardSuggestion}
         />
       </main>
       ) : page === 'projects' ? (

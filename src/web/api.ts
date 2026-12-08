@@ -1,5 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileHash, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
@@ -16,7 +16,7 @@ import { findTool } from '../tools/registry.js';
 import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
 import { defaultWebSearchConfig, normalizeProvider, searchWeb, type WebSearchConfig } from '../web-search.js';
-import { checkPdfExtractor, extractPdf } from '../pdf.js';
+import { checkPdfExtractor } from '../pdf.js';
 import { getPageLayout } from '../pdf-cache.js';
 import { backfillDocumentContent } from '../document-text.js';
 import { rebuildDocumentIndex, rebuildLegacyDocuments } from '../rebuild.js';
@@ -31,6 +31,16 @@ import { queryMcpSource } from '../mcp-bridge.js';
 import { recognizeImage, type OcrRect } from '../ocr.js';
 import { readImage, saveImage } from '../image-store.js';
 import { assertImportPathAllowed, hostGuard, HttpError, loadSecuritySettings, tokenGuard } from './security.js';
+
+/** Version from package.json so it can never drift from the released build. */
+const SERVICE_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname ?? '.', '..', '..', 'package.json'), 'utf8')) as { version?: string };
+    return pkg.version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 type AsyncHandler = (req: Request, res: Response) => Promise<void>;
 
@@ -218,7 +228,7 @@ export function createWebApp(
   };
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'evidence-writer', version: '0.3.0' });
+    res.json({ ok: true, service: 'evidence-writer', version: SERVICE_VERSION });
   });
 
   app.get('/api/status', wrap(async (_req, res) => {

@@ -342,11 +342,13 @@ export function ParagraphInspectPanel({
 
 export function EvidencePanel({
   cards, note, onOpenSource, summary, filter, onFilter, conflicts, onConflictClick,
-  onExportBundle, onImportBundle,
+  onExportBundle, onImportBundle, onAdoptSuggestion, onDismissSuggestion,
 }: {
   cards: EvidenceCardView[];
   note?: string;
   onOpenSource: (card: EvidenceCardView) => void;
+  onAdoptSuggestion: (card: EvidenceCardView) => void;
+  onDismissSuggestion: (card: EvidenceCardView) => void;
   summary: Record<Verdict, number>;
   filter: Verdict | 'all';
   onFilter: (value: Verdict | 'all') => void;
@@ -356,7 +358,10 @@ export function EvidencePanel({
   onImportBundle: (file: File) => void;
 }) {
   const [expandedCards, setExpandedCards] = useState<number[]>([]);
-  useEffect(() => setExpandedCards([]), [cards]);
+  // Reset expansion only when the card SET changes. Depending on `cards` collapsed
+  // every card on a status update (adopt/dismiss), hiding the result of the click.
+  const cardKey = cards.map((card) => card.id).join(',');
+  useEffect(() => setExpandedCards([]), [cardKey]);
   const [sourceFilter, setSourceFilter] = useState<string[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('evidence-writer:card-sources') ?? 'null') as string[] | null;
@@ -550,6 +555,32 @@ export function EvidencePanel({
                     <span className="pill">{location}</span>
                     <span className="arrow">↗</span>
                   </button>
+                  {card.suggestion && (
+                    <div className="card-suggestion">
+                      <div className="card-suggestion-head">
+                        <span className="eyebrow">改写建议</span>
+                        {card.suggestionStatus === 'accepted' && <span className="review-pill accepted">已采纳</span>}
+                        {card.suggestionStatus === 'dismissed' && <span className="review-pill muted">已忽略</span>}
+                      </div>
+                      <p>{card.suggestion}</p>
+                      <div className="card-suggestion-actions">
+                        <button
+                          type="button"
+                          className="action-btn small"
+                          onClick={() => onAdoptSuggestion(card)}
+                        >
+                          采纳到正文
+                        </button>
+                        <button
+                          type="button"
+                          className="action-btn small subtle"
+                          onClick={() => onDismissSuggestion(card)}
+                        >
+                          {card.suggestionStatus === 'dismissed' ? '取消忽略' : '忽略'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="card-foot">
                     <span>{isSag ? `MCP 行号引用 L${card.lineStart ?? 0}–${card.lineEnd ?? 0}` : `offset ${card.offsetStart}–${card.offsetEnd}`}</span>
                     <span>{card.stale ? card.staleReason : card.quoteExact ? '逐字引用' : '片段兜底'}</span>

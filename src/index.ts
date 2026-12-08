@@ -10,6 +10,7 @@ import { checkModelConfig, probeModels } from './model.js';
 import { tools } from './tools/registry.js';
 import { createWebApp } from './web/api.js';
 import { rebuildAllDocuments, rebuildLegacyDocuments } from './rebuild.js';
+import { closeMcpClients } from './mcp-bridge.js';
 
 const command = process.argv[2] ?? 'serve';
 
@@ -30,14 +31,17 @@ async function main(): Promise<void> {
       if (pruned.snippets || pruned.cache || pruned.usage) {
         console.log(`pruned: snippets=${pruned.snippets} cache=${pruned.cache} usage=${pruned.usage}`);
       }
-      const staticDir = join(process.cwd(), 'web-dist');
-      const addinDir = join(process.cwd(), 'word-addin-dist');
+      // Resolve assets relative to this module, not the shell's cwd: launching from
+      // another directory used to silently disable the built UI.
+      const projectRoot = join(import.meta.dirname ?? process.cwd(), '..');
+      const staticDir = join(projectRoot, 'web-dist');
+      const addinDir = join(projectRoot, 'word-addin-dist');
       const addinReady = existsSync(join(addinDir, 'taskpane.html'));
       const app = createWebApp(store, config, {
         staticDir: existsSync(join(staticDir, 'index.html')) ? staticDir : undefined,
         addinDir: addinReady ? addinDir : undefined,
       });
-      app.listen(port, '127.0.0.1', () => {
+      const server = app.listen(port, '127.0.0.1', () => {
         console.log(`evidence-writer web UI: http://127.0.0.1:${port}`);
         if (addinReady) {
           console.log(`Word add-in: http://127.0.0.1:${port}/word-addin/taskpane.html`);
@@ -46,6 +50,24 @@ async function main(): Promise<void> {
           console.warn('Web assets not built. Run: npm run build:web');
         }
       });
+
+      // Graceful shutdown: stop accepting requests, close pooled MCP sessions and the
+      // SQLite handle so WAL files are checkpointed instead of left behind.
+      let closing = false;
+      const shutdown = async (signal: string) => {
+        if (closing) return;
+        closing = true;
+        console.log(`received ${signal}, shutting down`);
+        const force = setTimeout(() => process.exit(1), 5000);
+        force.unref();
+        await new Promise<void>((done) => server.close(() => done()));
+        await closeMcpClients();
+        store.close();
+        clearTimeout(force);
+        process.exit(0);
+      };
+      process.on('SIGINT', () => { void shutdown('SIGINT'); });
+      process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
       break;
     }
     case 'rebuild-index': {

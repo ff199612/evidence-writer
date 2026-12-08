@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api, post, put } from './api';
 
 interface SemanticSettingsProps {
@@ -60,7 +60,9 @@ export default function SemanticSettings({ onChanged }: SemanticSettingsProps) {
   const [rerankBaseUrl, setRerankBaseUrl] = useState('');
   const [rerankRemoteModel, setRerankRemoteModel] = useState('');
 
-  const apply = (next: SemanticConfig) => {
+  // `apply`/`load` are stable so the mount effect can depend on `load` without
+  // re-fetching on every render.
+  const apply = useCallback((next: SemanticConfig) => {
     setConfig(next);
     setProvider(next.provider);
     setLocalModel(next.model);
@@ -72,13 +74,13 @@ export default function SemanticSettings({ onChanged }: SemanticSettingsProps) {
     setRerankModel(next.rerank.model);
     setRerankBaseUrl(next.rerank.baseUrl);
     setRerankRemoteModel(next.rerank.remoteModel);
-  };
+  }, []);
 
-  const load = () => api<SemanticConfig>('/api/semantic')
+  const load = useCallback(() => api<SemanticConfig>('/api/semantic')
     .then(apply)
-    .catch((error: Error) => setMessage(error.message));
+    .catch((error: Error) => setMessage(error.message)), [apply]);
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load(); }, [load]);
 
   const save = async (patch: Record<string, unknown>) => {
     setBusy(true);

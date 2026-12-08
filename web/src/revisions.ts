@@ -104,7 +104,6 @@ export const TrackChanges = Extension.create({
   name: 'trackChanges',
 
   addProseMirrorPlugins() {
-    const editor = this.editor;
     return [new Plugin<boolean>({
       key: trackChangesKey,
       state: {

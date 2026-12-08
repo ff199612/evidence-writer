@@ -370,6 +370,11 @@ export function Editor({
     cardAdoptedRef.current(cardAdoption.cardId, true);
   }, [editor, cardAdoption]);
 
+  // Hooks must run unconditionally: keep this above the `!editor` early return.
+  // `editor?.state.doc` is a real dependency — a new doc identity means the text changed.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const matches = useMemo(() => (editor ? findMatches(editor, findText) : []), [editor, findText, editor?.state.doc]);
+
   if (!editor) return <div className="editor-shell">正在载入编辑器…</div>;
 
   const selection = () => editor.state.doc.textBetween(
@@ -541,8 +546,6 @@ export function Editor({
     onMentionInsert(entry, { from: mentionRef.current.from, to: mentionRef.current.to });
     setMention(null);
   };
-
-  const matches = useMemo(() => findMatches(editor, findText), [editor, findText, editor.state.doc]);
 
   const updateFind = (text: string) => {
     setFindText(text);

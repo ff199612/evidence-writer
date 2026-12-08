@@ -226,7 +226,7 @@ function asArray(value: unknown): unknown[] {
   return [];
 }
 
-function normalizeHit(item: unknown, engine: WebSearchProvider, limit: number): WebSearchHit | null {
+function normalizeHit(item: unknown, engine: WebSearchProvider): WebSearchHit | null {
   if (!item || typeof item !== 'object') return null;
   const record = item as Record<string, unknown>;
   const nested = record.web && typeof record.web === 'object' ? record.web as Record<string, unknown> : record;
@@ -289,12 +289,27 @@ function scoreHit(hit: WebSearchHit, terms: string[]): number {
   return SOURCE_WEIGHT[hit.engine] + coverage * 3 + excerptRichness;
 }
 
-/** Call a single concrete engine through the public entry point (no recursion in auto). */
+/**
+ * Call a single concrete engine through the public entry point (no recursion in auto).
+ * `timeoutMs` is a hard ceiling: `searchWeb` clamps its own timeout from `config.timeoutMs`,
+ * so without narrowing it here one dead engine could stall the whole tier for the full
+ * global budget. The race fires slightly after the inner timeout so the inner (more
+ * specific) warning normally wins.
+ */
 async function runEngine(config: WebSearchConfig, provider: WebSearchProvider, term: string, cap: number, timeoutMs: number): Promise<WebSearchResult> {
+  const budget = Math.max(2000, Math.min(config.timeoutMs, timeoutMs));
+  const scoped: WebSearchConfig = { ...config, provider, timeoutMs: budget };
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await searchWeb({ ...config, provider }, term, cap);
+    const expired = new Promise<WebSearchResult>((resolve) => {
+      timer = setTimeout(() => resolve({ hits: [], warning: `${provider} 超时（>${budget}ms）` }), budget + 1500);
+      timer.unref?.();
+    });
+    return await Promise.race([searchWeb(scoped, term, cap), expired]);
   } catch (error) {
     return { hits: [], warning: `${provider} 调用失败：${(error as Error).message}` };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -480,7 +495,7 @@ export async function searchWeb(
     }
 
     const hits = asArray(payload)
-      .map((item) => normalizeHit(item, config.provider, cap))
+      .map((item) => normalizeHit(item, config.provider))
       .filter((hit): hit is WebSearchHit => hit !== null)
       .slice(0, cap);
     return { hits };

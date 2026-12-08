@@ -106,15 +106,6 @@ export function htmlToParagraphs(html: string): string[] {
     .filter(Boolean);
 }
 
-function bodyParagraph(text: string, layout: ExportLayout): Paragraph {
-  return new Paragraph({
-    alignment: AlignmentType.JUSTIFIED,
-    spacing: { line: layout.lineSpacing, lineRule: LineRuleType.EXACT, before: 0, after: 0 },
-    indent: layout.firstLineIndent > 0 ? { firstLine: layout.firstLineIndent } : undefined,
-    children: [new TextRun({ text, font: layout.bodyFont, size: layout.bodySize })],
-  });
-}
-
 function appendixParagraph(text: string, layout: ExportLayout): Paragraph {
   return new Paragraph({
     alignment: AlignmentType.LEFT,

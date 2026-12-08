@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import type { AppConfig } from './config.js';
 import type { EvidencePointer } from './evidence.js';
 import { normalizeIndexText, toSimplified } from './text-normalize.js';
@@ -1706,6 +1706,21 @@ export class Store {
       // corresponding file on disk, so a filesystem check would be a false positive.
       if (!doc.path.startsWith('bundle://') && !existsSync(doc.path)) {
         return { ...card, ...origin, stale: true, staleReason: '来源文件在磁盘上不存在' };
+      }
+      // The stored hash only changes when the document is re-imported. A file edited in
+      // place (same path, new bytes) therefore kept its old hash and looked valid while
+      // the quoted offsets now point at different characters. Compare size+mtimes too.
+      if (!doc.path.startsWith('bundle://') && (doc.source_size || doc.source_mtime)) {
+        try {
+          const stat = statSync(doc.path);
+          const changed = (doc.source_size && stat.size !== doc.source_size)
+            || (doc.source_mtime && Math.abs(Math.floor(stat.mtimeMs) - doc.source_mtime) > 1000);
+          if (changed) {
+            return { ...card, ...origin, stale: true, staleReason: '来源文件已在磁盘上被修改，需重新导入后复核' };
+          }
+        } catch {
+          // unreadable stat: fall through to the benign result rather than a false alarm
+        }
       }
       return { ...card, ...origin, stale: false, staleReason: '' };
     });
