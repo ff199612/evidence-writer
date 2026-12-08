@@ -20,6 +20,14 @@ const verdictMeta: Record<Verdict, { label: string; icon: string; cls: string }>
   unclear: { label: '存疑', icon: '?', cls: 'unclear' },
 };
 
+/** Objective anchoring of a card, derived from verifiable signals (not model confidence). */
+const strengthMeta: Record<NonNullable<EvidenceCardView['strength']>['level'], { label: string; cls: string; hint: string }> = {
+  strong: { label: '锚定强', cls: 'strong', hint: '逐字命中且措辞高度相关，非自引、来源可回验' },
+  moderate: { label: '锚定中', cls: 'moderate', hint: '部分相关或多源印证，仍受一项客观限制' },
+  weak: { label: '锚定弱', cls: 'weak', hint: '措辞重叠弱、本稿自引或外部索引，需人工判断' },
+  invalid: { label: '来源失效', cls: 'invalid', hint: '来源变更/不存在或引文未逐字定位' },
+};
+
 /** Verdict says how evidence bears on the claim; status says whether the claim is safe to use. */
 const epistemicMeta: Record<NonNullable<EvidenceCardView['epistemicStatus']>, { label: string; cls: string }> = {
   verified_fact: { label: '可采信事实', cls: 'fact' },
@@ -308,7 +316,7 @@ export function ParagraphInspectPanel({
               </span>
               <span>{paragraph.reason}</span>
               {typeof paragraph.confidence === 'number' && (
-                <span className="muted">置信度 {Math.round(paragraph.confidence * 100)}%</span>
+                <span className="muted" title="模型对整句的主观打分，无校准标准，仅供内部参考">模型主观分 {Math.round(paragraph.confidence * 100)}%</span>
               )}
             </div>
             <div className="inspect-cards">
@@ -539,7 +547,25 @@ export function EvidencePanel({
                 <span className={`pill tier-${cardTier(card)}`}>
                   {cardTier(card) === 'project' ? '项目库' : cardTier(card) === 'general' ? '通用库' : cardTier(card) === 'mcp' ? '外部 MCP' : cardTier(card) === 'web' ? '联网核查' : '外部 MCP'}
                 </span>
-                <span className="confidence">{card.stale ? '失效' : `${Math.round(card.confidence * 100)}%`}</span>
+                {(() => {
+                  // Old cards predate the strength field: derive a conservative
+                  // fallback from the same objective signals, never from confidence.
+                  const strength = card.strength ?? {
+                    level: card.stale ? 'invalid' as const
+                      : card.lowRelevance || card.selfReference ? 'weak' as const
+                      : 'moderate' as const,
+                    label: '', reasons: [] as string[],
+                  };
+                  const sm = strengthMeta[strength.level] ?? strengthMeta.moderate;
+                  const tip = strength.reasons.length
+                    ? `证据强度：${sm.label}\n依据：${strength.reasons.join('；')}`
+                    : `证据强度：${sm.label}（${sm.hint}）`;
+                  return (
+                    <span className={`strength-badge strength-${sm.cls}`} title={tip}>
+                      <span className="strength-label">锚定</span>{sm.label}
+                    </span>
+                  );
+                })()}
                 {card.lowRelevance && (
                   <span className="pill low-relevance" title="引文逐字存在，但与本句措辞重叠较弱；请自行判断是否采信">弱相关</span>
                 )}
@@ -575,6 +601,12 @@ export function EvidencePanel({
                   <blockquote>“{card.quote}”</blockquote>
                   {card.stanceNote && (
                     <p className="stance-note"><span className="eyebrow">本条证据说明</span>{card.stanceNote}</p>
+                  )}
+                  {card.strength && card.strength.reasons.length > 0 && (
+                    <p className="strength-reasons">
+                      <span className="eyebrow">证据强度依据 · {card.strength.label}</span>
+                      {card.strength.reasons.join('；')}
+                    </p>
                   )}
                   <button
                     type="button"

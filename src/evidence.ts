@@ -51,6 +51,99 @@ export function sourceDisplayName(path: string): string {
 /** Verdicts a single evidence item may express about the claim. */
 export type Stance = 'support' | 'contradict' | 'qualify' | 'unclear';
 
+/**
+ * How strongly a card is anchored in verifiable evidence.
+ *
+ * Deliberately derived ONLY from objective signals — never from the model's
+ * self-reported `confidence`, which has no calibration rule and was observed
+ * to stamp "90%" on passages that did not even mention the claimed event.
+ */
+export type EvidenceStrengthLevel = 'strong' | 'moderate' | 'weak' | 'invalid';
+
+export interface EvidenceStrength {
+  level: EvidenceStrengthLevel;
+  label: string;
+  /** Human-readable, objective basis for the level — shown to the author. */
+  reasons: string[];
+}
+
+export interface EvidenceStrengthInput {
+  stale?: boolean;
+  citationInvalid?: boolean;
+  selfReference?: boolean;
+  lowRelevance?: boolean;
+  relevance?: number;
+  /** Count of independent sources that returned the same passage. */
+  sightings?: number;
+  sourceKind?: string;
+}
+
+const STRENGTH_LABELS: Record<EvidenceStrengthLevel, string> = {
+  strong: '强',
+  moderate: '中',
+  weak: '弱',
+  invalid: '失效',
+};
+
+const STRENGTH_RANK: Record<EvidenceStrengthLevel, number> = {
+  invalid: 0, weak: 1, moderate: 2, strong: 3,
+};
+
+/**
+ * Objective evidence strength. Returns a level plus the exact reasons behind
+ * it so the author can audit the rating instead of trusting an opaque number.
+ */
+export function evidenceStrength(input: EvidenceStrengthInput): EvidenceStrength {
+  const reasons: string[] = [];
+  const rel = typeof input.relevance === 'number' && Number.isFinite(input.relevance)
+    ? Math.max(0, Math.min(1, input.relevance)) : 0;
+
+  if (input.stale) {
+    reasons.push('来源文件已变更或不存在，需重新导入');
+  }
+  if (input.citationInvalid) {
+    reasons.push('引文未能在来源中逐字定位');
+  }
+  if (input.stale || input.citationInvalid) {
+    return { level: 'invalid', label: STRENGTH_LABELS.invalid, reasons };
+  }
+
+  // Base level from lexical relevance to the claim.
+  let level: EvidenceStrengthLevel = rel >= 0.6 ? 'strong' : rel >= 0.3 ? 'moderate' : 'weak';
+  if (rel > 0) {
+    reasons.push(`引文与论断措辞相关性 ${Math.round(rel * 100)}%`);
+  } else {
+    reasons.push('未获得可量化的措辞相关性');
+  }
+
+  // Multi-source corroboration lifts a level, but never above strong.
+  const sightings = Math.max(0, input.sightings ?? 0);
+  if (sightings > 0) {
+    reasons.push(`${sightings + 1} 个来源返回同一段落`);
+    if (level !== 'strong') {
+      level = (['weak', 'moderate', 'strong'] as const)[Math.min(2, STRENGTH_RANK[level])];
+    }
+  }
+
+  // Caps — each is an independent, objective limitation that must not be
+  // overwritten by a corroboration boost.
+  if (input.lowRelevance) {
+    reasons.push('引文虽逐字存在，但与论断措辞重叠弱');
+    if (STRENGTH_RANK[level] > STRENGTH_RANK.weak) level = 'weak';
+  }
+  if (input.selfReference) {
+    reasons.push('证据来自本稿自身，不能独立佐证');
+    if (STRENGTH_RANK[level] > STRENGTH_RANK.weak) level = 'weak';
+  }
+  const kind = (input.sourceKind ?? '').toLowerCase();
+  if (kind === 'mcp' || kind === 'sag' || kind === 'web') {
+    reasons.push('外部索引片段，无本地页码可回验');
+    if (STRENGTH_RANK[level] > STRENGTH_RANK.moderate) level = 'moderate';
+  }
+
+  return { level, label: STRENGTH_LABELS[level], reasons };
+}
+
 export interface RawCitation {
   passageId: number;
   quote?: string;

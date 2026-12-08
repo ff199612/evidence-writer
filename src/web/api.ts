@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileHash, parseSightings, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
+import { evidenceStrength } from '../evidence.js';
 import { DraftShrinkError } from '../draft-guard.js';
 import type { AppConfig } from '../config.js';
 import {
@@ -81,7 +82,18 @@ function cardView(card: EvidenceCardStatus) {
     lineEnd: card.line_end,
     quote: card.quote,
     quoteExact: true,
-    confidence: card.confidence,
+    // Raw model self-report is kept for audit, but the UI must not present it
+    // as a reliability score: it has no calibration rule behind it.
+    confidenceModel: card.confidence,
+    strength: evidenceStrength({
+      stale: card.stale,
+      citationInvalid: Boolean(card.citation_invalid),
+      selfReference: Boolean(card.self_reference),
+      lowRelevance: Boolean(card.low_relevance),
+      relevance: card.relevance ?? 0,
+      sightings: parseSightings(card.also_seen_in).length,
+      sourceKind: card.source_kind,
+    }),
     stale: card.stale,
     staleReason: card.staleReason,
     reviewStatus: card.review_status,

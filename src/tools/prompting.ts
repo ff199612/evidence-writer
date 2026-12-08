@@ -3,7 +3,7 @@
 
 import { parseSightings, type Verdict, type EvidenceCard } from '../db.js';
 import { type ChatResult } from '../model.js';
-import { buildCardSuggestion, type EvidencePointer, type ValidatedCitation } from '../evidence.js';
+import { buildCardSuggestion, evidenceStrength, type EvidencePointer, type ValidatedCitation } from '../evidence.js';
 import type { AppConfig } from '../config.js';
 import type { ToolContext } from './context.js';
 import { headingForCitation } from './chunking.js';
@@ -176,7 +176,15 @@ export function publicCard(card: EvidenceCard, quoteExact: boolean): Record<stri
     lineEnd: card.line_end,
     quote: card.quote,
     quoteExact,
-    confidence: card.confidence,
+    confidenceModel: card.confidence,
+    strength: evidenceStrength({
+      citationInvalid: Boolean(card.citation_invalid),
+      selfReference: Boolean(card.self_reference),
+      lowRelevance: Boolean(card.low_relevance),
+      relevance: card.relevance ?? 0,
+      sightings: parseSightings(card.also_seen_in).length,
+      sourceKind: card.source_kind,
+    }),
     reviewStatus: card.review_status,
     decisionId: card.decision_id,
     suggestion: card.suggestion,

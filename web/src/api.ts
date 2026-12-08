@@ -121,6 +121,14 @@ export interface SearchHit {
 
 export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
 
+export type EvidenceStrengthLevel = 'strong' | 'moderate' | 'weak' | 'invalid';
+
+export interface EvidenceStrength {
+  level: EvidenceStrengthLevel;
+  label: string;
+  reasons: string[];
+}
+
 export interface EvidenceCardView {
   id: number;
   passageId?: number;
@@ -146,7 +154,11 @@ export interface EvidenceCardView {
   lineEnd?: number;
   quote: string;
   quoteExact: boolean;
-  confidence: number;
+  /** Raw model self-report, kept for audit only — not a reliability score. */
+  confidenceModel?: number;
+  /** Objective, auditable evidence strength derived from verifiable signals. */
+  strength?: EvidenceStrength;
+  confidence?: number;
   stale?: boolean;
   staleReason?: string;
   reviewStatus?: 'pending' | 'accepted' | 'superseded' | 'reviewed';
