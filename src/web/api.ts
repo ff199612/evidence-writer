@@ -876,7 +876,7 @@ export function createWebApp(
       const rows = store.db.prepare(`
         SELECT p.id, d.title, p.heading, p.text FROM passages p
         JOIN documents d ON d.id = p.document_id
-        WHERE p.preview_only = 0 AND length(trim(p.text)) >= 8
+        WHERE length(trim(p.text)) >= 8
       `).all() as Array<{ id: number; title: string; heading: string; text: string }>;
       const indexed = new Set(store.indexedEmbeddingIds(key));
       const missing = rows.filter((row) => !indexed.has(row.id));

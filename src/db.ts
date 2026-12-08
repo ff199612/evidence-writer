@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { AppConfig } from './config.js';
 import type { EvidencePointer } from './evidence.js';
+import { normalizeIndexText, toSimplified } from './text-normalize.js';
 
 /** Project libraries are scoped to one draft; general libraries are visible everywhere. */
 export type LibraryScope = 'project' | 'general' | 'mcp';
@@ -57,6 +58,8 @@ export interface Passage {
   offset_start: number;
   offset_end: number;
   text: string;
+  /** Retrieval-normalized copy of `text` (CJK spacing collapsed); never used for citation offsets. */
+  index_text?: string;
   heading: string;
   page: number;
   preview_only?: number;
@@ -263,11 +266,13 @@ CREATE TABLE IF NOT EXISTS passages (
   page INTEGER NOT NULL DEFAULT 1,
   /** OCR sample too short to be independently citable; preview and human review only. */
   preview_only INTEGER NOT NULL DEFAULT 0,
+  /** Retrieval-normalized text; the raw text column stays byte-exact so citation offsets keep verifying. */
+  index_text TEXT NOT NULL DEFAULT '',
   UNIQUE(document_id, chunk_index)
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
-  text,
+  index_text,
   heading,
   content='passages',
   content_rowid='id',
@@ -275,14 +280,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS passages_ai AFTER INSERT ON passages BEGIN
-  INSERT INTO passages_fts(rowid, text, heading) VALUES (new.id, new.text, new.heading);
+  INSERT INTO passages_fts(rowid, index_text, heading) VALUES (new.id, new.index_text, new.heading);
 END;
 CREATE TRIGGER IF NOT EXISTS passages_ad AFTER DELETE ON passages BEGIN
-  INSERT INTO passages_fts(passages_fts, rowid, text, heading) VALUES('delete', old.id, old.text, old.heading);
+  INSERT INTO passages_fts(passages_fts, rowid, index_text, heading) VALUES('delete', old.id, old.index_text, old.heading);
 END;
 CREATE TRIGGER IF NOT EXISTS passages_au AFTER UPDATE ON passages BEGIN
-  INSERT INTO passages_fts(passages_fts, rowid, text, heading) VALUES('delete', old.id, old.text, old.heading);
-  INSERT INTO passages_fts(rowid, text, heading) VALUES (new.id, new.text, new.heading);
+  INSERT INTO passages_fts(passages_fts, rowid, index_text, heading) VALUES('delete', old.id, old.index_text, old.heading);
+  INSERT INTO passages_fts(rowid, index_text, heading) VALUES (new.id, new.index_text, new.heading);
 END;
 
 CREATE TABLE IF NOT EXISTS sag_snippets (
@@ -445,7 +450,7 @@ export function fileHash(content: string | Buffer): string {
  * tie-breaker that rescues Chinese passages which unicode61 cannot tokenize and which
  * the substring fallback previously inserted with a flat rank of 100 (destroying order).
  */
-export function rankPassagesByCoverage<T extends { heading: string; text: string; rank: number }>(
+export function rankPassagesByCoverage<T extends { heading: string; text: string; index_text?: string; rank: number }>(
   rows: T[],
   terms: string[],
 ): T[] {
@@ -455,7 +460,8 @@ export function rankPassagesByCoverage<T extends { heading: string; text: string
   if (needles.length === 0) return rows;
   const score = (row: T): number => {
     const heading = (row.heading ?? '').toLowerCase();
-    const text = (row.text ?? '').toLowerCase();
+    // Prefer the retrieval-normalized copy so spaced OCR text still counts as a hit.
+    const text = (row.index_text || row.text || '').toLowerCase();
     let coverage = 0;
     for (const needle of needles) {
       if (heading.includes(needle)) coverage += 2;
@@ -498,6 +504,51 @@ export class Store {
     }
     if (!columns.some((c) => c.name === 'preview_only')) {
       this.db.exec('ALTER TABLE passages ADD COLUMN preview_only INTEGER NOT NULL DEFAULT 0');
+    }
+    const hasIndexText = columns.some((c) => c.name === 'index_text');
+    if (!hasIndexText) {
+      this.db.exec("ALTER TABLE passages ADD COLUMN index_text TEXT NOT NULL DEFAULT ''");
+    }
+    // Backfill the retrieval-normalized text for legacy rows (OCR output used to be
+    // stored as "小 米 集 團", which neither FTS5 nor an embedding model can match).
+    const unnormalized = this.db
+      .prepare("SELECT id, text FROM passages WHERE index_text = ''")
+      .all() as Array<{ id: number; text: string }>;
+    if (unnormalized.length > 0) {
+      const update = this.db.prepare('UPDATE passages SET index_text = ? WHERE id = ?');
+      this.db.transaction(() => {
+        for (const row of unnormalized) update.run(normalizeIndexText(row.text ?? ''), row.id);
+      })();
+    }
+    // The FTS index is bound to a column of `passages`; rebuild it when the bound
+    // column changed from `text` to `index_text`.
+    const ftsSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'passages_fts'")
+      .get() as { sql?: string } | undefined)?.sql ?? '';
+    if (ftsSql && !ftsSql.includes('index_text')) {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS passages_ai;
+        DROP TRIGGER IF EXISTS passages_ad;
+        DROP TRIGGER IF EXISTS passages_au;
+        DROP TABLE IF EXISTS passages_fts;
+        CREATE VIRTUAL TABLE passages_fts USING fts5(
+          index_text,
+          heading,
+          content='passages',
+          content_rowid='id',
+          tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TRIGGER passages_ai AFTER INSERT ON passages BEGIN
+          INSERT INTO passages_fts(rowid, index_text, heading) VALUES (new.id, new.index_text, new.heading);
+        END;
+        CREATE TRIGGER passages_ad AFTER DELETE ON passages BEGIN
+          INSERT INTO passages_fts(passages_fts, rowid, index_text, heading) VALUES('delete', old.id, old.index_text, old.heading);
+        END;
+        CREATE TRIGGER passages_au AFTER UPDATE ON passages BEGIN
+          INSERT INTO passages_fts(passages_fts, rowid, index_text, heading) VALUES('delete', old.id, old.index_text, old.heading);
+          INSERT INTO passages_fts(rowid, index_text, heading) VALUES (new.id, new.index_text, new.heading);
+        END;
+      `);
+      this.db.exec("INSERT INTO passages_fts(passages_fts) VALUES('rebuild')");
     }
     const draftColumns = this.db.prepare('PRAGMA table_info(drafts)').all() as Array<{ name: string }>;
     if (!draftColumns.some((c) => c.name === 'source_path')) {
@@ -784,20 +835,26 @@ export class Store {
 
   insertPassages(documentId: number, passages: Array<Omit<Passage, 'id' | 'document_id'> & { page?: number; previewOnly?: boolean }>): void {
     const stmt = this.db.prepare(
-      'INSERT OR REPLACE INTO passages (document_id, chunk_index, offset_start, offset_end, text, heading, page, preview_only) VALUES (?,?,?,?,?,?,?,?)'
+      'INSERT OR REPLACE INTO passages (document_id, chunk_index, offset_start, offset_end, text, index_text, heading, page, preview_only) VALUES (?,?,?,?,?,?,?,?,?)'
     );
     this.db.transaction(() => {
       for (const p of passages) {
-        stmt.run(documentId, p.chunk_index, p.offset_start, p.offset_end, p.text, p.heading, p.page ?? 1, p.previewOnly ? 1 : 0);
+        stmt.run(
+          documentId, p.chunk_index, p.offset_start, p.offset_end, p.text,
+          normalizeIndexText(p.text ?? ''), p.heading, p.page ?? 1, p.previewOnly ? 1 : 0,
+        );
       }
     })();
   }
 
   searchPassages(
-    query: string,
+    rawQuery: string,
     limit = 10,
     options: { libraryId?: number; excludeLibraryId?: number; libraryIds?: number[] } = {},
   ): Array<Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string; library_derived: number }> {
+    // Stored text is folded to simplified, so the query is too. Spacing is NOT
+    // collapsed here: whitespace in a query separates search terms.
+    const query = toSimplified(rawQuery);
     type SearchRow = Passage & { document_path: string; file_hash: string; title: string; rank: number; library_id: number; library_name: string; library_scope: string; library_derived: number };
     const filters: string[] = [];
     const filterParams: Array<string | number> = [];
@@ -836,7 +893,7 @@ export class Store {
     const terms = query.replace(/["*():]/g, ' ')
       .split(/\s+/).map((term) => term.trim()).filter((term) => term && !/^OR$/i.test(term));
     if (terms.length === 0) return rows;
-    const likeClauses = terms.map(() => '(p.text LIKE ? OR p.heading LIKE ?)').join(' OR ');
+    const likeClauses = terms.map(() => '(p.index_text LIKE ? OR p.heading LIKE ?)').join(' OR ');
     const likeParams = terms.flatMap((term) => [`%${term}%`, `%${term}%`]);
     // Parenthesise the OR group: `a OR b AND filter` parses as `a OR (b AND filter)`,
     // which silently drops the library scope for every clause but the last one.

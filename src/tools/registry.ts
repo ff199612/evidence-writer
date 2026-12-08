@@ -6,6 +6,7 @@ import { sagSearch, checkSagAvailable } from '../sag.js';
 import { extractPdf, checkPdfExtractor } from '../pdf.js';
 import { chunkPdfPages, chunksToSearchText } from '../chunk.js';
 import { normalizePdfPageText, assessTextQuality } from '../pdf-text.js';
+import { normalizeOcrText } from '../text-normalize.js';
 import { detectOcrLanguage, ocrLanguageAvailable, recognizePages } from '../ocr.js';
 import { fileHash } from '../db.js';
 import type { Verdict, EvidenceCard, ConflictAction, ReviewStatus, EpistemicStatus } from '../db.js';
@@ -1535,7 +1536,11 @@ export const tools: ToolDefinition[] = [
           .filter((page) => wanted.has(page.page))
           .map((page) => {
             const text = byPage.get(page.page);
-            return text ? { ...page, text, blocks: [], quality: assessTextQuality(text) } : page;
+            // Tesseract emits "小 米 集 團" style spacing; normalize before chunking so
+            // FTS5 and the embedding model both see ordinary Chinese text.
+            return text
+              ? { ...page, text: normalizeOcrText(text), blocks: [], quality: assessTextQuality(normalizeOcrText(text)) }
+              : page;
           });
         ocrUsed = recognized.map((item) => item.page).sort((a, b) => a - b);
       }
@@ -1684,7 +1689,43 @@ export const tools: ToolDefinition[] = [
       ];
       for (const { library, tier } of localSources) {
         try {
-          const rows = ctx.store.searchPassages(ftsQuery, parsed.limit, { libraryId: library.id });
+          let rows = ctx.store.searchPassages(ftsQuery, parsed.limit, { libraryId: library.id });
+          // A whole Chinese sentence is a single FTS token, so the literal probe often
+          // returns nothing even when the library clearly holds the answer. Fall back
+          // to keyword recall and then to vector recall, mirroring collectEvidence.
+          if (rows.length === 0) {
+            const keywords = queryKeywords(parsed.query);
+            if (keywords.length > 0) {
+              rows = ctx.store.searchPassages(escapeFtsQuery(keywords.join(' ')), parsed.limit, { libraryId: library.id });
+            }
+          }
+          if (rows.length === 0 && ctx.config.semantic?.enabled === true) {
+            try {
+              const sem = await semanticSearch(parsed.query, ctx.store, ctx.config, {
+                libraryIds: [library.id],
+                limit: parsed.limit,
+                backfill: false,
+              });
+              if (sem.ids.length > 0) {
+                const pointers = ctx.store.getEvidencePointers(sem.ids);
+                rows = pointers.map((pointer) => ({
+                  id: pointer.passageId,
+                  document_id: pointer.documentId,
+                  title: pointer.title,
+                  document_path: pointer.path,
+                  file_hash: pointer.fileHash,
+                  offset_start: pointer.offsetStart,
+                  offset_end: pointer.offsetEnd,
+                  heading: pointer.heading,
+                  page: pointer.page,
+                  text: pointer.text,
+                  rank: 0,
+                })) as unknown as typeof rows;
+              }
+            } catch {
+              // Vector recall is an enhancement; the literal result stands.
+            }
+          }
           for (const row of rows) {
             const hit = {
               source: 'local',

@@ -16,16 +16,24 @@
  */
 import { join } from 'node:path';
 import type { AppConfig } from './config.js';
+import { normalizeIndexText, toSimplified } from './text-normalize.js';
 import type { Store } from './db.js';
 
 export const DEFAULT_EMBED_MODEL = 'Xenova/bge-small-zh-v1.5';
 /** China mirror; users can override via HF_ENDPOINT env var. */
 export const DEFAULT_HF_ENDPOINT = 'https://hf-mirror.com';
 /** Bump when the embedded text format changes, so old vectors are re-built. */
-export const EMBED_TEXT_VERSION = 'ctx1';
+/**
+ * Bump when the embedded text changes shape. v2 = index-normalized text
+ * (CJK spacing collapsed, traditional folded to simplified), which also lets
+ * OCR-preview passages enter the index.
+ */
+export const EMBED_TEXT_VERSION = 'ctx2';
 /** Legacy dimension of the default local model; real dim is read from the store. */
 export const EMBEDDING_DIM = 512;
 const REMOTE_BATCH = 32;
+/** Cosine multiplier applied to OCR-preview passages so full chunks win ties. */
+const PREVIEW_PENALTY = 0.85;
 const REMOTE_TIMEOUT_MS = 60_000;
 
 type FeatureExtractor = (text: string, options: { pooling: 'mean'; normalize: boolean }) => Promise<{ data: Float32Array | number[] }>;
@@ -116,7 +124,9 @@ export function queryPrefixFor(model: string): string {
 /** Passage text as it should be embedded: document/section context first. */
 export function passageEmbedText(title: string, heading: string, text: string): string {
   const head = [title?.trim(), heading?.trim()].filter(Boolean).join(' · ');
-  const body = text.trim();
+  // Legacy OCR passages may still be stored in "小 米 集 團" spaced form; embedding the
+  // normalized text keeps them comparable with freshly imported ones.
+  const body = normalizeIndexText(text ?? '').trim();
   return head ? `${head}\n${body}` : body;
 }
 
@@ -337,8 +347,11 @@ export async function semanticSearch(
   } else {
     candidates = store.db.prepare(select).all() as typeof candidates;
   }
-  // OCR previews are too short/unreliable to be semantic anchors.
-  candidates = candidates.filter((row) => !row.preview && row.text && row.text.trim().length >= 8);
+  // OCR previews are short and unreliable, but excluding them outright makes whole
+  // scanned documents invisible to semantic recall. Keep them as demoted candidates:
+  // downstream verification still refuses to treat them as citable evidence.
+  candidates = candidates.filter((row) => row.text && row.text.trim().length >= 8);
+  const previewIds = new Set(candidates.filter((row) => row.preview).map((row) => row.id));
 
   // Backfill missing embeddings, in bounded batches to bound first-run time.
   if (options.backfill !== false) {
@@ -358,7 +371,7 @@ export async function semanticSearch(
     }
   }
 
-  const [queryVector] = await embedTexts([query], config, 'query', runtime);
+  const [queryVector] = await embedTexts([toSimplified(query)], config, 'query', runtime);
   if (!queryVector) return { ids: [], scores: [], indexed: 0, total: candidates.length };
 
   const vectors = store.readEmbeddings(candidates.map((row) => row.id), key);
@@ -366,7 +379,10 @@ export async function semanticSearch(
   for (const row of candidates) {
     const vector = vectors.get(row.id);
     if (!vector || vector.length !== queryVector.length) continue;
-    scored.push({ id: row.id, score: cosineSimilarity(queryVector, vector) });
+    const raw = cosineSimilarity(queryVector, vector);
+    // A preview sample is a weaker anchor than a real chunk; keep it reachable but
+    // always below an equally similar full passage.
+    scored.push({ id: row.id, score: previewIds.has(row.id) ? raw * PREVIEW_PENALTY : raw });
   }
   scored.sort((a, b) => b.score - a.score);
   const top = scored.slice(0, limit);
