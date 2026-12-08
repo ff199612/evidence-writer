@@ -93,4 +93,21 @@ describe('editor toolbar keeps only non-redundant actions', () => {
     expect(panels).not.toContain('export function ReferencesPanel');
     expect(panels).not.toContain('BibliographyEntry');
   });
+
+  it('does not render the redundant manual search box in the recall sidebar', () => {
+    // 召回统一由划词菜单/核验触发；侧栏只负责展示候选片段与勾选证据。
+    // query state 仍被划词召回与生成段落使用，但不再有手动检索入口。
+    const panels = readFileSync(join(root, 'web/src/panels.tsx'), 'utf8');
+    const app = readFileSync(join(root, 'web/src/App.tsx'), 'utf8');
+    expect(panels).not.toContain('placeholder="检索关键词…"');
+    expect(panels).not.toContain('onSearch');
+    expect(panels).not.toContain('onQuery');
+    expect(app).not.toContain('const runSearch =');
+    expect(app).not.toContain('onSearch={runSearch}');
+    expect(app).not.toContain('/api/search/tiered');
+    // tier 开关与候选列表是划词召回的结果出口，必须仍在。
+    expect(panels).toContain('onToggleTier');
+    expect(panels).toContain('tier-chips');
+    expect(panels).toContain('hit-list');
+  });
 });

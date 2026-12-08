@@ -346,33 +346,6 @@ export default function App() {
 
   const isAbort = (error: unknown) => (error as { name?: string } | null)?.name === 'AbortError';
 
-  const runSearch = async () => {
-    if (!query.trim()) return;
-    const signal = startRequest();
-    setBusy(true);
-    try {
-      const params = new URLSearchParams({
-        q: query.trim(), limit: '8', tiers: activeTiers.join(','),
-      });
-      if (draftId) params.set('draftId', String(draftId));
-      const result = await api<TieredResult>(`/api/search/tiered?${params.toString()}`, { signal });
-      setTiered(result);
-      const auto = (['project', 'general'] as const)
-        .flatMap((key) => result.tiers[key] ?? [])
-        .filter((hit) => typeof hit.passageId === 'number')
-        .slice(0, 8)
-        .map((hit) => hit.passageId!);
-      setSelected(new Set(auto));
-      const counts = result.counts;
-      const mcpCount = (counts.mcp ?? 0) + (counts.sag ?? 0);
-      setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${mcpCount} / 联网 ${counts.web ?? 0} / 派生副本 ${counts.derived ?? 0}（不计入独立证据），已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
-    } catch (error) {
-      if (!isAbort(error)) setNotice(String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const toggle = (id: number) => {
     setSelected((current) => {
       const next = new Set(current);
@@ -1032,9 +1005,6 @@ export default function App() {
           activeLibraryId={activeLibraryId}
           projectLibraryId={projectLibraryId}
           onSelect={setActiveLibraryId}
-          query={query}
-          onQuery={setQuery}
-          onSearch={runSearch}
           tiered={tiered}
           selected={selected}
           onToggle={toggle}

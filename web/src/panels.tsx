@@ -30,7 +30,7 @@ const epistemicMeta: Record<NonNullable<EvidenceCardView['epistemicStatus']>, { 
 
 export function LibraryPanel({
   libraries, mcpSources, activeLibraryId, projectLibraryId,
-  onSelect, query, onQuery, onSearch, tiered,
+  onSelect, tiered,
   selected, onToggle, onImportPdf, onImportText, onUploadProject, onManageSources, busy,
   mode = 'full', onManageLibraries, activeTiers, onToggleTier,
 }: {
@@ -39,9 +39,6 @@ export function LibraryPanel({
   activeLibraryId: number | null;
   projectLibraryId: number | null;
   onSelect: (id: number) => void;
-  query: string;
-  onQuery: (value: string) => void;
-  onSearch: () => void;
   tiered: TieredResult | null;
   selected: Set<number>;
   onToggle: (id: number) => void;
@@ -177,16 +174,7 @@ export function LibraryPanel({
             </button>
           ))}
         </div>
-        <div className="search-row">
-          <input
-            value={query}
-            onChange={(e) => onQuery(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') onSearch(); }}
-            placeholder="检索关键词…"
-          />
-          <button type="button" className="action-btn small" onClick={onSearch} disabled={busy || !query.trim()}>检索</button>
-        </div>
-        <div className="hint">三级比对：项目 / 通用 可勾选，MCP 与联网仅作参考{recallOnly ? '；库的增删导入请到「管理证据库」' : ''}</div>
+        <div className="hint">划词召回或核验后，候选片段按项目 / 通用 / MCP 分类显示；项目 / 通用 可勾选，MCP 与联网仅作参考{recallOnly ? '；库的增删导入请到「管理证据库」' : ''}</div>
       </div>
 
       <div className="hit-list">
