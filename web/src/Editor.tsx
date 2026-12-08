@@ -19,11 +19,11 @@ import Subscript from '@tiptap/extension-subscript';
 import { FontSize, FindHighlight, findHighlightKey, findMatches, setFontSize, clearInlineFormat } from './editor-extensions';
 import {
   TrackChanges, InsertionMark, DeletionMark, collectRevisions, setRevisionMode,
-  acceptRevision, rejectRevision, acceptAllRevisions, rejectAllRevisions,
-  setRevisionAuthor, getRevisionAuthor, applyCowriteRevision, countAiRevisions,
+  getRevisionAuthor, applyCowriteRevision, countAiRevisions,
   type Revision,
 } from './revisions';
 import { api, post } from './api';
+import { FindReplacePopover, RevisionPopover } from './EditorPopovers';
 import type {
   BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange, Suggestion,
   TierKey, CowriteMode, CowriteResult, CowriteLogView,
@@ -950,68 +950,30 @@ export function Editor({
       )}
 
       {findOpen && (
-        <div className="rich-popover find-popover" role="dialog" aria-label="查找与替换">
-          <div className="mention-head">
-            <span className="eyebrow">FIND & REPLACE</span>
-            <button type="button" className="popover-close" onClick={() => { setFindOpen(false); updateFind(''); }} aria-label="关闭">×</button>
-          </div>
-          <label className="field"><span>查找</span>
-            <input value={findText} onChange={(event) => updateFind(event.target.value)} placeholder="输入要查找的文字" />
-          </label>
-          <div className="find-nav">
-            <span>{findText ? `${matches.length ? findIndex + 1 : 0} / ${matches.length}` : '—'}</span>
-            <button type="button" onClick={() => gotoMatch(findIndex - 1)} disabled={!matches.length}>上一个</button>
-            <button type="button" onClick={() => gotoMatch(findIndex + 1)} disabled={!matches.length}>下一个</button>
-          </div>
-          <label className="field"><span>替换为</span>
-            <input value={replaceText} onChange={(event) => setReplaceText(event.target.value)} placeholder="留空则删除" />
-          </label>
-          <div className="popover-actions">
-            <button type="button" className="action-btn small" disabled={!matches.length} onClick={replaceCurrent}>替换</button>
-            <button type="button" className="action-btn small subtle" disabled={!matches.length} onClick={replaceAll}>全部替换</button>
-          </div>
-        </div>
+        <FindReplacePopover
+          findText={findText}
+          replaceText={replaceText}
+          matchCount={matches.length}
+          findIndex={findIndex}
+          onFind={updateFind}
+          onPrev={() => gotoMatch(findIndex - 1)}
+          onNext={() => gotoMatch(findIndex + 1)}
+          onReplaceText={setReplaceText}
+          onReplace={replaceCurrent}
+          onReplaceAll={replaceAll}
+          onClose={() => { setFindOpen(false); updateFind(''); }}
+        />
       )}
 
       {revisionsOpen && (
-        <div className="rich-popover revision-popover" role="dialog" aria-label="修订列表">
-          <div className="mention-head">
-            <span className="eyebrow">TRACK CHANGES · {revisions.length} 处修订</span>
-            <button type="button" className="popover-close" onClick={() => setRevisionsOpen(false)} aria-label="关闭">×</button>
-          </div>
-          <div className="revision-author">
-            <label>署名</label>
-            <input value={revisionAuthor} onChange={(event) => {
-              setRevisionAuthorState(event.target.value);
-              setRevisionAuthor(event.target.value);
-            }} />
-          </div>
-          {revisions.length === 0 && <p className="muted">暂无修订。开启「修订」后再编辑即可记录。</p>}
-          <div className="revision-list">
-            {revisions.map((revision) => (
-              <div key={revision.id} className={`revision-item revision-${revision.type}`}>
-                <div className="revision-item-head">
-                  <span className="pill">{revision.type === 'insertion' ? '新增' : '删除'}</span>
-                  <span>{revision.author} · {new Date(revision.time).toLocaleString()}</span>
-                </div>
-                <div className="revision-item-text">{revision.text || '(空)'}</div>
-                <div className="revision-item-actions">
-                  <button type="button" onClick={() => { acceptRevision(editor, revision); refreshRevisions(); }}>接受</button>
-                  <button type="button" onClick={() => { rejectRevision(editor, revision); refreshRevisions(); }}>拒绝</button>
-                  <button type="button" onClick={() => {
-                    editor.chain().focus().setTextSelection({ from: revision.from, to: revision.to }).scrollIntoView().run();
-                  }}>定位</button>
-                </div>
-              </div>
-            ))}
-          </div>
-          {revisions.length > 0 && (
-            <div className="popover-actions">
-              <button type="button" className="action-btn small" onClick={() => { acceptAllRevisions(editor); refreshRevisions(); }}>全部接受</button>
-              <button type="button" className="action-btn small subtle" onClick={() => { rejectAllRevisions(editor); refreshRevisions(); }}>全部拒绝</button>
-            </div>
-          )}
-        </div>
+        <RevisionPopover
+          editor={editor}
+          revisions={revisions}
+          author={revisionAuthor}
+          onAuthor={setRevisionAuthorState}
+          onRefresh={refreshRevisions}
+          onClose={() => setRevisionsOpen(false)}
+        />
       )}
 
       {cowriteOpen && (

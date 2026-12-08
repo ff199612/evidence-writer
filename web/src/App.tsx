@@ -12,6 +12,7 @@ import {
   ParagraphInspectPanel, ReferencesPanel, SagPreview,
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
+import { NoticeBar, TopBar } from './TopBar';
 import type { SettingsTab } from './SettingsCenter';
 
 const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
@@ -964,54 +965,22 @@ export default function App() {
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">EW</span>
-          <div>
-            <h1>evidence-writer</h1>
-            <span className="subtitle">证据写作台 · 本地优先</span>
-          </div>
-        </div>
-        <nav className="topbar-nav" aria-label="页面切换">
-          <button type="button" className={page === 'projects' ? 'active' : ''} onClick={() => switchPage('projects')}>项目库</button>
-          <button type="button" className={page === 'library' ? 'active' : ''} onClick={() => switchPage('library')}>证据库</button>
-          <button type="button" className={page === 'writer' ? 'active' : ''} onClick={() => switchPage('writer')}>写作台</button>
-        </nav>
-        <div className="topbar-right">
-          <span className={`status-chip ${status?.pdf.available ? 'on' : ''}`}>PDF {status?.pdf.available ? 'ON' : 'OFF'}</span>
-          {page === 'writer' && (
-            <>
-              <button type="button" className="action-btn small subtle" onClick={() => { setAskSelection(''); setAskMessages([]); setAskOpen(true); }}>Ask</button>
-              <button type="button" className="action-btn small subtle" onClick={() => window.print()}>导出 PDF</button>
-              <label className="redact-toggle" title="本地规则脱敏：手机号、证件号、账号、邮箱、学号工号、机构院系、姓名；不联网">
-                <input type="checkbox" checked={redactExport} onChange={(event) => setRedactExport(event.target.checked)} />
-                脱敏
-              </label>
-              <input
-                className="redact-terms"
-                value={redactTerms}
-                onChange={(event) => setRedactTerms(event.target.value)}
-                placeholder="自定义词，逗号分隔"
-                title="自定义脱敏词（姓名、学号、客户名等），仅在本地生效；不替代保密审查"
-              />
-              <button type="button" className="action-btn small subtle" title="保留原 DOCX 版式，仅回填文字" onClick={() => void exportDocx('fidelity')}>导出 DOCX（保真）</button>
-              <button type="button" className="action-btn small subtle" title="按设置中的导出版式从零生成" onClick={() => void exportDocx('rebuild')}>重建版式</button>
-              <button type="button" className="action-btn small subtle" title="证据卡片清单单独出一个文件" onClick={() => void exportEvidence()}>证据清单</button>
-            </>
-          )}
-          <button type="button" className="action-btn small subtle" onClick={() => { setImportLockedLibrary(null); setImportMode('draft'); setImportOpen(true); }}>批量导入</button>
-          <button
-            type="button"
-            className="settings-launch"
-            title="设置：模型端点、联网核查、MCP 知识源、系统与用量"
-            onClick={() => openSettings('model')}
-          >
-            <span className="settings-launch-icon">⚙</span> 设置
-          </button>
-        </div>
-      </header>
+      <TopBar
+        page={page}
+        onSwitchPage={switchPage}
+        status={status}
+        onAsk={() => { setAskSelection(''); setAskMessages([]); setAskOpen(true); }}
+        redactExport={redactExport}
+        onRedactChange={setRedactExport}
+        redactTerms={redactTerms}
+        onRedactTermsChange={setRedactTerms}
+        onExportDocx={(mode) => void exportDocx(mode)}
+        onExportEvidence={() => void exportEvidence()}
+        onImport={() => { setImportLockedLibrary(null); setImportMode('draft'); setImportOpen(true); }}
+        onOpenSettings={() => openSettings('model')}
+      />
 
-      {notice && <div className="notice" onClick={() => setNotice('')}>{notice}<span>×</span></div>}
+      <NoticeBar notice={notice} onDismiss={() => setNotice('')} />
 
       {page === 'writer' ? (
       <main className="workspace">

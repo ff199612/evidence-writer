@@ -1,4 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
+import { ZodError } from 'zod';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -1164,6 +1165,15 @@ export function createWebApp(
     const status = (error as HttpError).status;
     if (typeof status === 'number' && status >= 400 && status < 600) {
       res.status(status).json({ ok: false, error: error.message });
+      return;
+    }
+    // Invalid arguments are the caller's fault, not a server fault. Reporting them as
+    // 500 buried the real reason ("query 不能为空") under a generic message.
+    if (error instanceof ZodError) {
+      const detail = error.issues
+        .map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`)
+        .join('；');
+      res.status(400).json({ ok: false, error: `参数不合法（${detail}）` });
       return;
     }
     // Anything unclassified is a server-side fault: log the detail, return nothing
