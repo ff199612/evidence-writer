@@ -19,14 +19,14 @@ import Subscript from '@tiptap/extension-subscript';
 import { FontSize, FindHighlight, findHighlightKey, findMatches, setFontSize, clearInlineFormat } from './editor-extensions';
 import {
   TrackChanges, InsertionMark, DeletionMark, collectRevisions, setRevisionMode,
-  getRevisionAuthor, applyCowriteRevision, countAiRevisions,
+  getRevisionAuthor, applyCowriteRevision,
   type Revision,
 } from './revisions';
-import { api, post } from './api';
+import { post } from './api';
 import { FindReplacePopover, RevisionPopover } from './EditorPopovers';
 import type {
   BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange, Suggestion,
-  TierKey, CowriteMode, CowriteResult, CowriteLogView,
+  TierKey, CowriteMode, CowriteResult,
 } from './api';
 import { EvidenceRef } from './EvidenceRef';
 import type { ParagraphMark } from './decoration-data';
@@ -151,8 +151,6 @@ export function Editor({
   const [cowriteSnapshot, setCowriteSnapshot] = useState('');
   const [cowriteBusy, setCowriteBusy] = useState(false);
   const [cowriteResultNote, setCowriteResultNote] = useState('');
-  const [cowriteLogOpen, setCowriteLogOpen] = useState(false);
-  const [cowriteLog, setCowriteLog] = useState<CowriteLogView[]>([]);
   const cowriteInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => { suggestionRef.current = suggestion; }, [suggestion]);
@@ -424,17 +422,6 @@ export function Editor({
     queueMicrotask(() => cowriteInputRef.current?.focus());
   };
 
-  const refreshCowriteLog = async () => {
-    try {
-      const payload = await api<{ entries: CowriteLogView[] }>(
-        `/api/cowrite/log${draftId ? `?draftId=${draftId}` : ''}`
-      );
-      setCowriteLog(payload.entries ?? []);
-    } catch {
-      setCowriteLog([]);
-    }
-  };
-
   const submitCowrite = async () => {
     const instruction = cowriteInstruction.trim();
     if (!instruction) {
@@ -500,7 +487,6 @@ export function Editor({
         : `可采信事实 · 已通过 ${result.evidenceCards?.length ?? 0} 条本地证据回验`);
       onCowriteApplied(result);
       setNotice('AI 改写已作为修订插入（署名 AI），可逐条接受或拒绝');
-      void refreshCowriteLog();
       setCowriteInstruction('');
     } catch (error) {
       setNotice((error as Error).message);
@@ -775,28 +761,6 @@ export function Editor({
             生成带出处段落
           </button>
         </div>
-        <div className="toolbar-row toolbar-cowrite">
-          <span className="eyebrow">人机双写</span>
-          <button
-            type="button"
-            className="action-btn small"
-            disabled={busy || cowriteBusy}
-            onClick={() => openCowrite()}
-            title="选中文字后下达指令，AI 只改选区；未选中则追加到文末"
-          >
-            ✎ 框选改写 / 文末续写
-          </button>
-          <button
-            type="button"
-            className="action-btn small subtle"
-            disabled={busy || cowriteBusy}
-            onClick={() => { setCowriteLogOpen(!cowriteLogOpen); if (!cowriteLogOpen) void refreshCowriteLog(); }}
-            title="查看每次 AI 改写的指令、证据与认知状态"
-          >
-            双写记录 · {countAiRevisions(editor)} 处 AI 修订
-          </button>
-          <span className="hint">手动输入零 Token；AI 改动一律署名 AI，可逐条接受或拒绝</span>
-        </div>
       </div>
 
       {mention && (
@@ -842,7 +806,7 @@ export function Editor({
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onAsk(selection())}>
             问AI
           </button>
-          <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onContinue(contextThroughSelection(), contextAfter(), range())}>
+          <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onContinue(contextThroughSelection(), contextAfter(), range())} title="从选中处基于证据续写，自动插入正文并带引用标记">
             续写
           </button>
           <button
@@ -850,7 +814,7 @@ export function Editor({
             onMouseDown={keepSelection}
             disabled={busy || cowriteBusy}
             onClick={() => openCowrite(range())}
-            title="用人机双写下达自由指令，AI 只改选区"
+            title="人机双写：下达自由指令，AI 只改选区；改动署名 AI，可逐条接受或拒绝"
           >
             改写…
           </button>
@@ -1032,29 +996,6 @@ export function Editor({
           </div>
           {cowriteResultNote && <p className="cowrite-result">{cowriteResultNote}</p>}
           <p className="hint">AI 产出默认按「研究假设」处理；只有独立本地一手证据回验通过才可能标为可采信事实。</p>
-        </div>
-      )}
-
-      {cowriteLogOpen && (
-        <div className="rich-popover cowrite-log-popover" role="dialog" aria-label="人机双写记录">
-          <div className="mention-head">
-            <span className="eyebrow">COWRITING AUDIT · {cowriteLog.length} 条</span>
-            <button type="button" className="popover-close" onClick={() => setCowriteLogOpen(false)} aria-label="关闭">×</button>
-          </div>
-          {cowriteLog.length === 0 && <p className="muted">暂无双写记录。选中文字点「改写…」即可开始。</p>}
-          <div className="cowrite-log-list">
-            {cowriteLog.map((entry) => (
-              <div key={entry.id} className="cowrite-log-item">
-                <div className="revision-item-head">
-                  <span className="pill">{entry.mode}</span>
-                  <span>{entry.evidence_count} 条证据 · {entry.epistemic_status}</span>
-                </div>
-                <div className="cowrite-log-instruction">指令：{entry.instruction}</div>
-                <div className="cowrite-log-result">{entry.result.slice(0, 160)}</div>
-                {entry.warning && <div className="cowrite-log-warning">{entry.warning}</div>}
-              </div>
-            ))}
-          </div>
         </div>
       )}
 
