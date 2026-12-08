@@ -1,10 +1,10 @@
 import { z } from 'zod';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { Store } from '../db.js';
 import { sagSearch, checkSagAvailable } from '../sag.js';
 import { extractPdf, checkPdfExtractor } from '../pdf.js';
-import { chunkPdfPages, chunksToSearchText } from '../chunk.js';
+import { chunkPdfPages, joinPageText } from '../chunk.js';
 import { normalizePdfPageText, assessTextQuality } from '../pdf-text.js';
 import { normalizeOcrText } from '../text-normalize.js';
 import { detectOcrLanguage, ocrLanguageAvailable, recognizePages } from '../ocr.js';
@@ -18,6 +18,7 @@ import { rewriteQueries, isComplexQuery } from '../query-rewrite.js';
 import { semanticSearch } from '../embedding.js';
 import { reciprocalRankFusion, type RankedList } from '../fusion.js';
 import { rerankCandidates } from '../rerank.js';
+import { backfillDocumentContent } from '../document-text.js';
 
 /** Tests and older callers may construct AppConfig without the optional web tier. */
 function webConfig(ctx: ToolContext): WebSearchConfig {
@@ -1555,10 +1556,20 @@ export const tools: ToolDefinition[] = [
       const ocrPreviewOnly = ocrUsed.length > 0 && readableAfter.totalChars < MIN_RELIABLE_OCR_CHARS;
       const chunks = chunkPdfPages(pages, { targetSize: parsed.targetChunkSize })
         .map((chunk) => ({ ...chunk, previewOnly: ocrPreviewOnly }));
-      // Offsets are relative to this exact string, keeping citation verification consistent.
-      const searchableText = chunksToSearchText(chunks);
+      // Offsets are relative to the page-joined normalized text — the same string
+      // chunkPdfPages measured against. Storing THAT (not a re-joined copy of the
+      // chunk texts) is what keeps citation offsets, page maps and the PDF viewer
+      // on one basis.
+      const joined = joinPageText(pages);
+      const searchableText = joined.text;
       const title = parsed.title ?? basename(parsed.path);
-      const doc = ctx.store.upsertDocument(parsed.libraryId, parsed.path, title, searchableText);
+      const sourceStat = statSync(parsed.path, { throwIfNoEntry: false });
+      const doc = ctx.store.upsertDocument(parsed.libraryId, parsed.path, title, searchableText, {
+        pageMap: joined.spans,
+        sourceHash: fileHash(readFileSync(parsed.path)),
+        sourceSize: sourceStat?.size ?? 0,
+        sourceMtime: Math.floor(sourceStat?.mtimeMs ?? 0),
+      });
       ctx.store.insertPassages(doc.id, chunks);
 
       const pageRange = [...new Set(chunks.map((c) => c.page))].sort((a, b) => a - b);
@@ -1853,8 +1864,16 @@ export const tools: ToolDefinition[] = [
       if (!passage) throw new Error(`Passage ${parsed.passageId} not found`);
       const doc = ctx.store.getDocument(passage.document_id);
       if (!doc) throw new Error(`Document for passage ${parsed.passageId} not found`);
+      // Slice the context out of the stored offset basis. Returning only two numbers
+      // (the old behaviour) made the "with surrounding context" promise meaningless,
+      // and using char_count as the end bound pointed at a different string.
+      let content = ctx.store.getDocumentContent(doc.id);
+      if (!content || !content.text) {
+        content = await backfillDocumentContent(ctx.config, ctx.store, doc);
+      }
+      const text = content?.text ?? passage.text;
       const start = Math.max(0, passage.offset_start - parsed.contextChars);
-      const end = Math.min(doc.char_count, passage.offset_end + parsed.contextChars);
+      const end = Math.min(text.length, passage.offset_end + parsed.contextChars);
       return {
         passageId: passage.id,
         documentId: doc.id,
@@ -1866,7 +1885,9 @@ export const tools: ToolDefinition[] = [
         page: passage.page,
         contextStart: start,
         contextEnd: end,
+        contextText: text.slice(start, end),
         passageText: passage.text,
+        exactMatch: text.slice(passage.offset_start, passage.offset_end) === passage.text,
       };
     },
   },

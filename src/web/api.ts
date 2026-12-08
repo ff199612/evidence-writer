@@ -17,6 +17,9 @@ import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
 import { defaultWebSearchConfig, normalizeProvider, searchWeb, type WebSearchConfig } from '../web-search.js';
 import { checkPdfExtractor, extractPdf } from '../pdf.js';
+import { getPageLayout } from '../pdf-cache.js';
+import { backfillDocumentContent } from '../document-text.js';
+import type { PdfBlock } from '../pdf.js';
 import { buildDocx } from '../export.js';
 import { buildFidelityDocx } from '../fidelity-export.js';
 import {
@@ -842,6 +845,8 @@ export function createWebApp(
       stats,
       dim: store.embeddingDim(status.key) ?? EMBEDDING_DIM,
       rerankStatus: rerank,
+      /** Parallel index copies left over from earlier models; surfaced so they can be cleaned. */
+      keys: store.embeddingKeys(),
     });
   }));
 
@@ -901,8 +906,18 @@ export function createWebApp(
           if (vectors[j]) { store.writeEmbedding(chunk[j].id, key, vectors[j]!); done += 1; }
         }
       }
+      // Only the active key can ever be queried again; other keys are dead weight
+      // left behind by model/version switches.
+      const pruned = store.pruneEmbeddings(key);
       const stats = store.embeddingStats(key);
-      res.json({ ok: true, built: done, key, ...stats, message: `向量索引已更新，新增 ${done} 条` });
+      res.json({
+        ok: true,
+        built: done,
+        pruned,
+        key,
+        ...stats,
+        message: `向量索引已更新，新增 ${done} 条${pruned ? `，清理失效向量 ${pruned} 条` : ''}`,
+      });
     } catch (error) {
       res.status(500).json({ ok: false, error: `索引构建失败：${String(error)}（本地模型需能访问 hf-mirror.com；远端服务需已启动）` });
     }
@@ -977,28 +992,42 @@ export function createWebApp(
       res.status(404).json({ ok: false, error: 'Document not found' });
       return;
     }
-    if (!existsSync(doc.path)) {
-      res.status(404).json({ ok: false, error: `PDF no longer exists: ${doc.path}` });
+    // Baseline is the stored content_text, i.e. exactly the string passage offsets
+    // were measured against. Re-extracting the PDF here used to produce offsets from
+    // RAW page text, so every normalized/OCR'd document drifted and the highlight
+    // needle derived from those offsets was garbage.
+    let content = store.getDocumentContent(doc.id);
+    if (!content || !content.text) {
+      content = await backfillDocumentContent(config, store, doc);
+    }
+    if (!content) {
+      res.status(409).json({
+        ok: false,
+        error: `该文档建立于旧版本、缺少索引全文，且无法重新解析：${doc.path}。请重新导入后再查看原文。`,
+      });
       return;
     }
-    const extraction = await extractPdf(config, doc.path);
-    if (!extraction.ok) {
-      res.status(400).json({ ok: false, error: extraction.error ?? 'PDF extraction failed' });
-      return;
+
+    // Blocks are only needed for drawing highlight boxes; they come from a bounded
+    // cache so opening five cards in a row does not re-run PyMuPDF five times.
+    let layout: { pageCount: number; blocks: Map<number, PdfBlock[]> } | null = null;
+    if (existsSync(doc.path)) {
+      layout = await getPageLayout(config, doc.id, doc.path, doc.file_hash);
     }
-    let running = 0;
-    const pages = extraction.pages.map((page) => {
-      const entry = {
-        page: page.page,
-        offsetStart: running,
-        offsetEnd: running + page.text.length,
-        text: page.text,
-        blocks: page.blocks ?? [],
-      };
-      running += page.text.length + 1;
-      return entry;
+
+    const pages = content.pageMap.map((span) => ({
+      page: span.page,
+      offsetStart: span.offsetStart,
+      offsetEnd: span.offsetEnd,
+      text: content.text.slice(span.offsetStart, span.offsetEnd),
+      blocks: layout?.blocks.get(span.page) ?? [],
+    }));
+    res.json({
+      ok: true,
+      docId: doc.id,
+      pageCount: layout?.pageCount ?? content.pageMap.length,
+      pages,
     });
-    res.json({ ok: true, docId: doc.id, pageCount: extraction.pageCount, pages });
   }));
 
   app.post('/api/image/upload', wrap(async (req, res) => {

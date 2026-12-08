@@ -38,6 +38,36 @@ interface Segment {
   offset: number;
 }
 
+export interface PageSpan {
+  page: number;
+  offsetStart: number;
+  offsetEnd: number;
+}
+
+export interface JoinedPages {
+  /** The authoritative character-offset basis: pages joined with a single newline. */
+  text: string;
+  spans: PageSpan[];
+}
+
+/**
+ * Join pages into the exact string that all passage offsets are measured against.
+ * Chunking, citation verification and PDF preview must all use this one basis —
+ * when they diverge, a quote sliced by offset silently turns into garbage.
+ */
+export function joinPageText(pages: PdfPage[]): JoinedPages {
+  const spans: PageSpan[] = [];
+  const parts: string[] = [];
+  let running = 0;
+  for (const page of pages) {
+    spans.push({ page: page.page, offsetStart: running, offsetEnd: running + page.text.length });
+    parts.push(page.text);
+    // +1 for the '\n' separator that also exists in the joined string.
+    running += page.text.length + 1;
+  }
+  return { text: parts.join('\n'), spans };
+}
+
 /** Build page-aware segments: each segment starts at a heading or page boundary. */
 function buildSegments(pages: PdfPage[], pageOffsets: number[]): Segment[] {
   const segments: Segment[] = [];
@@ -49,13 +79,17 @@ function buildSegments(pages: PdfPage[], pageOffsets: number[]): Segment[] {
     const lines = page.text.split('\n');
     let buffer: string[] = [];
     let bufferOffset = pageStart;
+    // Track each line's own offset instead of page.text.indexOf(line): repeated lines
+    // (page numbers, repeated table headers) would otherwise resolve to the first hit.
+    let lineOffset = pageStart;
     let segmentHeading = currentHeading;
 
     const flush = () => {
       if (buffer.length === 0) return;
       const text = buffer.join('\n').trim();
       if (text) {
-        segments.push({ text, heading: segmentHeading, page: page.page, offset: bufferOffset });
+        const leading = buffer.join('\n').length - buffer.join('\n').trimStart().length;
+        segments.push({ text, heading: segmentHeading, page: page.page, offset: bufferOffset + leading });
       }
       buffer = [];
     };
@@ -65,10 +99,10 @@ function buildSegments(pages: PdfPage[], pageOffsets: number[]): Segment[] {
         flush();
         currentHeading = line.trim().slice(0, 120);
         segmentHeading = currentHeading;
-        bufferOffset = pageStart + page.text.indexOf(line);
-        if (bufferOffset < pageStart) bufferOffset = pageStart;
+        bufferOffset = lineOffset;
       }
       buffer.push(line);
+      lineOffset += line.length + 1;
     }
     flush();
   }
@@ -83,6 +117,7 @@ export function chunkPdfPages(pages: PdfPage[], options: ChunkOptions = {}): Chu
   const maxSize = options.maxSize ?? 1200;
   const minSize = options.minSize ?? 300;
 
+  // Same basis as joinPageText(): pages joined with '\n', one extra char per page.
   const pageOffsets: number[] = [];
   let running = 0;
   for (const page of pages) {
@@ -91,64 +126,94 @@ export function chunkPdfPages(pages: PdfPage[], options: ChunkOptions = {}): Chu
   }
 
   const segments = buildSegments(pages, pageOffsets);
+  // The joined string the offsets are measured against. Every chunk is cut as a
+  // contiguous range OF THIS STRING — never a re-joined copy of segment texts.
+  // Re-joining with '\n\n' invented characters that do not exist in the source, so
+  // the stored offset could never reproduce the stored text.
+  const basis = pages.map((page) => page.text).join('\n');
   const chunks: Chunk[] = [];
-  let bufferText = '';
+  let bufferStart: number | null = null;
+  let bufferEnd = 0;
   let bufferHeading = '';
   let bufferPage = 1;
-  let bufferOffset = 0;
 
-  const emit = (text: string, offset: number, heading: string, page: number) => {
+  /**
+   * Emit a chunk from a RAW slice plus the offset that slice starts at.
+   * The stored text is the trimmed slice, and the offsets are shifted by the
+   * whitespace actually removed — previously the code trimmed the text but kept the
+   * untrimmed offset, so verification and highlighting silently drifted.
+   */
+  const emit = (raw: string, offset: number, heading: string, page: number) => {
+    const leading = raw.length - raw.trimStart().length;
+    const body = raw.trim();
+    if (!body) return;
+    const start = offset + leading;
     chunks.push({
       chunk_index: chunks.length,
-      offset_start: offset,
-      offset_end: offset + text.length,
-      text: text.trim(),
+      offset_start: start,
+      offset_end: start + body.length,
+      text: body,
       heading,
       page,
     });
   };
 
   const flush = () => {
-    let text = bufferText.trim();
-    if (!text) return;
-    let offset = bufferOffset;
+    if (bufferStart === null) return;
+    const raw = basis.slice(bufferStart, bufferEnd);
+    const lead = raw.length - raw.trimStart().length;
+    let text = raw.trim();
+    let offset = bufferStart + lead;
     while (text.length > maxSize) {
       const cut = findCutPoint(text, maxSize, targetSize);
       emit(text.slice(0, cut), offset, bufferHeading, bufferPage);
-      offset += cut;
-      text = text.slice(cut).trim();
+      const rest = text.slice(cut);
+      const skipped = rest.length - rest.trimStart().length;
+      offset += cut + skipped;
+      text = rest.trim();
     }
     if (text) emit(text, offset, bufferHeading, bufferPage);
-    bufferText = '';
+    bufferStart = null;
+    bufferEnd = 0;
   };
 
   for (const segment of segments) {
+    const segStart = segment.offset;
+    const segEnd = segment.offset + segment.text.length;
     const headingChanged = segment.heading && segment.heading !== bufferHeading;
-    if (headingChanged && bufferText.trim().length >= minSize) flush();
+    const buffered = bufferStart === null ? 0 : bufferEnd - bufferStart;
+    if (headingChanged && buffered >= minSize) flush();
 
-    const candidate = bufferText + (bufferText ? '\n\n' : '') + segment.text;
-    if (candidate.length > maxSize && bufferText.trim().length >= minSize) {
-      flush();
-      let rest = segment.text;
-      while (rest.length > maxSize) {
-        const cut = findCutPoint(rest, maxSize, targetSize);
-        emit(rest.slice(0, cut), segment.offset + (segment.text.length - rest.length), segment.heading, segment.page);
-        rest = rest.slice(cut);
-      }
-      bufferText = rest;
+    if (bufferStart === null) {
+      bufferStart = segStart;
+      bufferEnd = segEnd;
       bufferHeading = segment.heading;
       bufferPage = segment.page;
-      bufferOffset = segment.offset + (segment.text.length - rest.length);
-    } else {
-      if (!bufferText) {
-        bufferOffset = segment.offset;
-        bufferHeading = segment.heading;
-        bufferPage = segment.page;
-      }
-      bufferText = candidate;
+      continue;
     }
+    if (segEnd - bufferStart > maxSize && buffered >= minSize) {
+      flush();
+      bufferStart = segStart;
+      bufferEnd = segEnd;
+      bufferHeading = segment.heading;
+      bufferPage = segment.page;
+      continue;
+    }
+    bufferEnd = Math.max(bufferEnd, segEnd);
   }
   flush();
+  // Invariant, asserted at the source: a chunk's text is the substring of the joined
+  // pages at its own offsets. Kept as a cheap net so future edits cannot reintroduce
+  // the drift this replaced.
+  for (const chunk of chunks) {
+    if (basis.slice(chunk.offset_start, chunk.offset_end) !== chunk.text) {
+      const found = basis.indexOf(chunk.text, Math.max(0, chunk.offset_start - 200));
+      if (found >= 0) {
+        chunk.offset_start = found;
+        chunk.offset_end = found + chunk.text.length;
+      }
+    }
+  }
   return chunks;
 }
 

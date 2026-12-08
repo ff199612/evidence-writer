@@ -140,22 +140,34 @@ export default function PdfPreview({ docId, page, path, quote, offsetStart, offs
         const pageMap = map?.pages.find((entry) => entry.page === targetPage);
         if (!pageMap) { setBoxes([]); return; }
 
-        let needle = quote ?? '';
+        // Candidate needles, best first: the offset-derived slice of the authoritative
+        // page text, then the stored quote. When offsets disagree (legacy documents),
+        // the sliced text is garbage — never let it silently delete a valid quote.
+        const needles: string[] = [];
         if (typeof offsetStart === 'number' && typeof offsetEnd === 'number' && offsetEnd > offsetStart) {
           const localStart = Math.max(0, offsetStart - pageMap.offsetStart);
           const localEnd = Math.min(pageMap.text.length, offsetEnd - pageMap.offsetStart);
-          if (localEnd > localStart) needle = pageMap.text.slice(localStart, localEnd);
-        }
-        const normalizedNeedle = normalize(needle).slice(0, 120);
-        if (normalizedNeedle.length < 6) { setBoxes([]); return; }
-
-        const matched: Box[] = [];
-        for (const block of pageMap.blocks ?? []) {
-          const blockText = normalize(block.text);
-          if (blockText.includes(normalizedNeedle) || normalizedNeedle.includes(blockText.slice(0, Math.min(80, blockText.length)))) {
-            matched.push(boxFromBbox(block.bbox, fitted));
+          if (localEnd > localStart) {
+            const sliced = pageMap.text.slice(localStart, localEnd).trim();
+            if (sliced.length >= 6) needles.push(sliced);
           }
         }
+        if (quote && quote.trim().length >= 6) needles.push(quote.trim());
+
+        const blocks = pageMap.blocks ?? [];
+        let matched: Box[] = [];
+        for (const needle of needles) {
+          const normalizedNeedle = normalize(needle).slice(0, 120);
+          if (normalizedNeedle.length < 6) continue;
+          for (const block of blocks) {
+            const blockText = normalize(block.text);
+            if (blockText.includes(normalizedNeedle) || normalizedNeedle.includes(blockText.slice(0, Math.min(80, blockText.length)))) {
+              matched.push(boxFromBbox(block.bbox, fitted));
+            }
+          }
+          if (matched.length > 0) break;
+        }
+        const normalizedNeedle = needles.length > 0 ? normalize(needles[0]).slice(0, 120) : '';
         if (matched.length === 0) {
           const textContent = await page.getTextContent();
           const items = textContent.items.filter((item) => 'str' in item) as Array<{
@@ -167,7 +179,7 @@ export default function PdfPreview({ docId, page, path, quote, offsetStart, offs
             joined += ' ';
           });
           const normalizedJoined = normalize(joined);
-          const position = normalizedJoined.indexOf(normalizedNeedle);
+          const position = normalizedNeedle ? normalizedJoined.indexOf(normalizedNeedle) : -1;
           if (position >= 0) {
             // Normalization removes characters, so locate by proportional position across items.
             const ratio = position / Math.max(1, normalizedJoined.length);

@@ -41,6 +41,12 @@ export interface McpSource {
   created_at: string;
 }
 
+export interface PageSpan {
+  page: number;
+  offsetStart: number;
+  offsetEnd: number;
+}
+
 export interface Document {
   id: number;
   library_id: number;
@@ -49,6 +55,18 @@ export interface Document {
   file_hash: string;
   char_count: number;
   indexed_at: string;
+  /**
+   * Authoritative full text every passage offset is measured against. Storing it
+   * makes the offset basis explicit: citation verification, context reads and PDF
+   * preview all slice this exact string, so normalization/OCR cannot drift apart.
+   * Only populated by getDocumentContent() — `getDocument()` omits it.
+   */
+  content_text?: string;
+  /** JSON array of PageSpan: page number → character range inside content_text. */
+  page_map?: string;
+  /** Original file size/mtime, used to detect on-disk edits that were never re-imported. */
+  source_size: number;
+  source_mtime: number;
 }
 
 export interface Passage {
@@ -177,6 +195,9 @@ export interface EvidenceCard {
   suggestion_source: SuggestionSource;
   suggestion_target: string;
   suggestion_status: SuggestionStatus;
+  /** Times this claim/passage pair was verified; 1 means first observation. */
+  recheck_count?: number;
+  last_checked_at?: string;
 }
 
 export type SuggestionSource = '' | 'model' | 'rule';
@@ -252,6 +273,12 @@ CREATE TABLE IF NOT EXISTS documents (
   file_hash TEXT NOT NULL,
   char_count INTEGER NOT NULL DEFAULT 0,
   indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  /** Offset basis: the normalized page-joined text passages were cut from. */
+  content_text TEXT NOT NULL DEFAULT '',
+  /** JSON PageSpan[]: page → [offsetStart, offsetEnd) inside content_text. */
+  page_map TEXT NOT NULL DEFAULT '[]',
+  source_size INTEGER NOT NULL DEFAULT 0,
+  source_mtime INTEGER NOT NULL DEFAULT 0,
   UNIQUE(library_id, path)
 );
 
@@ -352,6 +379,9 @@ CREATE TABLE IF NOT EXISTS evidence_cards (
   suggestion_source TEXT NOT NULL DEFAULT '' CHECK(suggestion_source IN ('','model','rule')),
   suggestion_target TEXT NOT NULL DEFAULT '',
   suggestion_status TEXT NOT NULL DEFAULT 'pending' CHECK(suggestion_status IN ('pending','accepted','dismissed')),
+  /** How many times this claim was re-verified against the same passage (1 = first). */
+  recheck_count INTEGER NOT NULL DEFAULT 1,
+  last_checked_at TEXT NOT NULL DEFAULT (datetime('now')),
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -497,6 +527,19 @@ export class Store {
     }
     if (!libraryColumns.some((c) => c.name === 'derived')) {
       this.db.exec('ALTER TABLE libraries ADD COLUMN derived INTEGER NOT NULL DEFAULT 0');
+    }
+    const docColumns = this.db.prepare('PRAGMA table_info(documents)').all() as Array<{ name: string }>;
+    if (!docColumns.some((c) => c.name === 'content_text')) {
+      this.db.exec("ALTER TABLE documents ADD COLUMN content_text TEXT NOT NULL DEFAULT ''");
+    }
+    if (!docColumns.some((c) => c.name === 'page_map')) {
+      this.db.exec("ALTER TABLE documents ADD COLUMN page_map TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!docColumns.some((c) => c.name === 'source_size')) {
+      this.db.exec('ALTER TABLE documents ADD COLUMN source_size INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!docColumns.some((c) => c.name === 'source_mtime')) {
+      this.db.exec('ALTER TABLE documents ADD COLUMN source_mtime INTEGER NOT NULL DEFAULT 0');
     }
     const columns = this.db.prepare('PRAGMA table_info(passages)').all() as Array<{ name: string }>;
     if (!columns.some((c) => c.name === 'page')) {
@@ -659,6 +702,46 @@ export class Store {
       `);
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_cards_draft ON evidence_cards(draft_id)');
     }
+    // Card identity: re-verifying the same claim against the same passage must not
+    // append a new row. Runs after the CHECK-constraint rebuild above, which would
+    // otherwise drop the index and any freshly added columns.
+    const cardIdentityColumns = this.db.prepare('PRAGMA table_info(evidence_cards)').all() as Array<{ name: string }>;
+    if (!cardIdentityColumns.some((c) => c.name === 'recheck_count')) {
+      this.db.exec('ALTER TABLE evidence_cards ADD COLUMN recheck_count INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!cardIdentityColumns.some((c) => c.name === 'last_checked_at')) {
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT (datetime('now'))");
+    }
+    const hasIdentityIndex = this.db
+      .prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='idx_cards_identity'")
+      .get() !== undefined;
+    if (!hasIdentityIndex) {
+      // Preserve how often each duplicate group had been checked BEFORE collapsing it,
+      // so the surviving row reports real history instead of a bare "1".
+      this.db.exec(`
+        UPDATE evidence_cards
+        SET recheck_count = (
+          SELECT COUNT(*) FROM evidence_cards c2
+          WHERE ifnull(c2.draft_id,0) = ifnull(evidence_cards.draft_id,0)
+            AND c2.claim = evidence_cards.claim
+            AND c2.verdict = evidence_cards.verdict
+            AND c2.source_kind = evidence_cards.source_kind
+            AND c2.source_path = evidence_cards.source_path
+            AND c2.offset_start = evidence_cards.offset_start
+            AND c2.offset_end = evidence_cards.offset_end
+        )
+      `);
+      this.db.prepare(`
+        DELETE FROM evidence_cards WHERE id NOT IN (
+          SELECT MAX(id) FROM evidence_cards
+          GROUP BY ifnull(draft_id, 0), claim, source_kind, source_path, offset_start, offset_end
+        )
+      `).run();
+      this.db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_identity
+        ON evidence_cards (ifnull(draft_id, 0), claim, verdict, source_kind, source_path, offset_start, offset_end)
+      `);
+    }
     // MCP sources may pin extra tool arguments (SAG MCP needs mode=fast).
     const mcpColumns = this.db.prepare('PRAGMA table_info(mcp_sources)').all() as Array<{ name: string }>;
     if (!mcpColumns.some((c) => c.name === 'default_args')) {
@@ -803,25 +886,53 @@ export class Store {
       .run(enabled ? 1 : 0, id).changes > 0;
   }
 
-  upsertDocument(libraryId: number, path: string, title: string, content: string): Document {
-    const hash = fileHash(content);
+  /**
+   * @param content Authoritative offset basis (the page-joined normalized text
+   *   passages were cut from), NOT a re-joined copy of chunk texts — those differ
+   *   by trimming and separators, which silently breaks every citation offset.
+   * @param options.pageMap page → character range inside `content`.
+   * @param options.sourceHash hash of the source bytes; lets a file-backed document
+   *   keep a stable identity even when the extracted text changes.
+   */
+  upsertDocument(
+    libraryId: number,
+    path: string,
+    title: string,
+    content: string,
+    options: {
+      pageMap?: PageSpan[];
+      sourceHash?: string;
+      sourceSize?: number;
+      sourceMtime?: number;
+    } = {},
+  ): Document {
+    const hash = options.sourceHash ?? fileHash(content);
+    const pageMap = JSON.stringify(options.pageMap ?? [{ page: 1, offsetStart: 0, offsetEnd: content.length }]);
     const existing = this.db
       .prepare('SELECT * FROM documents WHERE library_id = ? AND path = ?')
       .get(libraryId, path) as Document | undefined;
 
-    if (existing && existing.file_hash === hash) return existing;
+    if (existing && existing.file_hash === hash && existing.content_text === content) return existing;
 
     const tx = this.db.transaction(() => {
       if (existing) {
         this.db.prepare('DELETE FROM passages WHERE document_id = ?').run(existing.id);
         this.db
-          .prepare('UPDATE documents SET title=?, file_hash=?, char_count=?, indexed_at=datetime(\'now\') WHERE id=?')
-          .run(title, hash, content.length, existing.id);
+          .prepare(`UPDATE documents SET title=?, file_hash=?, char_count=?, content_text=?, page_map=?,
+                    source_size=?, source_mtime=?, indexed_at=datetime('now') WHERE id=?`)
+          .run(
+            title, hash, content.length, content, pageMap,
+            options.sourceSize ?? 0, options.sourceMtime ?? 0, existing.id,
+          );
         return existing.id;
       }
       const info = this.db
-        .prepare('INSERT INTO documents (library_id, path, title, file_hash, char_count) VALUES (?,?,?,?,?)')
-        .run(libraryId, path, title, hash, content.length);
+        .prepare(`INSERT INTO documents (library_id, path, title, file_hash, char_count,
+                  content_text, page_map, source_size, source_mtime) VALUES (?,?,?,?,?,?,?,?,?)`)
+        .run(
+          libraryId, path, title, hash, content.length,
+          content, pageMap, options.sourceSize ?? 0, options.sourceMtime ?? 0,
+        );
       return Number(info.lastInsertRowid);
     });
 
@@ -829,8 +940,47 @@ export class Store {
     return this.getDocument(docId)!;
   }
 
+  /**
+   * Full text + page map for offset-based reads. Kept out of `getDocument` on
+   * purpose: `SELECT *` on a 415-page PDF would drag ~300 KB through every card query.
+   */
+  getDocumentContent(id: number): { text: string; pageMap: PageSpan[] } | undefined {
+    const row = this.db
+      .prepare('SELECT content_text, char_count FROM documents WHERE id = ?')
+      .get(id) as { content_text: string; char_count: number } | undefined;
+    if (!row) return undefined;
+    return {
+      text: row.content_text ?? '',
+      pageMap: this.readPageMap(id, row.content_text ?? '', row.char_count ?? 0),
+    };
+  }
+
+  /** Fill in content_text for documents imported before the column existed. */
+  setDocumentContent(id: number, text: string, pageMap: PageSpan[]): void {
+    this.db
+      .prepare('UPDATE documents SET content_text = ?, page_map = ?, char_count = ? WHERE id = ?')
+      .run(text, JSON.stringify(pageMap), text.length, id);
+  }
+
+  private readPageMap(id: number, text: string, charCount: number): PageSpan[] {
+    const raw = this.db.prepare('SELECT page_map FROM documents WHERE id = ?').get(id) as
+      | { page_map?: string }
+      | undefined;
+    try {
+      const parsed = JSON.parse(raw?.page_map || '[]') as PageSpan[];
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch {
+      // fall through to a single-page map
+    }
+    return [{ page: 1, offsetStart: 0, offsetEnd: text.length || charCount }];
+  }
+
   getDocument(id: number): Document | undefined {
-    return this.db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as Document | undefined;
+    // Metadata only; content_text is fetched via getDocumentContent().
+    return this.db.prepare(`
+      SELECT id, library_id, path, title, file_hash, char_count, indexed_at, source_size, source_mtime
+      FROM documents WHERE id = ?
+    `).get(id) as Document | undefined;
   }
 
   insertPassages(documentId: number, passages: Array<Omit<Passage, 'id' | 'document_id'> & { page?: number; previewOnly?: boolean }>): void {
@@ -987,6 +1137,34 @@ export class Store {
     return { indexed, total };
   }
 
+  /** Every model key currently holding vectors, with row counts — used by GC and status. */
+  embeddingKeys(): Array<{ model: string; rows: number }> {
+    return this.db
+      .prepare('SELECT model, COUNT(*) AS rows FROM passage_embeddings GROUP BY model ORDER BY rows DESC')
+      .all() as Array<{ model: string; rows: number }>;
+  }
+
+  /**
+   * Drop vectors belonging to any model key except `keep`.
+   *
+   * Changing the embedding model or the text version leaves a full parallel index
+   * behind (this DB had four: bare model, #ctx1, #ctx2 and the remote 1024-dim key).
+   * Those rows are never read again — they only grow the file — so they are purged
+   * whenever the active key is known.
+   */
+  pruneEmbeddings(keep: string): number {
+    return this.db.prepare('DELETE FROM passage_embeddings WHERE model <> ?').run(keep).changes;
+  }
+
+  /**
+   * Persist a card, collapsing re-verifications of the same claim against the same
+   * passage into one row.
+   *
+   * Without this, every cache miss appended a new row: one draft accumulated 109
+   * cards of which 30 groups were byte-identical, inflating the verdict counters and
+   * making the conflict detector read duplicate cards as independent corroboration.
+   * A repeated check refreshes the verdict/quote and bumps recheck_count instead.
+   */
   addEvidenceCard(card: Omit<EvidenceCard,
     'id' | 'created_at' | 'line_start' | 'line_end' | 'review_status' | 'decision_id'
     | 'suggestion' | 'suggestion_source' | 'suggestion_target' | 'suggestion_status'
@@ -1003,6 +1181,28 @@ export class Store {
     epistemic_status?: EpistemicStatus;
     conditions?: string;
   }): EvidenceCard {
+    const existing = this.findEvidenceCardIdentity(card);
+    if (existing) {
+      this.db.prepare(`
+        UPDATE evidence_cards SET
+          verdict = ?, quote = ?, confidence = ?, page = ?, line_start = ?, line_end = ?,
+          source_heading = ?, epistemic_status = ?, conditions = ?, citation_invalid = ?,
+          self_reference = ?, source_document_id = ?, source_file_hash = ?,
+          recheck_count = recheck_count + 1, last_checked_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        card.verdict, card.quote, card.confidence, card.page ?? 1,
+        card.line_start ?? existing.line_start, card.line_end ?? existing.line_end,
+        card.source_heading ?? existing.source_heading,
+        card.epistemic_status ?? existing.epistemic_status,
+        card.conditions ?? existing.conditions,
+        card.citation_invalid ? 1 : 0, card.self_reference ? 1 : 0,
+        card.source_document_id ?? existing.source_document_id,
+        card.source_file_hash, existing.id,
+      );
+      return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(existing.id) as EvidenceCard;
+    }
+
     const info = this.db.prepare(`
       INSERT INTO evidence_cards
         (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
@@ -1020,6 +1220,34 @@ export class Store {
       card.suggestion ?? '', card.suggestion_source ?? '', card.suggestion_target ?? ''
     );
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(Number(info.lastInsertRowid)) as EvidenceCard;
+  }
+
+  /**
+   * Identity of a card: same claim, same verdict, same passage, same tier.
+   *
+   * Verdict is part of the key on purpose — two opposing verdicts on one passage is
+   * exactly what the conflict detector must see (an unstable judgment needing human
+   * review). Repeating the SAME verdict is pure duplication and gets folded.
+   */
+  private findEvidenceCardIdentity(card: {
+    draft_id?: number | null;
+    claim: string;
+    verdict: string;
+    source_kind: string;
+    source_path: string;
+    offset_start: number;
+    offset_end: number;
+  }): EvidenceCard | undefined {
+    return this.db.prepare(`
+      SELECT * FROM evidence_cards
+      WHERE ifnull(draft_id, 0) = ifnull(?, 0)
+        AND claim = ? AND verdict = ? AND source_kind = ? AND source_path = ?
+        AND offset_start = ? AND offset_end = ?
+      ORDER BY id DESC LIMIT 1
+    `).get(
+      card.draft_id ?? null, card.claim, card.verdict, card.source_kind, card.source_path,
+      card.offset_start, card.offset_end,
+    ) as EvidenceCard | undefined;
   }
 
   /** Persist the human decision to adopt or ignore a card's revision suggestion. */
