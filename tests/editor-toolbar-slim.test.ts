@@ -75,11 +75,12 @@ describe('editor toolbar keeps only non-redundant actions', () => {
     expect(editor).not.toContain('或点工具栏「引用」解析');
   });
 
-  it('keeps 召回 / 问AI in the bubble menu and 清除高亮 for recall highlights', () => {
-    expect(editor).toContain('onRecall(selection())');
+  it('keeps 问AI in the bubble menu; 召回 / 清除高亮 are gone with the recall sidebar', () => {
     expect(editor).toContain('onAsk(selection())');
     expect(editor).toContain('问AI');
-    expect(editor).toContain('label="清除高亮"');
+    expect(editor).not.toContain('onRecall');
+    expect(editor).not.toContain('清除高亮');
+    expect(editor).not.toContain('highlightKeywords');
   });
 
   it('has no orphaned ReferencesPanel / loadReferences / insertReference code', () => {
@@ -94,20 +95,36 @@ describe('editor toolbar keeps only non-redundant actions', () => {
     expect(panels).not.toContain('BibliographyEntry');
   });
 
-  it('does not render the redundant manual search box in the recall sidebar', () => {
-    // 召回统一由划词菜单/核验触发；侧栏只负责展示候选片段与勾选证据。
-    // query state 仍被划词召回与生成段落使用，但不再有手动检索入口。
+  it('removes the entire recall sidebar and its recall-from-draft chain', () => {
+    // 核验/提问/生成/续写都由后端 collectEvidence 自动检索，勾选证据与候选列表
+    // 只是冗余的一跳。整个左侧 LibraryPanel(recall) 与 recallFromDraft 已删除。
     const panels = readFileSync(join(root, 'web/src/panels.tsx'), 'utf8');
     const app = readFileSync(join(root, 'web/src/App.tsx'), 'utf8');
-    expect(panels).not.toContain('placeholder="检索关键词…"');
-    expect(panels).not.toContain('onSearch');
-    expect(panels).not.toContain('onQuery');
+    expect(panels).not.toContain('export function LibraryPanel');
+    expect(panels).not.toContain('tierMeta');
+    expect(app).not.toContain('<LibraryPanel');
+    expect(app).not.toContain('const recallFromDraft =');
+    expect(app).not.toContain('/api/recall');
+    expect(app).not.toContain('const hits = useMemo');
+    // 空转状态清零：候选列表 / 勾选 / 高亮 / 手动检索词。
+    expect(app).not.toContain('useState<TieredResult');
+    expect(app).not.toContain('useState<Set<number>>');
+    expect(app).not.toContain('highlightKeywords');
     expect(app).not.toContain('const runSearch =');
-    expect(app).not.toContain('onSearch={runSearch}');
     expect(app).not.toContain('/api/search/tiered');
-    // tier 开关与候选列表是划词召回的结果出口，必须仍在。
-    expect(panels).toContain('onToggleTier');
-    expect(panels).toContain('tier-chips');
-    expect(panels).toContain('hit-list');
+    expect(app).not.toContain('placeholder="检索关键词…"');
+  });
+
+  it('relocates the evidence-tier switch to settings and keeps citation source jump working', () => {
+    const app = readFileSync(join(root, 'web/src/App.tsx'), 'utf8');
+    const settings = readFileSync(join(root, 'web/src/SettingsCenter.tsx'), 'utf8');
+    // activeTiers still drives verify/ask/write/cowrite; its switch lives in settings now.
+    expect(app).toContain('activeTiers');
+    expect(app).toContain('onToggleTier={toggleTier}');
+    expect(settings).toContain('tier-chips');
+    expect(settings).toContain('参与的来源');
+    // Citation-card source jump no longer depends on the deleted hits list.
+    expect(app).toContain('text: card.quote');
+    expect(app).not.toContain('hits.find');
   });
 });

@@ -16,7 +16,7 @@ const read = (relative: string) => readFileSync(join(root, relative), 'utf8');
 describe('frontend MCP tier is reachable', () => {
   const api = read('web/src/api.ts');
   const app = read('web/src/App.tsx');
-  const panels = read('web/src/panels.tsx');
+  const settings = read('web/src/SettingsCenter.tsx');
 
   it('declares mcp in the frontend EvidenceTier type', () => {
     const match = api.match(/export type EvidenceTier = ([^;]+);/);
@@ -43,10 +43,12 @@ describe('frontend MCP tier is reachable', () => {
     expect(allowed![1]).toContain("'mcp'");
   });
 
-  it('renders mcp as a clickable tier chip, not an inert label', () => {
-    expect(panels).toMatch(/\(\[([^\]]*'mcp'[^\]]*)\] as EvidenceTier\[\]\)/);
-    expect(panels).toContain('onClick={() => onToggleTier(tier)}');
-    expect(panels).not.toContain('MCP 仅参考');
+  it('renders mcp as a clickable tier chip in settings, not an inert label', () => {
+    // The tier switch moved from the deleted recall sidebar into SettingsCenter's
+    // "核查顺序" tab; it still drives verify/ask/write tiers.
+    expect(settings).toMatch(/\(\[([^\]]*'mcp'[^\]]*)\] as EvidenceTier\[\]\)/);
+    expect(settings).toContain('onClick={() => onToggleTier(tier)}');
+    expect(settings).not.toContain('MCP 仅参考');
   });
 
   it('persists tier changes under the migrated localStorage key', () => {

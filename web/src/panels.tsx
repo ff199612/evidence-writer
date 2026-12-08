@@ -2,16 +2,9 @@ import { useEffect, useState } from 'react';
 import { api, post, put } from './api';
 import type {
   AskMessage, BatchResult, CacheStats, ConflictAction, ConflictDecision,
-  ConflictGroup, EvidenceCardView, EvidenceTier, LibraryView, McpSourceView, SearchHit,
-  Status, TieredResult, TierKey, UsageData, Verdict, WebSearchConfigView,
+  ConflictGroup, EvidenceCardView, Status, UsageData, Verdict, WebSearchConfigView,
 } from './api';
 
-const tierMeta: Array<{ key: TierKey; label: string; hint: string }> = [
-  { key: 'project', label: '项目知识库', hint: '仅当前草稿可见' },
-  { key: 'general', label: '通用知识库', hint: '跨草稿共享' },
-  { key: 'mcp', label: 'MCP 知识库', hint: '实时检索 · 含本机知识库 · 仅作参考' },
-  { key: 'web', label: '联网核查', hint: '最低优先级 · 默认关闭' },
-];
 
 const verdictMeta: Record<Verdict, { label: string; icon: string; cls: string }> = {
   support: { label: '支持', icon: '✓', cls: 'support' },
@@ -28,211 +21,6 @@ const epistemicMeta: Record<NonNullable<EvidenceCardView['epistemicStatus']>, { 
   rejected: { label: '已驳回', cls: 'rejected' },
 };
 
-export function LibraryPanel({
-  libraries, mcpSources, activeLibraryId, projectLibraryId,
-  onSelect, tiered,
-  selected, onToggle, onImportPdf, onImportText, onUploadProject, onManageSources, busy,
-  mode = 'full', onManageLibraries, activeTiers, onToggleTier,
-}: {
-  libraries: LibraryView[];
-  mcpSources: McpSourceView[];
-  activeLibraryId: number | null;
-  projectLibraryId: number | null;
-  onSelect: (id: number) => void;
-  tiered: TieredResult | null;
-  selected: Set<number>;
-  onToggle: (id: number) => void;
-  onImportPdf: (path: string, options?: { ocrPages?: string; ocrLanguage?: 'chi_sim' | 'chi_tra' | 'eng' }) => void;
-  onImportText: () => void;
-  onUploadProject: () => void;
-  onManageSources: () => void;
-  busy: boolean;
-  mode?: 'full' | 'recall';
-  onManageLibraries?: () => void;
-  activeTiers: EvidenceTier[];
-  onToggleTier: (tier: EvidenceTier) => void;
-}) {
-  const [pdfPath, setPdfPath] = useState('');
-  const [ocrPages, setOcrPages] = useState('');
-  const [ocrLanguage, setOcrLanguage] = useState<'chi_sim' | 'chi_tra' | 'eng'>('chi_sim');
-  const recallOnly = mode === 'recall';
-  const projectLibraries = libraries.filter((lib) => lib.scope === 'project');
-  const generalLibraries = libraries.filter((lib) => lib.scope === 'general');
-
-  const hitCard = (hit: SearchHit, tier: TierKey) => {
-    const selectable = tier !== 'mcp' && typeof hit.passageId === 'number';
-    const label = hit.tierLabel ?? (tier === 'project' ? '项目' : tier === 'general' ? '通用' : 'MCP');
-    const meta = hit.page && hit.page > 1
-      ? `p.${hit.page}`
-      : hit.lineStart ? `L${hit.lineStart}–${hit.lineEnd ?? hit.lineStart}` : '文本';
-    const sourceName = hit.libraryName || hit.mcpSourceName || hit.heading || hit.title
-      || hit.path?.split(/[\\/]/).pop() || '片段';
-    const body = (
-      <div className="hit-body">
-        <div className="hit-meta">
-          <span className={`pill tier-${tier}`}>{label}</span>
-          <span className="pill">{meta}</span>
-          <span className="mono small">{sourceName}</span>
-        </div>
-        <p>{hit.text.slice(0, 180)}{hit.text.length > 180 ? '…' : ''}</p>
-        {tier === 'mcp' && <small className="hit-warning">{hit.warning ?? '外部来源，仅供比对'}</small>}
-      </div>
-    );
-    if (!selectable) {
-      return <div key={`${tier}-${hit.passageId ?? hit.path}`} className="hit-card reference-only">{body}</div>;
-    }
-    const id = hit.passageId!;
-    return (
-      <label key={`${tier}-${id}`} className="hit-card">
-        <input type="checkbox" checked={selected.has(id)} onChange={() => onToggle(id)} />
-        {body}
-      </label>
-    );
-  };
-
-  return (
-    <aside className="panel library-panel">
-      <div className="panel-head">
-        <span className="eyebrow">{recallOnly ? 'RECALL PASSAGES' : 'TIERED EVIDENCE'}</span>
-        <h2>{recallOnly ? '证据召回' : '分级知识库'}</h2>
-        {recallOnly && onManageLibraries && (
-          <button type="button" className="action-btn small subtle full" onClick={onManageLibraries}>
-            管理证据库
-          </button>
-        )}
-      </div>
-
-      {!recallOnly && <div className="library-list">
-        <div className="library-group-head">
-          <span>项目知识库 · 仅当前草稿</span>
-          <button type="button" className="text-link" onClick={onUploadProject} disabled={!projectLibraryId || busy}>＋上传</button>
-        </div>
-        {projectLibraries.length === 0 && <p className="muted small">尚未创建项目库</p>}
-        {projectLibraries.map((lib) => (
-          <button
-            key={lib.id}
-            type="button"
-            className={`library-item project ${activeLibraryId === lib.id ? 'active' : ''}`}
-            onClick={() => onSelect(lib.id)}
-          >
-            <span className="doc-icon">▣</span>
-            <span className="library-name">{lib.name}</span>
-            <span className="library-id">#{lib.id}</span>
-          </button>
-        ))}
-
-        <div className="library-group-head">
-          <span>通用知识库 · 跨草稿共享</span>
-          <span className="library-count">{generalLibraries.length}</span>
-        </div>
-        {generalLibraries.length === 0 && <p className="muted small">尚无通用库</p>}
-        {generalLibraries.map((lib) => (
-          <button
-            key={lib.id}
-            type="button"
-            className={`library-item general ${activeLibraryId === lib.id ? 'active' : ''}`}
-            onClick={() => onSelect(lib.id)}
-          >
-            <span className="doc-icon">▤</span>
-            <span className="library-name">{lib.name}</span>
-            <span className="library-id">#{lib.id}</span>
-          </button>
-        ))}
-
-        <div className="library-group-head">
-          <span>MCP 知识库 · 实时检索</span>
-          <button type="button" className="text-link" onClick={onManageSources}>管理</button>
-        </div>
-        {mcpSources.length === 0 && <p className="muted small">尚未配置外部知识库</p>}
-        {mcpSources.map((source) => (
-          <button
-            key={source.id}
-            type="button"
-            className={`library-item mcp ${source.enabled ? '' : 'off'}`}
-            onClick={onManageSources}
-          >
-            <span className="doc-icon">◇</span>
-            <span className="library-name">{source.name}</span>
-            <span className="library-id">{source.enabled ? 'ON' : 'OFF'}</span>
-          </button>
-        ))}
-      </div>}
-
-      <div className="search-block">
-        <span className="eyebrow">RECALL PASSAGES</span>
-        <div className="tier-chips" aria-label="参与比对的证据维度">
-          {(['project', 'general', 'mcp', 'web'] as EvidenceTier[]).map((tier) => (
-            <button
-              key={tier}
-              type="button"
-              className={`tier-chip tier-${tier} ${activeTiers.includes(tier) ? 'active' : ''}`}
-              aria-pressed={activeTiers.includes(tier)}
-              title={tierMeta.find((item) => item.key === tier)?.hint}
-              onClick={() => onToggleTier(tier)}
-            >
-              {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : tier === 'mcp' ? 'MCP 参考' : '联网'}
-            </button>
-          ))}
-        </div>
-        <div className="hint">划词召回或核验后，候选片段按项目 / 通用 / MCP 分类显示；项目 / 通用 可勾选，MCP 与联网仅作参考{recallOnly ? '；库的增删导入请到「管理证据库」' : ''}</div>
-      </div>
-
-      <div className="hit-list">
-        {!tiered && <p className="muted">检索后按项目 / 通用 / MCP 分类显示候选片段</p>}
-        {tiered && tierMeta.map((meta) => {
-          // SAG Wiki is reached through MCP now; fold any legacy SAG hits into the MCP group.
-          const hits = [
-            ...(tiered.tiers[meta.key] ?? []),
-            ...(meta.key === 'mcp' ? (tiered.tiers.sag ?? []) : []),
-          ];
-          return (
-            <div key={meta.key} className={`hit-tier tier-${meta.key}`}>
-              <div className="hit-group-label">
-                {meta.label} · {hits.length} 条
-                <span className="tier-hint">{meta.hint}</span>
-              </div>
-              {hits.length === 0 && <p className="muted small">无命中</p>}
-              {hits.map((hit) => hitCard(hit, meta.key))}
-            </div>
-          );
-        })}
-        {tiered && (tiered.derived?.count ?? 0) > 0 && (
-          <details className="hit-tier tier-derived">
-            <summary className="hit-group-label">
-              派生副本 · {tiered.derived!.count} 条（默认折叠，不计入独立证据）
-              <span className="tier-hint">核验包回放副本</span>
-            </summary>
-            {tiered.derived!.hits.map((hit) => hitCard(hit, 'general'))}
-          </details>
-        )}
-        {tiered?.warnings.map((warning, index) => (
-          <p key={index} className="warning">{warning}</p>
-        ))}
-      </div>
-
-      {!recallOnly && <div className="import-block">
-        <span className="eyebrow">IMPORT</span>
-        <div className="search-row">
-          <input value={pdfPath} onChange={(e) => setPdfPath(e.target.value)} placeholder="本机 PDF 绝对路径" />
-          <button type="button" className="action-btn small subtle" disabled={busy || !pdfPath.trim() || !activeLibraryId}
-            onClick={() => onImportPdf(pdfPath, { ocrPages: ocrPages.trim() || undefined, ocrLanguage })}>导入</button>
-        </div>
-        <div className="search-row">
-          <input value={ocrPages} onChange={(e) => setOcrPages(e.target.value)} placeholder="可选 OCR 页码，如 1-5,9" />
-          <select value={ocrLanguage} onChange={(e) => setOcrLanguage(e.target.value as 'chi_sim' | 'chi_tra' | 'eng')} aria-label="OCR 语言">
-            <option value="chi_sim">简体 OCR</option>
-            <option value="chi_tra">繁体 OCR</option>
-            <option value="eng">英文 OCR</option>
-          </select>
-        </div>
-        <button type="button" className="text-link" onClick={onImportText} disabled={busy || !activeLibraryId}>＋ 导入示例文本</button>
-        <button type="button" className="action-btn small subtle full" onClick={onUploadProject} disabled={busy || !projectLibraryId}>
-          ＋ 上传参考文件到项目库
-        </button>
-      </div>}
-    </aside>
-  );
-}
 
 export function BatchPanel({ batch, onJump }: { batch: BatchResult | null; onJump: (index: number) => void }) {
   if (!batch) return null;
@@ -788,10 +576,9 @@ export function ConflictPanel({
   );
 }
 
-export function AskPanel({ messages, busy, contextCount, selectionText, onAsk, onClearSelection, onClose }: {
+export function AskPanel({ messages, busy, selectionText, onAsk, onClearSelection, onClose }: {
   messages: AskMessage[];
   busy: boolean;
-  contextCount: number;
   selectionText?: string;
   onAsk: (question: string) => void;
   onClearSelection: () => void;
@@ -802,7 +589,7 @@ export function AskPanel({ messages, busy, contextCount, selectionText, onAsk, o
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal ask-modal" onClick={(event) => event.stopPropagation()}>
         <div className="modal-head">
-          <div><span className="eyebrow">ASK WITH CONTEXT</span><h3>就稿件提问 · {contextCount} 条证据上下文</h3></div>
+          <div><span className="eyebrow">ASK WITH CONTEXT</span><h3>就稿件提问</h3></div>
           <button type="button" className="action-btn small" onClick={onClose}>关闭</button>
         </div>
         {selectionText && (

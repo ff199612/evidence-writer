@@ -5,10 +5,10 @@ import {
   type ConflictDecision, type ConflictGroup,
   type CardAdoptionRequest, type CowriteResult, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
   type LibraryView, type McpSourceView, type ProjectView, type SearchHit, type Status,
-  type TieredResult, type UsageData, type Verdict,
+  type UsageData, type Verdict,
 } from './api';
 import {
-  AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel,
+  AskPanel, BatchPanel, ConflictPanel, EvidencePanel,
   ParagraphInspectPanel, SagPreview,
 } from './panels';
 import { paragraphMarksFromBatch, type ParagraphMark } from './decoration-data';
@@ -24,8 +24,7 @@ const SettingsCenter = lazy(() => import('./SettingsCenter'));
 const LibraryManager = lazy(() => import('./LibraryManager'));
 const ProjectManager = lazy(() => import('./ProjectManager'));
 
-const DEFAULT_HTML = '<h1>证据写作台</h1><p>检索左侧文献片段，选中一句话即可核验；或者生成一段自带出处的草稿。</p>';
-const EXAMPLE_TEXT = `证据锚定写作要求每个论断都能回溯到原始文献。本研究采用本地索引与逐字引文回验相结合的方法：先对参考文献建立带页码和字符偏移的索引，再由模型生成带有来源指针的段落，最后对每条引文做机器校验。校验不通过的引用会被直接丢弃，而不是标注后保留。`;
+const DEFAULT_HTML = '<h1>证据写作台</h1><p>选中一句话即可核验，或从选中处续写、生成自带出处的草稿；证据来自已导入的证据库与外部检索。</p>';
 
 type Preview =
   | { kind: 'pdf'; docId: number; page: number; path: string; quote?: string; offsetStart?: number; offsetEnd?: number }
@@ -54,9 +53,6 @@ export default function App() {
   const [mcpSources, setMcpSources] = useState<McpSourceView[]>([]);
   const [activeLibraryId, setActiveLibraryId] = useState<number | null>(null);
   const [projectLibraryId, setProjectLibraryId] = useState<number | null>(null);
-  const [query, setQuery] = useState('');
-  const [tiered, setTiered] = useState<TieredResult | null>(null);
-  const [selected, setSelected] = useState<Set<number>>(new Set());
   const [draftId, setDraftId] = useState<number | null>(null);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [projects, setProjects] = useState<ProjectView[]>([]);
@@ -92,7 +88,6 @@ export default function App() {
   const [insertion, setInsertion] = useState<EditorInsertion | null>(null);
   const [cardAdoption, setCardAdoption] = useState<CardAdoptionRequest | null>(null);
   const [verifyMarks, setVerifyMarks] = useState<ParagraphMark[]>([]);
-  const [highlightKeywords, setHighlightKeywords] = useState<string[]>([]);
   const [inspectParagraph, setInspectParagraph] = useState<number | null>(null);
   const [page, setPage] = useState<'writer' | 'library' | 'projects'>('writer');
   const [libraryTab, setLibraryTab] = useState<'project' | 'general' | 'mcp'>('general');
@@ -308,13 +303,12 @@ export default function App() {
     setCards([]);
     setBatch(null);
     setVerifyMarks([]);
-    setHighlightKeywords([]);
     setConflicts([]);
     setDecisions([]);
     setInspectParagraph(null);
     setJumpTo(null);
     setSavedAt(null);
-    setNotice(`已打开稿件「${draft.title}」，可继续召回证据或核验`);
+    setNotice(`已打开稿件「${draft.title}」，可继续核验或续写`);
     refreshProjectLibrary(draft.id);
     refreshCards(draft.id);
     refreshConflicts(draft.id);
@@ -346,14 +340,6 @@ export default function App() {
 
   const isAbort = (error: unknown) => (error as { name?: string } | null)?.name === 'AbortError';
 
-  const toggle = (id: number) => {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      return next;
-    });
-  };
-
   const toggleTier = (tier: EvidenceTier) => {
     setActiveTiers((current) => {
       const next = current.includes(tier)
@@ -362,22 +348,19 @@ export default function App() {
       localStorage.setItem('evidence-writer:tiers:v2', JSON.stringify(next));
       return next;
     });
-    setNotice('比对维度已更新，请重新检索或召回');
+    setNotice('核查维度已更新，下次核验生效');
   };
 
   const verifySelection = async (text: string) => {
     if (!text) { setNotice('请先在编辑器中选中一句话'); return; }
     setBusy(true);
     // No evidence is required up front: verify_claim auto-retrieves with the claim as query.
-    // Explicitly checked passages remain an optional narrowing of that retrieval.
     // Web tier follows the global opt-in switch, never enabled implicitly.
     const webOn = status?.web?.enabled === true;
     const verifyTiers = webOn && !activeTiers.includes('web')
       ? [...activeTiers, 'web' as EvidenceTier]
       : activeTiers;
-    setNotice(selected.size === 0
-      ? `核验中…自动按选中文字分级召回${webOn ? '（含联网兜底，检索词将发给搜索服务）' : ''}`
-      : '核验中…');
+    setNotice(`核验中…自动按选中文字分级召回${webOn ? '（含联网兜底，检索词将发给搜索服务）' : ''}`);
     setVerifyNote('');
     const signal = startRequest();
     try {
@@ -399,7 +382,6 @@ export default function App() {
         cache?: { hit: boolean };
       }>('/api/verify', {
         claim: text,
-        passageIds: selected.size > 0 ? [...selected] : undefined,
         draftId: draftId ?? undefined,
         tiers: verifyTiers,
         includeWeb: webOn,
@@ -465,7 +447,6 @@ export default function App() {
     try {
       const result = await post<BatchResult & { cache?: { hit: boolean } }>('/api/verify-document', {
         text,
-        passageIds: selected.size > 0 ? [...selected] : undefined,
         maxParagraphs: 20, draftId: draftId ?? undefined,
         tiers: verifyTiers,
         includeWeb: webOn,
@@ -501,9 +482,8 @@ export default function App() {
         markerMap?: Record<string, number>;
         dropped: unknown[];
       }>('/api/draft', {
-        topic: text || query || '证据写作',
+        topic: text || '证据写作',
         instruction: '中文学术写作，简洁严谨，不超出所给证据',
-        passageIds: selected.size > 0 ? [...selected] : undefined,
         draftId: draftId ?? undefined,
       }, signal);
       const html = plainToHtml(result.content, result.markerMap ?? {});
@@ -542,11 +522,6 @@ export default function App() {
     } catch (error) { setNotice(String(error)); }
   }, [refreshUsage]);
 
-  /** Flat view of the four tiers, used when jumping from a citation card to its source. */
-  const hits = useMemo<SearchHit[]>(() => tiered
-    ? [...Object.values(tiered.tiers).flat(), ...(tiered.derived?.hits ?? [])]
-    : [], [tiered]);
-
   const flushDraft = () => {
     void saver.flushNow();
   };
@@ -563,56 +538,6 @@ export default function App() {
       refreshLibraries();
     }
     setPage(next);
-  };
-
-  const recallFromDraft = async (text: string) => {
-    if (!text.trim()) { setNotice('正文为空，无法召回'); return; }
-    setBusy(true);
-    setNotice('正在从正文提取上下文并召回证据…');
-    try {
-      const result = await post<{
-        ok: boolean;
-        keywords: string[];
-        query: string;
-        suggestions: SearchHit[];
-        count: number;
-      }>('/api/recall', {
-        text, source: 'both', limit: 12,
-        tiers: activeTiers, draftId: draftId ?? undefined,
-      });
-      const suggestions = result.suggestions ?? [];
-      const tiers: TieredResult['tiers'] = { project: [], general: [], mcp: [], sag: [], web: [] };
-      for (const hit of suggestions) {
-        let tier = hit.tier ?? (hit.source === 'sag' ? 'sag' : hit.source === 'mcp' ? 'mcp' : 'general');
-        if (tier === 'sag') tier = 'mcp'; // SAG Wiki is reached through MCP now.
-        tiers[tier].push(hit);
-      }
-      setQuery(result.query);
-      setTiered({
-        query: result.query,
-        count: result.count ?? suggestions.length,
-        counts: {
-          project: tiers.project.length,
-          general: tiers.general.length,
-          mcp: tiers.mcp.length,
-          sag: tiers.sag.length,
-          web: tiers.web.length,
-        },
-        tiers,
-        warnings: [],
-      });
-      setHighlightKeywords(result.keywords ?? []);
-      const auto = suggestions
-        .filter((hit) => hit.passageId)
-        .slice(0, 8)
-        .map((hit) => hit.passageId!);
-      setSelected(new Set(auto));
-      setNotice(`上下文召回：${result.keywords.join(' / ') || '无关键词'} · ${result.count} 条候选，已勾选 ${auto.length} 条`);
-    } catch (error) {
-      setNotice(String(error));
-    } finally {
-      setBusy(false);
-    }
   };
 
   const ask = async (question: string) => {
@@ -632,7 +557,6 @@ export default function App() {
         question,
         messages: prior,
         selectionText: askSelection || undefined,
-        passageIds: [...selected],
         draftId: draftId ?? undefined,
         tiers: activeTiers,
         includeWeb: status?.web?.enabled === true,
@@ -777,7 +701,6 @@ export default function App() {
       }>('/api/continue', {
         contextBefore: before,
         contextAfter: after,
-        passageIds: [...selected],
         draftId: draftId ?? undefined,
       });
       if (!result.applied) { setNotice(result.warning ?? '续写未通过证据回验，未插入正文'); return; }
@@ -871,9 +794,8 @@ export default function App() {
         return;
       }
       if (card.sourceKind === 'sag' || card.documentId === null) {
-        const hit = hits.find((item) => item.passageId === passageId);
         setPreview({
-          kind: 'sag', path: card.path, text: hit?.text ?? card.quote,
+          kind: 'sag', path: card.path, text: card.quote,
           startLine: card.lineStart, endLine: card.lineEnd,
         });
       } else {
@@ -884,19 +806,7 @@ export default function App() {
       }
       return;
     }
-    const hit = hits.find((item) => item.passageId === passageId);
-    if (hit) {
-      if (hit.source === 'sag' || hit.documentId === null) {
-        setPreview({ kind: 'sag', path: hit.path, text: hit.text, startLine: hit.startLine, endLine: hit.endLine });
-      } else {
-        setPreview({
-          kind: 'pdf', docId: hit.documentId!, page: hit.page || 1, path: hit.path,
-          quote: hit.text, offsetStart: hit.offsetStart, offsetEnd: hit.offsetEnd,
-        });
-      }
-      return;
-    }
-    setNotice(`引用 #${passageId} 的来源不在当前上下文中`);
+    setNotice(`引用 #${passageId} 的来源不在当前证据卡片中`);
   };
 
   const openCardSource = (card: EvidenceCardView) => {
@@ -906,9 +816,8 @@ export default function App() {
       return;
     }
     if (card.sourceKind === 'sag' || card.documentId === null) {
-      const hit = hits.find((item) => item.path === card.path);
       setPreview({
-        kind: 'sag', path: card.path, text: hit?.text ?? card.quote,
+        kind: 'sag', path: card.path, text: card.quote,
         startLine: card.lineStart, endLine: card.lineEnd,
       });
     } else {
@@ -999,65 +908,6 @@ export default function App() {
 
       {page === 'writer' ? (
       <main className="workspace">
-        <LibraryPanel
-          libraries={libraries}
-          mcpSources={mcpSources}
-          activeLibraryId={activeLibraryId}
-          projectLibraryId={projectLibraryId}
-          onSelect={setActiveLibraryId}
-          tiered={tiered}
-          selected={selected}
-          onToggle={toggle}
-          busy={busy}
-          mode="recall"
-          onManageLibraries={() => switchPage('library')}
-          activeTiers={activeTiers}
-          onToggleTier={toggleTier}
-          onImportPdf={async (path, options) => {
-            if (!activeLibraryId) return;
-            setBusy(true);
-            try {
-              const result = await post<{ chunks: number; pageCount: number; ocrPages?: number[] }>('/api/import/pdf', {
-                libraryId: activeLibraryId, path,
-                ocrPages: options?.ocrPages,
-                ocrLanguage: options?.ocrLanguage,
-              });
-              setNotice(`已导入 PDF：${result.pageCount} 页 / ${result.chunks} 块${result.ocrPages?.length ? `（OCR ${result.ocrPages.length} 页）` : ''}`);
-              refreshLibraries();
-            } catch (error) {
-              setNotice(String(error));
-            } finally {
-              setBusy(false);
-            }
-          }}
-          onImportText={async () => {
-            if (!activeLibraryId) return;
-            setBusy(true);
-            try {
-              await post('/api/import/text', {
-                libraryId: activeLibraryId,
-                title: '证据写作示例',
-                text: EXAMPLE_TEXT,
-                sourcePath: 'local://example.txt',
-              });
-              setQuery('证据 引用');
-              setNotice('示例文本已导入，已填入检索词');
-              refreshLibraries();
-            } catch (error) {
-              setNotice(String(error));
-            } finally {
-              setBusy(false);
-            }
-          }}
-          onUploadProject={() => {
-            if (!projectLibraryId) { setNotice('项目库尚未就绪'); return; }
-            setImportLockedLibrary(projectLibraryId);
-            setImportMode('evidence');
-            setImportOpen(true);
-          }}
-          onManageSources={() => openSettings('mcp')}
-        />
-
         <section className="center-column">
           <div className="draft-head">
             <div>
@@ -1093,7 +943,6 @@ export default function App() {
               onVerifySelection={verifySelection}
               onVerifyFull={verifyFull}
               onGenerate={generate}
-              onRecall={recallFromDraft}
               onAsk={(text) => {
                 setAskSelection(text ?? '');
                 setAskMessages([]);
@@ -1108,9 +957,7 @@ export default function App() {
               busy={busy}
               jumpTo={jumpTo}
               verifyMarks={verifyMarks}
-              highlightKeywords={highlightKeywords}
               onVerifyGutterClick={setInspectParagraph}
-              onClearHighlights={() => setHighlightKeywords([])}
               cardAdoption={cardAdoption}
               onCardAdopted={onCardAdopted}
               draftId={draftId}
@@ -1305,7 +1152,6 @@ export default function App() {
         <AskPanel
           messages={askMessages}
           busy={busy}
-          contextCount={selected.size}
           selectionText={askSelection}
           onAsk={ask}
           onClearSelection={() => setAskSelection('')}
@@ -1335,6 +1181,8 @@ export default function App() {
             onModelSave={async (patch) => { await put('/api/model', patch); refreshStatus(); }}
             onWebChanged={refreshStatus}
             onTierOrderChanged={refreshStatus}
+            activeTiers={activeTiers}
+            onToggleTier={toggleTier}
             onSemanticChanged={refreshStatus}
             onExportLayoutChanged={refreshStatus}
             mcpSources={mcpSources}

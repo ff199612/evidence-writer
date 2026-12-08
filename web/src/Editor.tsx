@@ -40,7 +40,6 @@ interface EditorProps {
   onVerifySelection: (text: string) => void;
   onVerifyFull: (text: string) => void;
   onGenerate: (text: string) => void;
-  onRecall: (text: string) => void;
   onAsk: (text: string, question?: string) => void;
   onMentionOpen: (text: string) => void;
   onMentionInsert: (entry: BibliographyEntry, range: EditorRange) => void;
@@ -51,9 +50,7 @@ interface EditorProps {
   busy: boolean;
   jumpTo?: number | null;
   verifyMarks: ParagraphMark[];
-  highlightKeywords: string[];
   onVerifyGutterClick: (index: number) => void;
-  onClearHighlights: () => void;
   cardAdoption: CardAdoptionRequest | null;
   onCardAdopted: (cardId: number, applied: boolean) => void;
   /** Human-AI co-writing: project scope and evidence tiers come from the app state. */
@@ -95,9 +92,9 @@ function ToolButton({
 
 export function Editor({
   content, onChange, onCitationClick, onVerifySelection, onVerifyFull, onGenerate,
-  onRecall, onAsk, onMentionOpen, onMentionInsert, references,
+  onAsk, onMentionOpen, onMentionInsert, references,
   onContinue, insertion, onInserted, busy, jumpTo,
-  verifyMarks, highlightKeywords, onVerifyGutterClick, onClearHighlights,
+  verifyMarks, onVerifyGutterClick,
   cardAdoption, onCardAdopted, draftId, tiers, onCowriteApplied,
 }: EditorProps) {
   const shellRef = useRef<HTMLElement | null>(null);
@@ -312,9 +309,9 @@ export function Editor({
     if (!editor) return;
     editor.view.dispatch(editor.state.tr.setMeta(editorDecorationsKey, {
       marks: verifyMarks,
-      keywords: highlightKeywords,
+      keywords: [],
     }));
-  }, [editor, verifyMarks, highlightKeywords]);
+  }, [editor, verifyMarks]);
 
   useEffect(() => {
     if (!editor || !jumpTo) return;
@@ -719,12 +716,6 @@ export function Editor({
               <ToolButton label="删表" title="删除整个表格" onClick={run(() => editor.chain().focus().deleteTable().run())} />
             </>
           )}
-          {highlightKeywords.length > 0 && (
-            <>
-              <span className="tool-sep" />
-              <ToolButton label="清除高亮" title="清除正文召回关键词高亮" onClick={onClearHighlights} />
-            </>
-          )}
           <span className="tool-sep" />
           <ToolButton label={revisionOn ? '● 修订中' : '○ 修订'} title="开启后记录所有增删改，可逐条接受或拒绝" active={revisionOn} onClick={toggleRevisionMode} />
           <ToolButton label={`修订 ${revisions.length}`} title="查看修订列表" active={revisionsOpen} onClick={() => { setRevisionsOpen(!revisionsOpen); refreshRevisions(); }} />
@@ -794,9 +785,6 @@ export function Editor({
           <span className="bubble-sep" />
           <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onVerifySelection(selection())}>
             核验
-          </button>
-          <button type="button" onMouseDown={keepSelection} disabled={busy} onClick={() => onRecall(selection())}>
-            召回
           </button>
           <span className="bubble-sep" />
           <button

@@ -5,7 +5,7 @@ import ExportLayoutSettings from './ExportLayoutSettings';
 import SemanticSettings from './SemanticSettings';
 import { ModelSettings, WebSearchSettings } from './panels';
 import type {
-  CacheStats, McpSourceView, SearchHit, Status, UsageData,
+  CacheStats, EvidenceTier, McpSourceView, SearchHit, Status, UsageData,
 } from './api';
 
 export type SettingsTab = 'model' | 'web' | 'mcp' | 'tiers' | 'semantic' | 'layout' | 'system';
@@ -17,6 +17,8 @@ interface SettingsCenterProps {
   onModelSave: (patch: { baseUrl: string; model: string; apiKey?: string }) => Promise<void>;
   onWebChanged: () => void;
   onTierOrderChanged: () => void;
+  activeTiers: EvidenceTier[];
+  onToggleTier: (tier: EvidenceTier) => void;
   onSemanticChanged: () => void;
   onExportLayoutChanged: () => void;
   mcpSources: McpSourceView[];
@@ -42,7 +44,7 @@ const TABS: Array<{ key: SettingsTab; label: string; hint: string; icon: string 
 ];
 
 export default function SettingsCenter({
-  status, initialTab = 'model', onClose, onModelSave, onWebChanged, onTierOrderChanged, onSemanticChanged, onExportLayoutChanged,
+  status, initialTab = 'model', onClose, onModelSave, onWebChanged, onTierOrderChanged, activeTiers, onToggleTier, onSemanticChanged, onExportLayoutChanged,
   mcpSources, onAdd, onRemove, onToggle, onTest, onPolicy,
   usage, cacheStats, onRefreshUsage, onClearCache,
 }: SettingsCenterProps) {
@@ -138,6 +140,23 @@ export default function SettingsCenter({
                   <p className="hint">调整证据来源的优先级阶梯；默认 项目库 ＞ 通用库 ＞ 外部 MCP ＞ 联网。</p>
                 </div>
                 <TierOrderSettings onChanged={onTierOrderChanged} />
+                <div className="settings-subsection">
+                  <h5>参与的来源</h5>
+                  <p className="hint">核验、提问、生成段落时检索哪些来源。联网也可单独开关。</p>
+                  <div className="tier-chips" aria-label="参与核查的证据维度">
+                    {(['project', 'general', 'mcp', 'web'] as EvidenceTier[]).map((tier) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        className={`tier-chip tier-${tier} ${activeTiers.includes(tier) ? 'active' : ''}`}
+                        aria-pressed={activeTiers.includes(tier)}
+                        onClick={() => onToggleTier(tier)}
+                      >
+                        {tier === 'project' ? '项目库' : tier === 'general' ? '通用库' : tier === 'mcp' ? 'MCP 参考' : '联网'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </section>
             )}
             {tab === 'semantic' && (
