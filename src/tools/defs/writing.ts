@@ -72,7 +72,9 @@ export const draftWithEvidenceTool: ToolDefinition = {
         throw new Error(`Draft ${parsed.draftId} not found`);
       }
       const draft = existing
-        ? ctx.store.updateDraft(existing.id, content, parsed.title)!
+        // Regenerating from scratch is an explicit user request, so it may replace
+        // a longer body — the shrink guard would otherwise refuse a short draft.
+        ? ctx.store.updateDraft(existing.id, content, parsed.title, { force: true })!
         : ctx.store.createDraft(parsed.title ?? parsed.topic.slice(0, 80), content);
 
       const cards = validation.paragraphs.flatMap((paragraph) =>

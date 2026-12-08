@@ -55,6 +55,8 @@ function snapshot(html: string, title = '稿件', draftId = 1): DraftSnapshot {
 function harness(options: { failWith?: Error; delayMs?: number } = {}) {
   const clock = manualClock();
   const writes: DraftSnapshot[] = [];
+  /** `force` flag of each write, in order — the guard bypass must never be implied. */
+  const forces: boolean[] = [];
   const failures: unknown[] = [];
   const saved: DraftSnapshot[] = [];
   const gates: Deferred<void>[] = [];
@@ -65,8 +67,9 @@ function harness(options: { failWith?: Error; delayMs?: number } = {}) {
     timers: clock.timers,
     onSaved: (item) => saved.push(item),
     onError: (error) => failures.push(error),
-    save: (item) => {
+    save: (item, options) => {
       writes.push(item);
+      forces.push(options.force === true);
       if (failNext) {
         const error = failNext;
         failNext = null;
@@ -79,7 +82,7 @@ function harness(options: { failWith?: Error; delayMs?: number } = {}) {
   });
 
   return {
-    saver, clock, writes, failures, saved, gates,
+    saver, clock, writes, forces, failures, saved, gates,
     /** Resolve the oldest outstanding write. */
     async finishWrite(index = 0) {
       gates[index]?.resolve();
@@ -150,8 +153,7 @@ describe('DraftSaver', () => {
     expect(h.writes[0]).toMatchObject({ html: '<p>真正的正文</p>', title: '新标题' });
   });
 
-  it('写入期间继续输入：不并发第二次写，且最终落盘的是最新内容', async () => {
-    const h = harness();
+  it('写入期间继续输入：不并发第二次写，且最终落盘的是最新内容', async () => {    const h = harness();
     h.saver.openDraft(snapshot('<p>0</p>'));
     h.saver.edit(snapshot('<p>1</p>'));
     h.clock.advance(800);
@@ -275,5 +277,37 @@ describe('DraftSaver', () => {
     h.saver.dispose();
     h.clock.advance(5000);
     expect(h.writes).toHaveLength(0);
+  });
+
+  it('自动保存从不带 force，只有显式 flushNow({force}) 才带', async () => {
+    const h = harness();
+    h.saver.openDraft(snapshot('<p>0</p>'));
+    h.saver.edit(snapshot('<p>1</p>'));
+    h.clock.advance(800);
+    expect(h.writes).toHaveLength(1);
+    expect(h.forces).toEqual([false]);
+    await h.finishWrite();
+
+    // The server refused the write (409) and the user answered "覆盖".
+    h.saver.edit(snapshot('<p></p>'));
+    const flushed = h.saver.flushNow({ force: true });
+    await settle();
+    expect(h.forces).toEqual([false, true]);
+    await h.finishWrite(1);
+    await flushed;
+    expect(h.saver.hasUnsaved).toBe(false);
+  });
+
+  it('被服务端拒写后内容仍留在队列里，等用户确认而不是当作已保存', async () => {
+    const h = harness({ failWith: new Error('save blocked') });
+    h.saver.openDraft(snapshot('<p>长稿</p>'));
+    h.saver.edit(snapshot('<p></p>'));
+    h.clock.advance(800);
+    await settle();
+    expect(h.failures).toHaveLength(1);
+    expect(h.saver.hasUnsaved).toBe(true);
+    // No automatic retry: the dialog is the only path forward.
+    h.clock.advance(10_000);
+    expect(h.writes).toHaveLength(1);
   });
 });

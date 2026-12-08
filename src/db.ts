@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
+import { assessOverwrite, DraftShrinkError, recordDraftSnapshot } from './draft-guard.js';
 import type { AppConfig } from './config.js';
 import type { EvidencePointer } from './evidence.js';
 import { normalizeIndexText, toSimplified } from './text-normalize.js';
@@ -510,11 +511,14 @@ export function rankPassagesByCoverage<T extends { heading: string; text: string
 
 export class Store {
   readonly db: Database.Database;
+  /** Where draft backups live. Kept here so *every* writer passes the same gate. */
+  private readonly dataDir: string;
 
   /** Bumped on every vector write so in-memory caches can invalidate cheaply. */
   private embeddingGenerationCounter = 0;
 
   constructor(config: AppConfig) {
+    this.dataDir = config.dataDir;
     this.db = new Database(config.dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
@@ -1400,10 +1404,37 @@ export class Store {
     return this.db.prepare('SELECT * FROM drafts WHERE id = ?').get(id) as Draft | undefined;
   }
 
-  updateDraft(id: number, content: string, title?: string): Draft | undefined {
+  /**
+   * Replace a draft body.
+   *
+   * Two things happen before the row is touched, both of them because a rename
+   * path once shipped a 54-character placeholder over a 9,597-character
+   * manuscript:
+   *
+   * 1. The outgoing body is snapshotted to `draft-backups/<id>/` so a rollback is
+   *    a file copy rather than a WAL replay.
+   * 2. A replacement that keeps less than 15% of a substantial body throws
+   *    {@link DraftShrinkError} unless `options.force` is set. Tools that
+   *    legitimately regenerate a whole draft pass `force`; the autosave path
+   *    never does, and has to ask the user.
+   */
+  updateDraft(id: number, content: string, title?: string, options: { force?: boolean } = {}): Draft | undefined {
     const existing = this.getDraft(id);
     if (!existing) return undefined;
     const nextTitle = title ?? existing.title;
+
+    if (content !== existing.content) {
+      const verdict = assessOverwrite(existing.content, content);
+      if (verdict.blocked && !options.force) throw new DraftShrinkError(id, verdict);
+      recordDraftSnapshot({
+        dataDir: this.dataDir,
+        draftId: id,
+        previousContent: existing.content,
+        nextContent: content,
+        title: existing.title,
+      });
+    }
+
     const tx = this.db.transaction(() => {
       this.db.prepare(`
         UPDATE drafts SET content = ?, title = ?, updated_at = datetime('now') WHERE id = ?

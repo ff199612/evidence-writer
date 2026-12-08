@@ -368,6 +368,27 @@ export interface CowriteLogView {
  */
 export const REQUEST_TIMEOUT_MS = 180_000;
 
+/**
+ * A failed request that kept its status code.
+ *
+ * Callers used to get a bare `Error` and could only match on the message text,
+ * which meant a "this needs your confirmation" response (409) was indistinguishable
+ * from "the server is down" (500) without string sniffing.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly payload: Record<string, unknown>;
+
+  constructor(status: number, message: string, payload: Record<string, unknown> = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = String(payload.code ?? '');
+    this.payload = payload;
+  }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const timeout = init?.signal ? undefined : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const response = await fetch(path, {
@@ -377,7 +398,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
   if (!response.ok || (payload.ok === false && payload.error)) {
-    throw new Error(String(payload.error ?? `HTTP ${response.status}`));
+    throw new ApiError(
+      response.status,
+      String(payload.error ?? `HTTP ${response.status}`),
+      payload
+    );
   }
   return payload as T;
 }

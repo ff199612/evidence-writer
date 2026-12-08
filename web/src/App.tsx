@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, del, download, downloadWithMeta, patch, post, put,
+  ApiError, api, del, download, downloadWithMeta, patch, post, put,
   type AskMessage, type BatchResult, type BibliographyEntry, type CacheStats, type ConflictAction,
   type ConflictDecision, type ConflictGroup,
   type CardAdoptionRequest, type CowriteResult, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
@@ -71,6 +71,12 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [verifyNote, setVerifyNote] = useState('');
   const [savedAt, setSavedAt] = useState<Date | null>(null);
+  /**
+   * Set when the server refused a write because it would have thrown away most of
+   * the body. The content stays queued in the saver; nothing is written until the
+   * user answers.
+   */
+  const [shrinkGuard, setShrinkGuard] = useState<{ previousChars: number; nextChars: number } | null>(null);
   const [batch, setBatch] = useState<BatchResult | null>(null);
   const [conflicts, setConflicts] = useState<ConflictGroup[]>([]);
   const [decisions, setDecisions] = useState<ConflictDecision[]>([]);
@@ -110,16 +116,52 @@ export default function App() {
    * ref plus a `setTimeout`: the in-flight window and the "content unchanged"
    * check are the parts that silently lose work when they are wrong.
    */
+  /**
+   * A refused shrink is a question, not an error: the save is well-formed and the
+   * body is still queued, so it must not be reported as "保存失败". Every other
+   * rejection is a real failure and gets the notice bar.
+   */
+  const handleSaveError = useCallback((error: unknown) => {
+    if (error instanceof ApiError && error.code === 'DRAFT_SHRINK_GUARD') {
+      setShrinkGuard({
+        previousChars: Number(error.payload.previousChars ?? 0),
+        nextChars: Number(error.payload.nextChars ?? 0),
+      });
+      return;
+    }
+    setNotice(`保存失败：${error}`);
+  }, []);
+
   const saver = useMemo(() => new DraftSaver({
-    save: (snapshot) => put(`/api/drafts/${snapshot.draftId}`, {
+    save: (snapshot, options) => put(`/api/drafts/${snapshot.draftId}`, {
       content: snapshot.html,
       title: snapshot.title,
+      // Only ever true right after the user confirmed losing the text.
+      ...(options.force ? { force: true } : {}),
     }),
-    onSaved: () => setSavedAt(new Date()),
-    onError: (error) => setNotice(`保存失败：${error}`),
-  }), []);
+    onSaved: () => {
+      setSavedAt(new Date());
+      setShrinkGuard(null);
+    },
+    onError: handleSaveError,
+  }), [handleSaveError]);
   /** Cancels the previous long-running request so a project switch cannot land stale results. */
   const inflight = useRef<AbortController | null>(null);
+
+  /**
+   * Overwrite despite the guard. The user has just been shown the before/after, so
+   * this is the one place `force` is legitimate — and the server still snapshots
+   * the outgoing body first.
+   */
+  const confirmShrinkOverwrite = useCallback(() => {
+    void saver.flushNow({ force: true });
+  }, [saver]);
+
+  const dismissShrinkGuard = useCallback(() => {
+    setShrinkGuard(null);
+    // The text stays in the editor and in the saver's queue; the next edit asks again.
+    setNotice('已取消这次保存，改动仍留在编辑器中，尚未写入服务器');
+  }, []);
 
   const refreshStatus = useCallback(() => {
     api<Status>('/api/status').then(setStatus).catch((error) => setNotice(String(error)));
@@ -175,6 +217,8 @@ export default function App() {
       if (!pending) return;
       // keepalive lets the request survive the page being torn down. `forUnload`
       // still reports an in-flight write, because that request may never land.
+      // Deliberately no `force`: a page-hide is the one moment the server must not
+      // let a truncated body through, since nobody can be asked to confirm it.
       fetch(`/api/drafts/${pending.draftId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -1265,6 +1309,42 @@ export default function App() {
           onReopen={reopenConflict}
           onClose={() => setConflictOpen(false)}
         />
+      )}
+      {shrinkGuard && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="shrink-guard-title">
+          <div className="modal shrink-guard-modal">
+            <div className="modal-head">
+              <div>
+                <span className="eyebrow">SAVE BLOCKED · 保存拦截</span>
+                <h3 id="shrink-guard-title">这次保存会丢掉绝大部分正文</h3>
+              </div>
+            </div>
+            <div className="shrink-guard-body">
+              <p>
+                服务器上现在是 <strong>{shrinkGuard.previousChars.toLocaleString('zh-CN')} 字</strong>，
+                这次改动只剩 <strong>{shrinkGuard.nextChars.toLocaleString('zh-CN')} 字</strong>
+                {shrinkGuard.nextChars === 0
+                  ? '（正文将被清空）'
+                  : shrinkGuard.previousChars > 0
+                    ? `（保留 ${Math.round((shrinkGuard.nextChars / shrinkGuard.previousChars) * 100)}%）`
+                    : ''}。
+              </p>
+              <p className="muted">
+                为了不让一次误操作抹掉稿件，这次写入已被拦下，没有落库。
+                确认覆盖时，服务器会先把当前版本存进数据目录的 <code>draft-backups/{draftId ?? '—'}</code>，之后仍可取回。
+              </p>
+              <p className="muted">如果这正是你想要的结果（比如清空重写），请确认覆盖。</p>
+            </div>
+            <div className="modal-actions">
+              <button type="button" className="action-btn" onClick={dismissShrinkGuard}>先不保存</button>
+              <button type="button" className="action-btn danger" onClick={confirmShrinkOverwrite}>
+                {shrinkGuard.nextChars === 0
+                  ? '确认清空正文'
+                  : `确认覆盖为 ${shrinkGuard.nextChars.toLocaleString('zh-CN')} 字`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {askOpen && (
         <AskPanel

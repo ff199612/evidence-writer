@@ -854,6 +854,15 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border-radius: 2px; padding: 0 1px;
 }
 .inspect-modal { width: min(640px, 92vw); height: auto; max-height: 86vh; }
+/* Save guard: the one dialog that exists to stop data loss, so it stays blunt. */
+.shrink-guard-modal { width: min(520px, 92vw); height: auto; border-top: 3px solid var(--red); }
+.shrink-guard-body { display: flex; flex-direction: column; gap: 10px; padding: 18px 20px; }
+.shrink-guard-body p { margin: 0; font-size: 13.5px; line-height: 1.85; }
+.shrink-guard-body strong { font-family: var(--serif); font-size: 15px; color: var(--red); }
+.shrink-guard-body code {
+  background: var(--paper-3); border-radius: 4px; padding: 1px 5px;
+  font-size: 12px; word-break: break-all;
+}
 .inspect-body { display: flex; flex-direction: column; gap: 12px; padding: 16px 20px 0; overflow: auto; }
 .inspect-claim {
   margin: 0; padding: 10px 14px;

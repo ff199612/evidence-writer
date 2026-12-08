@@ -33,9 +33,17 @@ export interface DraftSaverTimers {
   clear: (handle: number) => void;
 }
 
+export interface DraftSaveOptions {
+  /**
+   * Replace the server body even if it is far shorter than the stored one.
+   * Only ever set from an explicit user confirmation — see `DRAFT_SHRINK_GUARD`.
+   */
+  force?: boolean;
+}
+
 export interface DraftSaverOptions {
   /** Persist one snapshot. Rejections are treated as transient failures. */
-  save: (snapshot: DraftSnapshot) => Promise<unknown>;
+  save: (snapshot: DraftSnapshot, options: DraftSaveOptions) => Promise<unknown>;
   /** Coalescing window for keystrokes. */
   delayMs?: number;
   /** Injectable so tests do not have to sleep. */
@@ -65,7 +73,7 @@ const SYSTEM_TIMERS: DraftSaverTimers = {
 };
 
 export class DraftSaver {
-  private readonly save: (snapshot: DraftSnapshot) => Promise<unknown>;
+  private readonly save: (snapshot: DraftSnapshot, options: DraftSaveOptions) => Promise<unknown>;
   private readonly delayMs: number;
   private readonly timers: DraftSaverTimers;
   private readonly onSaved?: (snapshot: DraftSnapshot) => void;
@@ -142,8 +150,14 @@ export class DraftSaver {
     this.rearm();
   }
 
-  /** Write everything outstanding and wait for it. Used on page switch. */
-  async flushNow(): Promise<void> {
+  /**
+   * Write everything outstanding and wait for it. Used on page switch, and as the
+   * confirmation path for `force`.
+   *
+   * `force` bypasses the server's shrink guard, so it is only correct immediately
+   * after the user has been shown exactly what will be lost.
+   */
+  async flushNow(options: DraftSaveOptions = {}): Promise<void> {
     this.cancel();
     if (this.inflightPromise) await this.inflightPromise.catch(() => undefined);
     // Bounded: a failing server must not turn a flush into an endless retry loop.
@@ -152,7 +166,7 @@ export class DraftSaver {
       if (!snapshot) break;
       // Stop on the first failure: retrying a dead endpoint inside a flush only
       // doubles the error notice, and the content stays queued either way.
-      if (!await this.run(snapshot)) break;
+      if (!await this.run(snapshot, options)) break;
     }
   }
 
@@ -215,8 +229,8 @@ export class DraftSaver {
     return snapshot;
   }
 
-  private run(snapshot: DraftSnapshot): Promise<boolean> {
-    this.inflightPromise = this.save(snapshot)
+  private run(snapshot: DraftSnapshot, options: DraftSaveOptions = {}): Promise<boolean> {
+    this.inflightPromise = this.save(snapshot, options)
       .then(() => {
         this.inflight = null;
         this.lastSaved = snapshot;

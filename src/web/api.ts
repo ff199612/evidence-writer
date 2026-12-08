@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileHash, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
+import { DraftShrinkError } from '../draft-guard.js';
 import type { AppConfig } from '../config.js';
 import {
   runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb,
@@ -621,12 +622,31 @@ export function createWebApp(
 
   app.put('/api/drafts/:id', wrap(async (req, res) => {
     const id = Number(req.params.id);
-    const draft = store.updateDraft(id, String(req.body.content ?? ''), req.body.title);
-    if (!draft) {
+    if (!store.getDraft(id)) {
       res.status(404).json({ ok: false, error: `Draft ${id} not found` });
       return;
     }
-    res.json({ ok: true, draft });
+    // `force` is the only way past the shrink guard, and it must be an explicit
+    // field — never inferred from a retry or a missing body.
+    const force = req.body?.force === true;
+    try {
+      const draft = store.updateDraft(id, String(req.body.content ?? ''), req.body.title, { force });
+      res.json({ ok: true, draft });
+    } catch (error) {
+      if (error instanceof DraftShrinkError) {
+        // 409, not 400: the request is well-formed, it just needs a decision that
+        // only the user can make. The client keeps the content queued meanwhile.
+        res.status(409).json({
+          ok: false,
+          code: 'DRAFT_SHRINK_GUARD',
+          error: error.message,
+          previousChars: error.previousChars,
+          nextChars: error.nextChars,
+        });
+        return;
+      }
+      throw error;
+    }
   }));
 
   /** Projects are editable drafts; each one owns exactly one project-scoped evidence library. */
