@@ -1,6 +1,6 @@
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   defaultWebSearchConfig,
   normalizeProvider,
@@ -72,7 +72,7 @@ export function loadRuntimeExportLayout(config: AppConfig): void {
 
 export function saveRuntimeExportLayout(config: AppConfig, value: unknown): ExportLayout {
   const next = normalizeLayout(value);
-  writeFileSync(runtimeExportLayoutPath(config), JSON.stringify(next, null, 2), 'utf8');
+  writePrivateJson(runtimeExportLayoutPath(config), next);
   config.exportLayout = next;
   return next;
 }
@@ -102,7 +102,7 @@ export function loadRuntimeRetrieval(config: AppConfig): void {
 
 export function saveRuntimeRetrieval(config: AppConfig, tierOrder: unknown): RetrievalTier[] {
   const next = normalizeTierOrder(tierOrder);
-  writeFileSync(runtimeRetrievalPath(config), JSON.stringify({ tierOrder: next }, null, 2), 'utf8');
+  writePrivateJson(runtimeRetrievalPath(config), { tierOrder: next });
   config.retrieval = { tierOrder: next };
   return next;
 }
@@ -150,6 +150,18 @@ export interface SemanticConfig {
    * Defaults to true.
    */
   allowLocalFallback?: boolean;
+}
+
+/** Timestamp/config files may hold provider keys: keep them private to the account. */
+function writePrivateJson(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
+  // Windows ignores the mode on create; chmod is a no-op there but correct on POSIX
+  // and also tightens an existing file that was written with default permissions.
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // best effort
+  }
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -216,7 +228,7 @@ export function saveRuntimeSemantic(config: AppConfig, patch: Record<string, unk
       ? (current.allowLocalFallback ?? true)
       : patch.allowLocalFallback !== false,
   };
-  writeFileSync(runtimeSemanticPath(config), JSON.stringify(next, null, 2), 'utf8');
+  writePrivateJson(runtimeSemanticPath(config), next);
   config.semantic = next;
   return next;
 }
@@ -306,7 +318,7 @@ export function saveRuntimeWeb(config: AppConfig, patch: Partial<WebSearchConfig
   next.provider = normalizeProvider(next.provider);
   next.timeoutMs = Math.max(2000, Math.min(Number(next.timeoutMs) || 12_000, 60_000));
   next.maxResults = Math.max(1, Math.min(Number(next.maxResults) || 6, 20));
-  writeFileSync(path, JSON.stringify(next, null, 2), 'utf8');
+  writePrivateJson(path, next);
   config.web = next;
   loadRuntimeWeb(config);
   return config.web;
@@ -336,7 +348,7 @@ export function saveRuntimeModel(config: AppConfig, patch: Partial<AppConfig['mo
     try { existing = JSON.parse(readFileSync(path, 'utf8')) as Partial<AppConfig['model']>; } catch { /* ignore */ }
   }
   const next = { ...config.model, ...existing, ...patch };
-  writeFileSync(path, JSON.stringify(next, null, 2), 'utf8');
+  writePrivateJson(path, next);
   loadRuntimeModel(config);
   return config.model;
 }

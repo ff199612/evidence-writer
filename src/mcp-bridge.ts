@@ -129,6 +129,40 @@ export function normalizeMcpPayload(
   return hits;
 }
 
+/** Environment variables an MCP child process legitimately needs to start. */
+const MCP_ENV_ALLOWLIST = [
+  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'windir', 'COMSPEC',
+  'HOME', 'USERPROFILE', 'USERNAME', 'USER', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
+  'LANG', 'LC_ALL', 'SHELL', 'TERM', 'NODE_OPTIONS',
+];
+
+/**
+ * Third-party MCP servers must not inherit this process's secrets.
+ *
+ * The previous version forwarded the whole environment, so any MCP source added by
+ * the user could read the model API key, the Zhihu access secret and every other
+ * credential the app holds. Only a documented allowlist is passed through, plus any
+ * prefix the operator explicitly opts into.
+ */
+function mcpEnv(source: McpSource): Record<string, string> {
+  const extraPrefixes = (process.env.MCP_ENV_PASSTHROUGH ?? '')
+    .split(/[,;]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value !== 'string') continue;
+    const allowed = MCP_ENV_ALLOWLIST.includes(key)
+      || extraPrefixes.some((prefix) => key.startsWith(prefix));
+    if (allowed) env[key] = value;
+  }
+  // Per-source variables the operator typed into the source config are opt-in.
+  for (const [key, value] of Object.entries(parseJson<Record<string, string>>(source.headers, {}))) {
+    if (/^[A-Z_][A-Z0-9_]*$/.test(key)) env[key] = value;
+  }
+  return env;
+}
+
 function createTransport(source: McpSource) {
   if (source.transport === 'http') {
     if (!source.url) throw new Error(`MCP 源「${source.name}」未配置 URL`);
@@ -138,13 +172,10 @@ function createTransport(source: McpSource) {
     });
   }
   if (!source.command) throw new Error(`MCP 源「${source.name}」未配置启动命令`);
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-  );
   return new StdioClientTransport({
     command: source.command,
     args: parseJson<string[]>(source.args, []),
-    env,
+    env: mcpEnv(source),
     stderr: 'pipe',
   });
 }

@@ -30,6 +30,7 @@ import {
 import { queryMcpSource } from '../mcp-bridge.js';
 import { recognizeImage, type OcrRect } from '../ocr.js';
 import { readImage, saveImage } from '../image-store.js';
+import { assertImportPathAllowed, hostGuard, HttpError, loadSecuritySettings, tokenGuard } from './security.js';
 
 type AsyncHandler = (req: Request, res: Response) => Promise<void>;
 
@@ -135,6 +136,9 @@ export function createWebApp(
 ) {
   const app = express();
   app.disable('x-powered-by');
+  // Hardening comes first: a rejected Host/token must not reach any handler.
+  const security = loadSecuritySettings();
+  app.use(hostGuard(security));
   // The Word add-in loads from its own origin during development. Allow only
   // loopback origins so no remote page can talk to the local evidence store.
   app.use((req, res, next) => {
@@ -153,6 +157,7 @@ export function createWebApp(
   });
   // Base64 file uploads expand by ~33%; batch import needs more headroom than plain JSON.
   app.use(express.json({ limit: '96mb' }));
+  app.use(tokenGuard(security));
 
   // Self-referential cards restate the manuscript itself and can never
   // independently support a claim. Strip them from every UI-facing response;
@@ -190,10 +195,17 @@ export function createWebApp(
 
   const call = async (name: string, args: Record<string, unknown>) => {
     const tool = findTool(name);
-    if (!tool) throw new Error(`Unknown tool: ${name}`);
+    if (!tool) throw new HttpError(404, `Unknown tool: ${name}`);
     const parsed = tool.schema.parse(args);
-    const result = await tool.handler(parsed, { store, config });
-    return stripSelfRef(result);
+    try {
+      const result = await tool.handler(parsed, { store, config });
+      return stripSelfRef(result);
+    } catch (error) {
+      // Tool messages are written for humans (missing library, unreadable PDF, …):
+      // they are client-actionable, so keep the text and map to 400 rather than
+      // turning every input mistake into an opaque 500.
+      throw new HttpError(400, (error as Error).message || String(error));
+    }
   };
 
   const importOne: ImportOne = async (libraryId, kind, path, title, text) => {
@@ -348,6 +360,7 @@ export function createWebApp(
 
   app.post('/api/import/pdf', wrap(async (req, res) => {
     const body = req.body ?? {};
+    if (typeof body.path === 'string') assertImportPathAllowed(security, body.path);
     if (typeof body.path === 'string' && !existsSync(body.path)) {
       res.status(400).json({ ok: false, error: `File not found: ${body.path}` });
       return;
@@ -399,6 +412,7 @@ export function createWebApp(
     const raw = req.body?.paths;
     const paths = (Array.isArray(raw) ? raw : String(raw ?? '').split(/[\r\n,]+/))
       .map((path: unknown) => String(path).trim()).filter(Boolean);
+    for (const path of paths) assertImportPathAllowed(security, path);
     const files = planImport(paths, req.body?.recursive !== false);
     res.json({
       ok: true,
@@ -417,6 +431,7 @@ export function createWebApp(
       res.status(400).json({ ok: false, error: '请先选择文件或输入路径' });
       return;
     }
+    for (const path of paths) assertImportPathAllowed(security, path);
     const libraries = store.listLibraries();
     const libraryId = Number(body.libraryId ?? libraries[0]?.id ?? 0);
     if ((mode === 'evidence' || body.alsoImport === true) && !store.getLibrary(libraryId)) {
@@ -1120,7 +1135,16 @@ export function createWebApp(
   }
 
   app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
-    res.status(400).json({ ok: false, error: error.message });
+    if (res.headersSent) return;
+    const status = (error as HttpError).status;
+    if (typeof status === 'number' && status >= 400 && status < 600) {
+      res.status(status).json({ ok: false, error: error.message });
+      return;
+    }
+    // Anything unclassified is a server-side fault: log the detail, return nothing
+    // that exposes local paths, stack frames or upstream credentials to the caller.
+    console.error('[api] unhandled error:', error);
+    res.status(500).json({ ok: false, error: '服务端处理失败，请查看服务日志后重试' });
   });
 
   return app;

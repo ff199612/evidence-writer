@@ -361,9 +361,18 @@ export interface CowriteLogView {
   created_at: string;
 }
 
+/**
+ * Default request budget. Verification and indexing can legitimately take a minute or
+ * two on a large corpus; without any ceiling a hung model or MCP source leaves the UI
+ * spinning forever with no way to retry.
+ */
+export const REQUEST_TIMEOUT_MS = 180_000;
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const timeout = init?.signal ? undefined : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const response = await fetch(path, {
     ...init,
+    signal: init?.signal ?? timeout,
     headers: init?.body ? { 'Content-Type': 'application/json', ...(init.headers ?? {}) } : init?.headers,
   });
   const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
@@ -373,12 +382,12 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
-export function post<T>(path: string, body: unknown): Promise<T> {
-  return api<T>(path, { method: 'POST', body: JSON.stringify(body) });
+export function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  return api<T>(path, { method: 'POST', body: JSON.stringify(body), signal });
 }
 
-export function put<T>(path: string, body: unknown): Promise<T> {
-  return api<T>(path, { method: 'PUT', body: JSON.stringify(body) });
+export function put<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  return api<T>(path, { method: 'PUT', body: JSON.stringify(body), signal });
 }
 
 export function patch<T>(path: string, body: unknown): Promise<T> {

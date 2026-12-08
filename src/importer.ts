@@ -170,7 +170,19 @@ function decodeXml(value: string): string {
 
 /** Read word/document.xml from a DOCX zip using the already-installed fflate. */
 export function parseDocxParagraphs(buffer: Buffer): ParagraphInput[] {
-  const archive = unzipSync(new Uint8Array(buffer));
+  // Refuse to inflate bombs: a 60 MB zip can expand to gigabytes. The filter runs
+  // before decompression, so oversized entries are never materialized in memory.
+  if (buffer.length > 256 * 1024 * 1024) throw new Error('DOCX 文件超过 256MB，已拒绝解析');
+  const MAX_ENTRY = 64 * 1024 * 1024;
+  let total = 0;
+  const archive = unzipSync(new Uint8Array(buffer), {
+    filter: (file) => {
+      if (!file.name.startsWith('word/')) return false;
+      total += file.originalSize;
+      return total <= MAX_ENTRY;
+    },
+  });
+  if (total > MAX_ENTRY) throw new Error('DOCX 解压后体积过大（超过 64MB），已拒绝解析');
   const xmlEntry = archive['word/document.xml'];
   if (!xmlEntry) throw new Error('DOCX 缺少 word/document.xml（文件可能损坏或为旧版 .doc）');
   const xml = strFromU8(xmlEntry);

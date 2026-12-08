@@ -103,6 +103,10 @@ export default function App() {
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const saveTimer = useRef<number | null>(null);
   const lastMentionLoad = useRef(0);
+  /** Unsaved edit waiting on the 800 ms debounce; flushed on page hide/unload. */
+  const pendingSave = useRef<{ draftId: number; html: string; title: string } | null>(null);
+  /** Cancels the previous long-running request so a project switch cannot land stale results. */
+  const inflight = useRef<AbortController | null>(null);
 
   const refreshStatus = useCallback(() => {
     api<Status>('/api/status').then(setStatus).catch((error) => setNotice(String(error)));
@@ -149,6 +153,36 @@ export default function App() {
         setDecisions(result.decisions ?? []);
       })
       .catch(() => { setConflicts([]); setDecisions([]); });
+  }, []);
+
+  // Never lose the last edit: warn on unload and flush with keepalive while the page hides.
+  useEffect(() => {
+    const flush = () => {
+      const pending = pendingSave.current;
+      if (!pending) return;
+      pendingSave.current = null;
+      // keepalive lets the request survive the page being torn down.
+      fetch(`/api/drafts/${pending.draftId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: pending.html, title: pending.title }),
+        keepalive: true,
+      }).catch(() => undefined);
+    };
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!pendingSave.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', flush);
+      flush();
+      inflight.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -219,23 +253,37 @@ export default function App() {
     // Editing invalidates cached per-paragraph verdicts; re-run full verification.
     setVerifyMarks((current) => (current.length ? [] : current));
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    if (draftId) pendingSave.current = { draftId, html, title: draftTitle };
     saveTimer.current = window.setTimeout(() => {
-      if (!draftId) return;
-      put(`/api/drafts/${draftId}`, { content: html, title: draftTitle })
+      const pending = pendingSave.current;
+      if (!pending) return;
+      pendingSave.current = null;
+      put(`/api/drafts/${pending.draftId}`, { content: pending.html, title: pending.title })
         .then(() => setSavedAt(new Date()))
         .catch((error) => setNotice(`保存失败：${error}`));
     }, 800);
   };
 
+  /** Abort whatever is still running and hand back a fresh signal. */
+  const startRequest = () => {
+    inflight.current?.abort();
+    const controller = new AbortController();
+    inflight.current = controller;
+    return controller.signal;
+  };
+
+  const isAbort = (error: unknown) => (error as { name?: string } | null)?.name === 'AbortError';
+
   const runSearch = async () => {
     if (!query.trim()) return;
+    const signal = startRequest();
     setBusy(true);
     try {
       const params = new URLSearchParams({
         q: query.trim(), limit: '8', tiers: activeTiers.join(','),
       });
       if (draftId) params.set('draftId', String(draftId));
-      const result = await api<TieredResult>(`/api/search/tiered?${params.toString()}`);
+      const result = await api<TieredResult>(`/api/search/tiered?${params.toString()}`, { signal });
       setTiered(result);
       const auto = (['project', 'general'] as const)
         .flatMap((key) => result.tiers[key] ?? [])
@@ -247,7 +295,7 @@ export default function App() {
       const mcpCount = (counts.mcp ?? 0) + (counts.sag ?? 0);
       setNotice(`分级召回 ${result.count} 条：项目 ${counts.project} / 通用 ${counts.general} / MCP ${mcpCount} / 联网 ${counts.web ?? 0} / 派生副本 ${counts.derived ?? 0}（不计入独立证据），已勾选 ${auto.length} 条证据（外部来源需人工复核）`);
     } catch (error) {
-      setNotice(String(error));
+      if (!isAbort(error)) setNotice(String(error));
     } finally {
       setBusy(false);
     }
@@ -286,6 +334,7 @@ export default function App() {
       ? `核验中…自动按选中文字分级召回${webOn ? '（含联网兜底，检索词将发给搜索服务）' : ''}`
       : '核验中…');
     setVerifyNote('');
+    const signal = startRequest();
     try {
       const result = await post<{
         verdict: Verdict;
@@ -301,7 +350,7 @@ export default function App() {
         draftId: draftId ?? undefined,
         tiers: verifyTiers,
         includeWeb: webOn,
-      });
+      }, signal);
       // The panel must show only the cards produced by THIS verification.
       // Re-fetching every card for the draft (refreshCards) leaked in cards
       // from previously verified sentences, which cannot support the new claim.
@@ -328,7 +377,7 @@ export default function App() {
       setNotice('');
       setVerifyNote(`${parts.join(' · ')} · 仅供参考，非定论，须回验原文${result.reason ? `：${result.reason}` : ''}`);
     } catch (error) {
-      setNotice(String(error));
+      if (!isAbort(error)) setNotice(String(error));
     } finally {
       setBusy(false);
     }
@@ -342,6 +391,7 @@ export default function App() {
       ? [...activeTiers, 'web' as EvidenceTier]
       : activeTiers;
     setNotice('全文逐段核验中，段落较多时需要一点时间…');
+    const signal = startRequest();
     try {
       const result = await post<BatchResult & { cache?: { hit: boolean } }>('/api/verify-document', {
         text,
@@ -349,7 +399,7 @@ export default function App() {
         maxParagraphs: 20, draftId: draftId ?? undefined,
         tiers: verifyTiers,
         includeWeb: webOn,
-      });
+      }, signal);
       if (!result.ok) { setNotice(result.error ?? '核验失败'); return; }
       setBatch(result);
       setVerifyMarks(paragraphMarksFromBatch(result));
@@ -362,7 +412,7 @@ export default function App() {
       const cacheTag = result.cache?.hit ? ' · 缓存命中，未消耗 token' : '';
       setNotice(`全文核验完成：支持 ${distribution.support ?? 0} · 矛盾 ${distribution.contradict ?? 0} · 限定 ${distribution.qualify ?? 0} · 不明 ${distribution.unclear ?? 0}；问题段落 ${result.problemParagraphs.length} 段${cacheTag}`);
     } catch (error) {
-      setNotice(String(error));
+      if (!isAbort(error)) setNotice(String(error));
     } finally {
       setBusy(false);
     }
@@ -372,6 +422,7 @@ export default function App() {
     if (!activeLibraryId) { setNotice('先选择一个证据库'); return; }
     setBusy(true);
     setNotice('生成中…未勾选证据时将按主题自动召回');
+    const signal = startRequest();
     try {
       const result = await post<{
         draftId: number;
@@ -384,7 +435,7 @@ export default function App() {
         instruction: '中文学术写作，简洁严谨，不超出所给证据',
         passageIds: selected.size > 0 ? [...selected] : undefined,
         draftId: draftId ?? undefined,
-      });
+      }, signal);
       const html = plainToHtml(result.content, result.markerMap ?? {});
       setDraftId(result.draftId);
       latestHtml.current = html;
@@ -396,7 +447,7 @@ export default function App() {
       refreshConflicts(result.draftId);
       setNotice(`生成 ${result.cards.length} 条证据卡片，剔除 ${result.dropped?.length ?? 0} 个无出处段落`);
     } catch (error) {
-      setNotice(String(error));
+      if (!isAbort(error)) setNotice(String(error));
     } finally {
       setBusy(false);
     }
