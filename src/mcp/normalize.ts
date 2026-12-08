@@ -13,6 +13,7 @@
 
 import type { McpSource } from '../db.js';
 import type { McpCapabilities } from './probe.js';
+import { sourceDisplayName } from '../evidence.js';
 
 /** Synthetic id space for MCP snippets. */
 export const MCP_ID_BASE = 2_000_000_000;
@@ -199,6 +200,10 @@ export function normalizeMcpPayload(
     const path = cleanSnippetPath(rawPath);
     const url = pickString(item, ['url', 'link', 'href']) || (/^https?:\/\//i.test(path) ? path : '');
     const heading = pickString(item, ['heading', 'section', 'chapter', 'breadcrumb', 'title_path']);
+    // A tool often reports its own name as the title; prefer the real file name
+    // from path so cards cite 《三国演义》 instead of "SAG Wiki".
+    const fileTitle = sourceDisplayName(path);
+    const pickedTitle = pickString(item, ['title', 'name', 'fileName', 'filename', 'document_title', 'heading', 'source']);
     const lineStart = pickNumber(item, ['start_line', 'startLine', 'lineStart', 'line_start', 'line_from']) ?? 0;
     const lineEnd = pickNumber(item, ['end_line', 'endLine', 'lineEnd', 'line_end', 'line_to']) ?? lineStart;
     const page = pickNumber(item, ['page', 'page_no', 'pageNo']);
@@ -209,8 +214,7 @@ export function normalizeMcpPayload(
       mcpSourceId: source.id,
       mcpSourceName: source.name,
       passageId: stableId(source.id, text),
-      title: pickString(item, ['title', 'name', 'fileName', 'filename', 'document_title', 'heading', 'source'])
-        || source.name,
+      title: (pickedTitle && pickedTitle !== source.name ? pickedTitle : fileTitle) || pickedTitle || source.name,
       path: path || `mcp://${source.name}`,
       ...(url ? { url } : {}),
       heading,

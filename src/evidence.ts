@@ -34,6 +34,20 @@ export interface EvidencePointer {
   alsoSeenIn?: ExternalSighting[];
 }
 
+/**
+ * Human-readable source name from a passage path. External MCP/SAG hits carry
+ * the tool name (e.g. "SAG Wiki") as their title/heading, while the real
+ * document name lives in `path`. Cards must cite the document (《三国演义》),
+ * never the software that indexed it. Returns '' for synthetic `mcp://` paths
+ * that have no real file name, so callers can fall back safely.
+ */
+export function sourceDisplayName(path: string): string {
+  const value = (path ?? '').trim();
+  if (!value || /^mcp:\/\//i.test(value) || /^https?:\/\//i.test(value)) return '';
+  const base = value.split(/[\\/]/).pop() ?? value;
+  return base.replace(/\.(pdf|md|markdown|docx?|txt|epub)$/i, '').trim();
+}
+
 /** Verdicts a single evidence item may express about the claim. */
 export type Stance = 'support' | 'contradict' | 'qualify' | 'unclear';
 

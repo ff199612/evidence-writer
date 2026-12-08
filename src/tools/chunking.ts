@@ -1,7 +1,7 @@
 // Text chunking and passage-locating helpers: sentence-aware splitting, overlap
 // stitching, page-range parsing and FTS query escaping.
 
-import { type EvidencePointer } from '../evidence.js';
+import { type EvidencePointer, sourceDisplayName } from '../evidence.js';
 
 /**
  * Strip Markdown markers from passage text while keeping source offsets intact.
@@ -42,6 +42,12 @@ export function headingFromQuote(quote: string): string | undefined {
 
 /** Resolve a card's source heading from the cited text before falling back to the passage heading. */
 export function headingForCitation(pointer: EvidencePointer | undefined, quote: string): string {
+  // MCP/SAG hits carry the tool name (e.g. "SAG Wiki") as heading/title; the
+  // real document name is in path. Cite the document, never the software.
+  if (pointer && (pointer.sourceKind === 'mcp' || pointer.sourceKind === 'sag')) {
+    const file = sourceDisplayName(pointer.path);
+    if (file) return file;
+  }
   return headingFromQuote(quote) || pointer?.heading || pointer?.title || '';
 }
 

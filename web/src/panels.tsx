@@ -405,12 +405,21 @@ export function EvidencePanel({
   // Prefer the Chinese heading/title supplied by the source; fall back to a
   // readable file name or the web host instead of a raw path/URL.
   const sourceLabel = (card: EvidenceCardView): string => {
+    // MCP/SAG hits may store the tool name ("SAG Wiki") as sourceHeading. The
+    // real document lives in path — cite 《三国演义》, never the software.
+    if (card.sourceKind === 'mcp' || card.sourceKind === 'sag' || card.tier === 'mcp') {
+      const base = card.path.split(/[\\/]/).pop() ?? card.path;
+      if (base && !/^mcp:\/\//i.test(base)) {
+        const file = base.replace(/\.(pdf|md|markdown|docx?|txt|epub)$/i, '').trim();
+        if (file) return file;
+      }
+    }
     if (card.sourceHeading?.trim()) return card.sourceHeading.trim();
     if (card.sourceKind === 'web' && card.url) {
       try { return new URL(card.url).hostname; } catch { return card.url; }
     }
     const base = card.path.split(/[\\/]/).pop() ?? card.path;
-    const readable = base.replace(/\.(pdf|md|markdown|docx?|txt)$/i, '');
+    const readable = base.replace(/\.(pdf|md|markdown|docx?|txt|epub)$/i, '');
     return card.libraryName ? `${card.libraryName} · ${readable}` : readable;
   };
 
