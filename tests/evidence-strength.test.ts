@@ -70,10 +70,12 @@ describe('evidenceStrength — objective, auditable card anchoring', () => {
     }
   });
 
-  it('UI no longer prints a card confidence percentage', () => {
+  it('UI shows neither a confidence percentage nor a top-bar strength badge', () => {
     const panels = readFileSync(new URL('../web/src/panels.tsx', import.meta.url), 'utf8');
     expect(panels).not.toMatch(/Math\.round\(card\.confidence \* 100\)/);
-    expect(panels).toContain('strength-badge');
+    expect(panels).not.toContain('strength-badge');
+    expect(panels).not.toContain('strengthMeta');
+    // The auditable basis remains available inside the expanded card.
     expect(panels).toContain('strength-reasons');
   });
 

@@ -372,17 +372,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .verdict-badge.unclear { color: var(--muted); background: var(--paper); border: 1px solid var(--line); }
 .verdict-badge.unclear .badge-icon { background: var(--muted); }
 .confidence { font-size: 10px; color: var(--muted); }
-/* Objective evidence strength — auditable, never a model self-score. */
-.strength-badge {
-  font-size: 10px; line-height: 1.6; padding: 1px 6px; border-radius: 9px;
-  border: 1px solid var(--line); color: var(--muted); background: var(--paper);
-  white-space: nowrap; cursor: help;
-}
-.strength-badge .strength-label { opacity: .7; margin-right: 3px; }
-.strength-badge.strength-strong { color: var(--green); background: var(--green-soft); border-color: #c4ddcf; }
-.strength-badge.strength-moderate { color: var(--amber); background: var(--amber-soft); border-color: #eddab0; }
-.strength-badge.strength-weak { color: var(--muted); background: var(--paper); }
-.strength-badge.strength-invalid { color: var(--red); background: var(--red-soft); border-color: #e6c2c2; }
+/* Objective evidence-strength basis, shown inside the expanded card. */
 .strength-reasons {
   margin: 0 0 9px; padding: 7px 9px; border-radius: 6px;
   background: var(--paper); color: var(--ink-soft); font-size: 11px; line-height: 1.6;
