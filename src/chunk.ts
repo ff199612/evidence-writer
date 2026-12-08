@@ -77,8 +77,10 @@ function buildSegments(pages: PdfPage[], pageOffsets: number[]): Segment[] {
 
 /** Split PDF pages into index-ready chunks with stable global character offsets. */
 export function chunkPdfPages(pages: PdfPage[], options: ChunkOptions = {}): Chunk[] {
-  const targetSize = options.targetSize ?? 1600;
-  const maxSize = options.maxSize ?? 2400;
+  // 800/1200 keeps a chunk inside the window of the stronger Chinese embedding
+  // models (bge-base/large cap at 512 tokens) instead of being silently truncated.
+  const targetSize = options.targetSize ?? 800;
+  const maxSize = options.maxSize ?? 1200;
   const minSize = options.minSize ?? 300;
 
   const pageOffsets: number[] = [];

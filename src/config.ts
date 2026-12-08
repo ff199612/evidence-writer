@@ -49,8 +49,8 @@ export interface AppConfig {
   web: WebSearchConfig;
   /** User-configurable evidence-tier priority order. SAG stays an independent dimension. Optional for backward compatibility. */
   retrieval?: { tierOrder: RetrievalTier[] };
-  /** Local semantic (vector) retrieval. Off by default; no model download until enabled. */
-  semantic?: { enabled: boolean; model: string };
+  /** Semantic (vector) retrieval. Off by default; no model download until enabled. */
+  semantic?: SemanticConfig;
   /** DOCX export layout used when no original file is available. Optional for backward compatibility. */
   exportLayout?: ExportLayout;
 }
@@ -117,6 +117,49 @@ export function publicRetrievalConfig(config: AppConfig): { tierOrder: Retrieval
 /** Kept here (not imported from embedding.ts) to avoid a config→embedding cycle. */
 const DEFAULT_SEMANTIC_MODEL = 'Xenova/bge-small-zh-v1.5';
 
+export type SemanticProviderKind = 'local' | 'remote';
+
+export interface SemanticRerankConfig {
+  enabled: boolean;
+  /** local = in-process cross-encoder, remote = TEI-compatible POST /rerank. */
+  provider?: SemanticProviderKind;
+  model?: string;
+  baseUrl?: string;
+  remoteModel?: string;
+  apiKey?: string;
+}
+
+export interface SemanticConfig {
+  enabled: boolean;
+  /** transformers.js model id used by the in-process provider. */
+  model: string;
+  /** local = in-process model, remote = OpenAI-compatible service on this machine. */
+  provider?: SemanticProviderKind;
+  /** e.g. http://127.0.0.1:11434 — only used when provider=remote. */
+  baseUrl?: string;
+  /** Model name the remote service knows, e.g. bge-m3. */
+  remoteModel?: string;
+  apiKey?: string;
+  rerank?: SemanticRerankConfig;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function parseRerank(value: unknown): SemanticRerankConfig | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  return {
+    enabled: raw.enabled === true,
+    provider: raw.provider === 'remote' ? 'remote' : 'local',
+    model: optionalString(raw.model),
+    baseUrl: optionalString(raw.baseUrl),
+    remoteModel: optionalString(raw.remoteModel),
+    apiKey: optionalString(raw.apiKey),
+  };
+}
+
 export function runtimeSemanticPath(config: AppConfig): string {
   return join(config.dataDir, 'semantic.json');
 }
@@ -126,30 +169,65 @@ export function loadRuntimeSemantic(config: AppConfig): void {
   const path = runtimeSemanticPath(config);
   if (!existsSync(path)) return;
   try {
-    const saved = JSON.parse(readFileSync(path, 'utf8')) as { enabled?: unknown; model?: unknown };
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
     config.semantic = {
       enabled: saved.enabled === true,
       model: typeof saved.model === 'string' && saved.model.trim() ? saved.model.trim() : DEFAULT_SEMANTIC_MODEL,
+      provider: saved.provider === 'remote' ? 'remote' : 'local',
+      baseUrl: optionalString(saved.baseUrl),
+      remoteModel: optionalString(saved.remoteModel),
+      apiKey: optionalString(saved.apiKey),
+      rerank: parseRerank(saved.rerank),
     };
   } catch {
     // ignore malformed config
   }
 }
 
-export function saveRuntimeSemantic(config: AppConfig, enabled: unknown, model?: unknown): { enabled: boolean; model: string } {
-  const next = {
-    enabled: enabled === true,
-    model: typeof model === 'string' && model.trim() ? model.trim() : (config.semantic?.model || DEFAULT_SEMANTIC_MODEL),
+/** Merge a partial patch into the persisted semantic config. Unknown keys are ignored. */
+export function saveRuntimeSemantic(config: AppConfig, patch: Record<string, unknown>): SemanticConfig {
+  const current = config.semantic ?? { enabled: false, model: DEFAULT_SEMANTIC_MODEL };
+  const next: SemanticConfig = {
+    enabled: patch.enabled === undefined ? current.enabled : patch.enabled === true,
+    model: optionalString(patch.model) ?? current.model,
+    provider: patch.provider === 'remote' ? 'remote' : (patch.provider === 'local' ? 'local' : (current.provider ?? 'local')),
+    baseUrl: patch.baseUrl === undefined ? current.baseUrl : optionalString(patch.baseUrl),
+    remoteModel: patch.remoteModel === undefined ? current.remoteModel : optionalString(patch.remoteModel),
+    apiKey: patch.apiKey === undefined ? current.apiKey : optionalString(patch.apiKey),
+    rerank: patch.rerank === undefined ? current.rerank : parseRerank(patch.rerank),
   };
   writeFileSync(runtimeSemanticPath(config), JSON.stringify(next, null, 2), 'utf8');
   config.semantic = next;
   return next;
 }
 
-export function publicSemanticConfig(config: AppConfig): { enabled: boolean; model: string; configuredInUi: boolean } {
+export function publicSemanticConfig(config: AppConfig): {
+  enabled: boolean;
+  model: string;
+  provider: SemanticProviderKind;
+  baseUrl: string;
+  remoteModel: string;
+  apiKeySet: boolean;
+  rerank: { enabled: boolean; provider: SemanticProviderKind; model: string; baseUrl: string; remoteModel: string; apiKeySet: boolean };
+  configuredInUi: boolean;
+} {
+  const semantic = config.semantic;
+  const rerank = semantic?.rerank;
   return {
-    enabled: config.semantic?.enabled === true,
-    model: config.semantic?.model || DEFAULT_SEMANTIC_MODEL,
+    enabled: semantic?.enabled === true,
+    model: semantic?.model || DEFAULT_SEMANTIC_MODEL,
+    provider: semantic?.provider === 'remote' ? 'remote' : 'local',
+    baseUrl: semantic?.baseUrl ?? '',
+    remoteModel: semantic?.remoteModel ?? '',
+    apiKeySet: Boolean(semantic?.apiKey),
+    rerank: {
+      enabled: rerank?.enabled === true,
+      provider: rerank?.provider === 'remote' ? 'remote' : 'local',
+      model: rerank?.model ?? '',
+      baseUrl: rerank?.baseUrl ?? '',
+      remoteModel: rerank?.remoteModel ?? '',
+      apiKeySet: Boolean(rerank?.apiKey),
+    },
     configuredInUi: existsSync(runtimeSemanticPath(config)),
   };
 }
@@ -298,6 +376,17 @@ export function loadConfig(): AppConfig {
       enabled: (process.env.EVIDENCE_WRITER_SEMANTIC ?? '').toLowerCase() === '1'
         || (process.env.EVIDENCE_WRITER_SEMANTIC ?? '').toLowerCase() === 'true',
       model: process.env.EMBED_MODEL?.trim() || DEFAULT_SEMANTIC_MODEL,
+      provider: process.env.EMBED_PROVIDER === 'remote' ? 'remote' : 'local',
+      baseUrl: process.env.EMBED_BASE_URL?.trim() || undefined,
+      remoteModel: process.env.EMBED_REMOTE_MODEL?.trim() || undefined,
+      rerank: {
+        enabled: (process.env.RERANK_ENABLED ?? '').toLowerCase() === '1'
+          || (process.env.RERANK_ENABLED ?? '').toLowerCase() === 'true',
+        provider: process.env.RERANK_PROVIDER === 'remote' ? 'remote' : 'local',
+        model: process.env.RERANK_MODEL?.trim() || undefined,
+        baseUrl: process.env.RERANK_BASE_URL?.trim() || undefined,
+        remoteModel: process.env.RERANK_REMOTE_MODEL?.trim() || undefined,
+      },
     },
   };
   loadRuntimeModel(config);

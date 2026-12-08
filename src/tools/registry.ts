@@ -15,6 +15,8 @@ import { defaultWebSearchConfig, searchWeb, type WebSearchConfig } from '../web-
 import { DEFAULT_TIER_ORDER, type EvidenceTier as OrderedTier } from '../retrieval.js';
 import { rewriteQueries, isComplexQuery } from '../query-rewrite.js';
 import { semanticSearch } from '../embedding.js';
+import { reciprocalRankFusion, type RankedList } from '../fusion.js';
+import { rerankCandidates } from '../rerank.js';
 
 /** Tests and older callers may construct AppConfig without the optional web tier. */
 function webConfig(ctx: ToolContext): WebSearchConfig {
@@ -132,7 +134,7 @@ const importTextSchema = z.object({
   title: z.string().min(1),
   text: z.string().min(1),
   sourcePath: z.string().min(1).describe('Original file path for citation'),
-  chunkSize: z.number().int().min(200).max(8000).default(700),
+  chunkSize: z.number().int().min(200).max(8000).default(500),
 });
 
 const importPdfSchema = z.object({
@@ -379,7 +381,7 @@ interface TextChunk {
   heading?: string;
 }
 
-function chunkText(text: string, size: number): TextChunk[] {
+function chunkText(text: string, size: number, overlap: number = DEFAULT_CHUNK_OVERLAP): TextChunk[] {
   const blocks: Array<{ offset: number; text: string }> = [];
   const paragraphPattern = /[^\n]+(?:\n(?!\s*\n)[^\n]+)*/g;
   let match: RegExpExecArray | null;
@@ -453,7 +455,38 @@ function chunkText(text: string, size: number): TextChunk[] {
     if (heading) currentHeading = heading;
   }
   flush();
-  return chunks;
+  return applyOverlap(text, chunks, overlap);
+}
+
+/**
+ * Characters each chunk borrows from the one before it. A sentence that straddles
+ * a chunk boundary is otherwise only half-present in each neighbour, so neither
+ * chunk can match a claim about it. Offsets stay valid because we re-slice the
+ * ORIGINAL source text.
+ */
+const DEFAULT_CHUNK_OVERLAP = 80;
+
+function applyOverlap(source: string, chunks: TextChunk[], overlap: number): TextChunk[] {
+  if (overlap <= 0 || chunks.length < 2) return chunks;
+  return chunks.map((chunk, index) => {
+    if (index === 0) return chunk;
+    const previous = chunks[index - 1];
+    const end = chunk.offset + chunk.rawLength;
+    const floor = previous.offset + 1;
+    const wanted = Math.max(floor, chunk.offset - overlap);
+    if (wanted >= chunk.offset) return chunk;
+    // Snap forward to the FIRST sentence/line boundary in the window: snapping to
+    // the last one would land back on the chunk's own start and overlap nothing.
+    const window = source.slice(wanted, chunk.offset);
+    const boundaries = [window.indexOf('。'), window.indexOf('\n'), window.indexOf('. ')]
+      .filter((at) => at >= 0);
+    const cut = boundaries.length > 0 ? Math.min(...boundaries) : -1;
+    const start = cut >= 0 ? wanted + cut + 1 : wanted;
+    if (start >= chunk.offset) return chunk;
+    const cleaned = cleanChunkText(source.slice(start, end));
+    if (!cleaned) return chunk;
+    return { ...chunk, offset: start, rawLength: end - start, text: cleaned };
+  });
 }
 
 function findSentenceCut(text: string, size: number): number {
@@ -646,6 +679,8 @@ interface RetrievalTrace {
   rewritten?: string[];
   /** Semantic-vector recall actually contributed passage ids. */
   semanticHits?: number;
+  /** A cross-encoder reordered the fused candidate pool. */
+  reranked?: boolean;
 }
 
 /**
@@ -712,169 +747,227 @@ async function collectEvidence(
   ctx: ToolContext,
   trace?: RetrievalTrace,
 ): Promise<EvidencePointer[]> {
-  let ids = input.passageIds ?? [];
-  if (ids.length === 0) {
-    const query = input.query?.trim();
-    if (!query) return [];
-    const tiers = defaultTiers(input);
-    if (input.includeWeb === true && !tiers.includes('web')) tiers.push('web');
-    const needed = Math.max(1, Math.min(input.limit, 6));
-    const enough = Math.min(needed, 3);
-    // A long claim (up to 30k chars) is one giant FTS token with no whitespace and can
-    // never match. Retrieve with extracted keywords first instead of probing the whole text.
-    const longQuery = query.length > 2000;
-    const leadingKeywords = longQuery ? queryKeywords(query) : [];
-    if (longQuery && trace && leadingKeywords.length > 0) trace.usedKeywords = leadingKeywords;
-    const fts = escapeFtsQuery(longQuery && leadingKeywords.length > 0
-      ? leadingKeywords.join(' ')
-      : query);
-    const explicit = input.libraryIds?.filter((id) => Boolean(ctx.store.getLibrary(id)));
+  const explicitPassages = input.passageIds ?? [];
+  if (explicitPassages.length > 0) return ctx.store.getEvidencePointers(explicitPassages).slice(0, POINTER_LIMIT);
 
-    const localIdsFor = (scope: 'project' | 'general'): number[] => {
-      if (explicit) return explicit.filter((id) => ctx.store.getLibrary(id)?.scope === scope);
-      if (!tiers.includes(scope)) return [];
-      if (scope === 'project') {
-        const library = input.draftId
-          ? ctx.store.listLibraries('project').find((item) => item.draft_id === input.draftId)
-          : undefined;
-        return library ? [library.id] : [];
-      }
-      return ctx.store.listLibraries('general').map((library) => library.id);
-    };
+  const query = input.query?.trim();
+  if (!query) return [];
+  const tiers = defaultTiers(input);
+  if (input.includeWeb === true && !tiers.includes('web')) tiers.push('web');
+  // Per-channel recall width. Wide recall + RRF fusion + cross-encoder rerank is
+  // what makes the semantic channel usable; a narrow single list cannot.
+  const pool = Math.min(30, Math.max(12, (input.limit ?? 6) * 3));
+  // Still gates whether LOWER tiers (MCP / web) are consulted at all. Local
+  // enhancement channels below are never gated by it.
+  const enough = Math.min(Math.max(1, Math.min(input.limit, 6)), 3);
+  // A long claim (up to 30k chars) is one giant FTS token with no whitespace and can
+  // never match. Retrieve with extracted keywords first instead of probing the whole text.
+  const longQuery = query.length > 2000;
+  const leadingKeywords = longQuery ? queryKeywords(query) : [];
+  if (longQuery && trace && leadingKeywords.length > 0) trace.usedKeywords = leadingKeywords;
+  const fts = escapeFtsQuery(longQuery && leadingKeywords.length > 0
+    ? leadingKeywords.join(' ')
+    : query);
+  const explicit = input.libraryIds?.filter((id) => Boolean(ctx.store.getLibrary(id)));
 
-    // Tier ladder in the user-configured order (Settings > 核查顺序). A tier is
-    // consulted only while the tiers above it did not produce enough passages;
-    // once `enough` is reached, lower tiers are skipped. Default order is the
-    // historical project > general > mcp > web, so behaviour is unchanged unless
-    // the user customizes it. SAG is an independent local dimension, not in the ladder.
-    const order: OrderedTier[] = ctx.config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER;
-    const localTiersInOrder = order.filter((tier) => tier === 'project' || tier === 'general');
-    const lastLocalTier = localTiersInOrder[localTiersInOrder.length - 1];
-
-    for (const tier of order) {
-      // Enough evidence already found: stop consulting lower-priority tiers.
-      if (ids.length >= enough) break;
-
-      if (tier === 'project' || tier === 'general') {
-        if (!tiers.includes(tier)) continue;
-        const scopedIds = localIdsFor(tier);
-        if (scopedIds.length > 0) {
-          ids.push(...ctx.store.searchPassages(fts, needed, { libraryIds: scopedIds }).map((row) => row.id));
-        }
-
-        // Local retries run once, right after the LAST local tier in the configured
-        // order. A full sentence is one FTS token under unicode61, so retry with
-        // extracted keywords when nothing matched; then bounded multi-hop bridging.
-        if (tier === lastLocalTier) {
-          if (ids.length === 0 && query.length >= 8) {
-            const keywords = queryKeywords(query);
-            if (keywords.length > 0) {
-              if (trace) trace.usedKeywords = keywords;
-              const keywordFts = escapeFtsQuery(keywords.join(' '));
-              for (const scope of localTiersInOrder) {
-                const retryIds = localIdsFor(scope);
-                if (retryIds.length === 0) continue;
-                ids.push(...ctx.store.searchPassages(keywordFts, needed, { libraryIds: retryIds }).map((row) => row.id));
-              }
-            }
-          }
-          // Multi-clause long claims: retrieve each sub-proposition separately, then
-          // merge. Without this, one OR query is ranked by the loudest names and the
-          // evidence for secondary clauses never enters the top-N — the exact shape
-          // of "long sentences cannot be found" the user reported.
-          const clauseFts = clauseScopedFts(query);
-          if (clauseFts.length > 0) {
-            for (const scope of localTiersInOrder) {
-              const scopedIds = localIdsFor(scope);
-              if (scopedIds.length === 0) continue;
-              for (const ftsQuery of clauseFts) {
-                for (const row of ctx.store.searchPassages(ftsQuery, needed, { libraryIds: scopedIds })) {
-                  if (!ids.includes(row.id)) ids.push(row.id);
-                }
-              }
-            }
-          }
-          // LLM query rewriting: for complex claims, ask the model for several
-          // paraphrased retrieval angles, then FTS each and merge. These are
-          // SEARCH QUERIES only — never evidence, never a citation. rewriteQueries
-          // silently returns [] on any failure, so the literal path is authoritative.
-          if (input.enhanceRetrieval === true && isComplexQuery(query) && !input.passageIds?.length && checkModelConfig(ctx.config).available) {
-            const rewritten = await rewriteQueries(query, ctx.store, ctx.config);
-            if (rewritten.queries.length > 0) {
-              if (trace) trace.rewritten = rewritten.queries;
-              for (const angle of rewritten.queries) {
-                const angleFts = escapeFtsQuery(angle);
-                for (const scope of localTiersInOrder) {
-                  const scopedIds = localIdsFor(scope);
-                  if (scopedIds.length === 0) continue;
-                  for (const row of ctx.store.searchPassages(angleFts, needed, { libraryIds: scopedIds })) {
-                    if (!ids.includes(row.id)) ids.push(row.id);
-                  }
-                }
-              }
-            }
-          }
-
-          // Local semantic-vector recall (opt-in in Settings). Ranks passages by
-          // embedding cosine similarity so a paraphrased claim still finds its
-          // source. Fully failure-isolated: no ids on error, main path unaffected.
-          if (input.enhanceRetrieval === true && ctx.config.semantic?.enabled === true && !input.passageIds?.length) {
-            try {
-              const scopes = localTiersInOrder
-                .flatMap((scope) => localIdsFor(scope));
-              const sem = await semanticSearch(query, ctx.store, ctx.config, {
-                libraryIds: scopes.length ? scopes : undefined,
-                limit: needed,
-              });
-              for (const id of sem.ids) if (!ids.includes(id)) ids.push(id);
-              if (trace) trace.semanticHits = sem.ids.length;
-            } catch {
-              // Semantic tier is an enhancement; never break verification.
-            }
-          }
-
-          if (trace && ids.length > 0 && ids.length < enough && !input.passageIds?.length) {
-            const localIds = ids.filter((id) => id < EXTERNAL_ID_BASE && id < SAG_ID_BASE);
-            if (localIds.length > 0) {
-              const expanded = multihopLocalRecall(localIds, query, ctx, trace, localIdsFor, needed);
-              for (const id of expanded) if (!ids.includes(id)) ids.push(id);
-            }
-          }
-        }
-      } else if (tier === 'mcp') {
-        if (tiers.includes('mcp')) ids.push(...await collectLiveMcp(query, needed, ctx));
-      } else if (tier === 'web') {
-        // Web stays opt-in no matter where it sits in the ladder.
-        if (tiers.includes('web') && input.includeWeb !== false && webConfig(ctx).enabled) {
-          // Full Chinese sentences retrieve poorly from web engines: they carry
-          // no word boundaries and get tokenized into common single characters.
-          // Search with identifying proper nouns/keywords for complex claims, and
-          // record them in the trace so the UI can show what was actually queried.
-          const complex = query.length > 40 || splitClaimClauses(query).length > 1;
-          const keywords = complex ? queryKeywords(query) : [];
-          const webQuery = keywords.length > 0 ? keywords.join(' ') : query;
-          if (trace && keywords.length > 0) trace.usedKeywords = keywords;
-          ids.push(...await collectLiveWeb(webQuery, needed, ctx));
-        }
-      }
+  const localIdsFor = (scope: 'project' | 'general'): number[] => {
+    if (explicit) return explicit.filter((id) => ctx.store.getLibrary(id)?.scope === scope);
+    if (!tiers.includes(scope)) return [];
+    if (scope === 'project') {
+      const library = input.draftId
+        ? ctx.store.listLibraries('project').find((item) => item.draft_id === input.draftId)
+        : undefined;
+      return library ? [library.id] : [];
     }
+    return ctx.store.listLibraries('general').map((library) => library.id);
+  };
 
-    // Legacy standalone SAG CLI tier. Disabled by default now that SAG Wiki is
-    // reached through its MCP source (config.sag.mcpOnly). Kept for rollback.
-    if (!ctx.config.sag.mcpOnly && tiers.includes('sag') && input.includeSag !== false) {
-      const sag = await sagSearch(ctx.config, query, Math.min(input.limit, 8));
-      for (const hit of sag.hits) {
-        const snippet = hit.content.trim()
-          ? ctx.store.addSagSnippet({
-              path: hit.path, heading: hit.heading, startLine: hit.startLine,
-              endLine: hit.endLine, content: hit.content,
-            })
-          : undefined;
-        if (snippet) ids.push(SAG_ID_BASE + snippet.id);
+  // Tier ladder in the user-configured order (Settings > 核查顺序). A tier is
+  // consulted only while the tiers above it did not produce enough passages;
+  // once `enough` is reached, lower tiers are skipped. Default order is the
+  // historical project > general > mcp > web, so behaviour is unchanged unless
+  // the user customizes it. SAG is an independent local dimension, not in the ladder.
+  const order: OrderedTier[] = ctx.config.retrieval?.tierOrder ?? DEFAULT_TIER_ORDER;
+  const localTiersInOrder = order.filter((tier) => tier === 'project' || tier === 'general');
+
+  /** Ranked local recall channels; fused with RRF after all of them have run. */
+  const localLists: RankedList[] = [];
+  /** Live external ids (MCP / web) and legacy SAG, kept in tier order. */
+  const externalIds: number[] = [];
+  let found = 0;
+
+  for (const tier of order) {
+    // Enough evidence already found: stop consulting lower-priority tiers.
+    if (found >= enough) break;
+
+    if (tier === 'project' || tier === 'general') {
+      if (!tiers.includes(tier)) continue;
+      const scopedIds = localIdsFor(tier);
+      if (scopedIds.length > 0) {
+        const rows = ctx.store.searchPassages(fts, pool, { libraryIds: scopedIds });
+        if (rows.length > 0) localLists.push({ ids: rows.map((row) => row.id), weight: 1 });
+        found += rows.length;
+      }
+    } else if (tier === 'mcp') {
+      if (tiers.includes('mcp')) {
+        const live = await collectLiveMcp(query, neededForExternal(input), ctx);
+        externalIds.push(...live);
+        found += live.length;
+      }
+    } else if (tier === 'web') {
+      // Web stays opt-in no matter where it sits in the ladder.
+      if (tiers.includes('web') && input.includeWeb !== false && webConfig(ctx).enabled) {
+        // Full Chinese sentences retrieve poorly from web engines: they carry
+        // no word boundaries and get tokenized into common single characters.
+        // Search with identifying proper nouns/keywords for complex claims, and
+        // record them in the trace so the UI can show what was actually queried.
+        const complex = query.length > 40 || splitClaimClauses(query).length > 1;
+        const keywords = complex ? queryKeywords(query) : [];
+        const webQuery = keywords.length > 0 ? keywords.join(' ') : query;
+        if (trace && keywords.length > 0) trace.usedKeywords = keywords;
+        const live = await collectLiveWeb(webQuery, neededForExternal(input), ctx);
+        externalIds.push(...live);
+        found += live.length;
       }
     }
   }
-  return ctx.store.getEvidencePointers(ids).slice(0, 12);
+
+  // Local enhancement channels. They used to live inside the tier loop and were
+  // skipped whenever the first lexical pass already returned `enough` hits — which
+  // is exactly why semantic recall looked broken on any library that answers
+  // keyword queries. They now always run when a local tier is in scope.
+  const localActive = localTiersInOrder.some((scope) => localIdsFor(scope).length > 0);
+  if (localActive) {
+    const pushList = (ids: number[], weight: number) => {
+      const unique = [...new Set(ids)];
+      if (unique.length > 0) localLists.push({ ids: unique, weight });
+    };
+
+    // A full sentence is one FTS token under unicode61, so retry with extracted
+    // keywords when the literal probe matched nothing.
+    if (found === 0 && query.length >= 8) {
+      const keywords = queryKeywords(query);
+      if (keywords.length > 0) {
+        if (trace) trace.usedKeywords = keywords;
+        const keywordFts = escapeFtsQuery(keywords.join(' '));
+        for (const scope of localTiersInOrder) {
+          const retryIds = localIdsFor(scope);
+          if (retryIds.length === 0) continue;
+          pushList(ctx.store.searchPassages(keywordFts, pool, { libraryIds: retryIds }).map((row) => row.id), 0.8);
+        }
+      }
+    }
+
+    // Multi-clause long claims: retrieve each sub-proposition separately. Without
+    // this, one OR query is ranked by the loudest names and the evidence for
+    // secondary clauses never enters the pool — the "long sentences cannot be
+    // found" shape the user reported.
+    const clauseFts = clauseScopedFts(query);
+    if (clauseFts.length > 0) {
+      const clauseIds: number[] = [];
+      for (const scope of localTiersInOrder) {
+        const scopedIds = localIdsFor(scope);
+        if (scopedIds.length === 0) continue;
+        for (const ftsQuery of clauseFts) {
+          for (const row of ctx.store.searchPassages(ftsQuery, pool, { libraryIds: scopedIds })) {
+            if (!clauseIds.includes(row.id)) clauseIds.push(row.id);
+          }
+        }
+      }
+      pushList(clauseIds, 0.9);
+    }
+
+    // LLM query rewriting: for complex claims, ask the model for several
+    // paraphrased retrieval angles, then FTS each. These are SEARCH QUERIES only —
+    // never evidence, never a citation. rewriteQueries silently returns [] on any
+    // failure, so the literal path stays authoritative.
+    if (input.enhanceRetrieval === true && isComplexQuery(query) && checkModelConfig(ctx.config).available) {
+      const rewritten = await rewriteQueries(query, ctx.store, ctx.config);
+      if (rewritten.queries.length > 0) {
+        if (trace) trace.rewritten = rewritten.queries;
+        const angleIds: number[] = [];
+        for (const angle of rewritten.queries) {
+          const angleFts = escapeFtsQuery(angle);
+          for (const scope of localTiersInOrder) {
+            const scopedIds = localIdsFor(scope);
+            if (scopedIds.length === 0) continue;
+            for (const row of ctx.store.searchPassages(angleFts, pool, { libraryIds: scopedIds })) {
+              if (!angleIds.includes(row.id)) angleIds.push(row.id);
+            }
+          }
+        }
+        pushList(angleIds, 0.8);
+      }
+    }
+
+    // Semantic-vector recall (opt-in in Settings). Ranks passages by embedding
+    // cosine similarity so a paraphrased claim still finds its source. Fully
+    // failure-isolated: no ids on error, main path unaffected.
+    if (input.enhanceRetrieval === true && ctx.config.semantic?.enabled === true) {
+      try {
+        const scopes = localTiersInOrder.flatMap((scope) => localIdsFor(scope));
+        const sem = await semanticSearch(query, ctx.store, ctx.config, {
+          libraryIds: scopes.length ? scopes : undefined,
+          limit: pool,
+        });
+        pushList(sem.ids, 1.2);
+        if (trace) trace.semanticHits = sem.ids.length;
+      } catch {
+        // Semantic tier is an enhancement; never break verification.
+      }
+    }
+
+    // Multi-hop bridging only widens a thin pool; skip it once recall is healthy.
+    const seedIds = localLists.flatMap((list) => list.ids);
+    if (trace && seedIds.length > 0 && seedIds.length < enough) {
+      const expanded = multihopLocalRecall([...new Set(seedIds)], query, ctx, trace, localIdsFor, pool);
+      pushList(expanded, 0.6);
+    }
+  }
+
+  // Fuse every channel by rank, not by insertion order, so a semantic hit that
+  // ranks 2nd in its own channel is not buried behind keyword hits.
+  let localIds = reciprocalRankFusion(localLists).slice(0, pool);
+
+  // Cross-encoder rerank over the fused pool: the biggest precision lever, and it
+  // only reorders what retrieval already found. The rerank window is capped so a
+  // CPU cross-encoder cannot dominate verification latency.
+  if (localIds.length > 1 && ctx.config.semantic?.rerank?.enabled === true) {
+    const head = localIds.slice(0, RERANK_WINDOW);
+    const candidates = ctx.store.getEvidencePointers(head)
+      .map((pointer) => ({ id: pointer.passageId, text: pointer.text }));
+    const outcome = await rerankCandidates(query, candidates, ctx.config, POINTER_LIMIT);
+    if (outcome.applied) {
+      localIds = [...outcome.ids, ...localIds.slice(RERANK_WINDOW)];
+      if (trace) trace.reranked = true;
+    }
+  }
+
+  // Legacy standalone SAG CLI tier. Disabled by default now that SAG Wiki is
+  // reached through its MCP source (config.sag.mcpOnly). Kept for rollback.
+  if (!ctx.config.sag.mcpOnly && tiers.includes('sag') && input.includeSag !== false) {
+    const sag = await sagSearch(ctx.config, query, Math.min(input.limit, 8));
+    for (const hit of sag.hits) {
+      const snippet = hit.content.trim()
+        ? ctx.store.addSagSnippet({
+            path: hit.path, heading: hit.heading, startLine: hit.startLine,
+            endLine: hit.endLine, content: hit.content,
+          })
+        : undefined;
+      if (snippet) externalIds.push(SAG_ID_BASE + snippet.id);
+    }
+  }
+
+  return ctx.store.getEvidencePointers([...localIds, ...externalIds]).slice(0, POINTER_LIMIT);
+}
+
+/** How many fused candidates a cross-encoder may reorder, and how many pointers the model sees. */
+const RERANK_WINDOW = 16;
+const POINTER_LIMIT = 12;
+
+/** External (MCP / web) channels keep their original narrow width: they cost money and latency. */
+function neededForExternal(input: EvidenceScopeInput): number {
+  return Math.max(1, Math.min(input.limit, 6));
 }
 
 /**
@@ -882,7 +975,7 @@ async function collectEvidence(
  * change. It invalidates stored results so an algorithm upgrade is actually visible
  * instead of being masked by a cached verdict from the old code.
  */
-const VERIFICATION_ALGO_VERSION = '2026-12-07-clause-anchor-v2';
+const VERIFICATION_ALGO_VERSION = '2026-12-08-rrf-rerank-v3';
 
 function verificationCacheKey(
   tool: 'verify_claim' | 'verify_document',

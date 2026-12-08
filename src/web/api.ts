@@ -11,6 +11,7 @@ import {
   publicSemanticConfig, saveRuntimeSemantic,
 } from '../config.js';
 import { embeddingStatus, EMBEDDING_DIM } from '../embedding.js';
+import { rerankStatus } from '../rerank.js';
 import { findTool } from '../tools/registry.js';
 import { checkModelConfig, probeModels } from '../model.js';
 import { checkSagAvailable } from '../sag.js';
@@ -220,7 +221,12 @@ export function createWebApp(
       pdf: checkPdfExtractor(config),
       web: publicWebConfig(config),
       retrieval: publicRetrievalConfig(config),
-      semantic: { ...publicSemanticConfig(config), ...embeddingStatus(config), dim: EMBEDDING_DIM },
+      semantic: {
+        ...publicSemanticConfig(config),
+        ...embeddingStatus(config),
+        dim: store.embeddingDim(embeddingStatus(config).key) ?? EMBEDDING_DIM,
+        rerankStatus: rerankStatus(config),
+      },
       exportLayout: publicExportLayout(config),
     });
   }));
@@ -826,48 +832,68 @@ export function createWebApp(
   app.get('/api/semantic', wrap(async (_req, res) => {
     const pub = publicSemanticConfig(config);
     const status = embeddingStatus(config);
-    const stats = store.embeddingStats(pub.model);
-    res.json({ ok: true, ...pub, ...status, dim: EMBEDDING_DIM, stats });
+    const rerank = rerankStatus(config);
+    const stats = store.embeddingStats(status.key);
+    res.json({
+      ok: true,
+      ...pub,
+      ...status,
+      ...stats,
+      stats,
+      dim: store.embeddingDim(status.key) ?? EMBEDDING_DIM,
+      rerankStatus: rerank,
+    });
   }));
 
   app.put('/api/semantic', wrap(async (req, res) => {
-    const next = saveRuntimeSemantic(config, req.body?.enabled, req.body?.model);
+    const patch = (req.body ?? {}) as Record<string, unknown>;
+    const next = saveRuntimeSemantic(config, patch);
+    const status = embeddingStatus(config);
     res.json({
       ok: true,
       ...next,
-      message: next.enabled
-        ? '语义检索已启用；首次使用会下载约 24MB 量化中文模型（经 hf-mirror），请稍候'
-        : '语义检索已关闭，核查仍使用字面检索',
+      key: status.key,
+      message: !next.enabled
+        ? '语义检索已关闭，核查仍使用字面检索'
+        : status.provider === 'remote'
+          ? `语义检索已启用，向量由本机服务 ${status.baseUrl}（${status.remoteModel || 'bge-m3'}）计算；索引需重新构建`
+          : '语义检索已启用；首次使用会下载量化中文模型（经 hf-mirror），请稍候',
     });
   }));
 
   // Build/backfill the vector index on demand so the first verification is fast.
-  app.post('/api/semantic/index', wrap(async (req, res) => {
+  app.post('/api/semantic/index', wrap(async (_req, res) => {
     if (config.semantic?.enabled !== true) {
       res.status(400).json({ ok: false, error: '请先启用语义检索' });
       return;
     }
-    const model = config.semantic?.model || publicSemanticConfig(config).model;
+    const { embeddingModelKey, passageEmbedText, embedTexts } = await import('../embedding.js');
+    const key = embeddingModelKey(config);
     try {
-      const { embedBatch } = await import('../embedding.js');
       const rows = store.db.prepare(`
-        SELECT p.id, p.text FROM passages p
+        SELECT p.id, d.title, p.heading, p.text FROM passages p
+        JOIN documents d ON d.id = p.document_id
         WHERE p.preview_only = 0 AND length(trim(p.text)) >= 8
-      `).all() as Array<{ id: number; text: string }>;
-      const missing = rows.filter((row) => !store.readEmbedding(row.id, model));
+      `).all() as Array<{ id: number; title: string; heading: string; text: string }>;
+      const indexed = new Set(store.indexedEmbeddingIds(key));
+      const missing = rows.filter((row) => !indexed.has(row.id));
       const BATCH = 32;
       let done = 0;
       for (let i = 0; i < missing.length; i += BATCH) {
         const chunk = missing.slice(i, i + BATCH);
-        const vectors = await embedBatch(chunk.map((row) => row.text), config);
+        const vectors = await embedTexts(
+          chunk.map((row) => passageEmbedText(row.title, row.heading, row.text)),
+          config,
+          'passage',
+        );
         for (let j = 0; j < chunk.length; j += 1) {
-          if (vectors[j]) { store.writeEmbedding(chunk[j].id, model, vectors[j]!); done += 1; }
+          if (vectors[j]) { store.writeEmbedding(chunk[j].id, key, vectors[j]!); done += 1; }
         }
       }
-      const stats = store.embeddingStats(model);
-      res.json({ ok: true, built: done, ...stats, message: `向量索引已更新，新增 ${done} 条` });
+      const stats = store.embeddingStats(key);
+      res.json({ ok: true, built: done, key, ...stats, message: `向量索引已更新，新增 ${done} 条` });
     } catch (error) {
-      res.status(500).json({ ok: false, error: `索引构建失败：${String(error)}（请检查网络能否访问 hf-mirror.com）` });
+      res.status(500).json({ ok: false, error: `索引构建失败：${String(error)}（本地模型需能访问 hf-mirror.com；远端服务需已启动）` });
     }
   }));
 

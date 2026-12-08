@@ -838,6 +838,8 @@ export class Store {
     if (terms.length === 0) return rows;
     const likeClauses = terms.map(() => '(p.text LIKE ? OR p.heading LIKE ?)').join(' OR ');
     const likeParams = terms.flatMap((term) => [`%${term}%`, `%${term}%`]);
+    // Parenthesise the OR group: `a OR b AND filter` parses as `a OR (b AND filter)`,
+    // which silently drops the library scope for every clause but the last one.
     const likeRows = this.db.prepare(`
       SELECT p.*, d.path AS document_path, d.file_hash, d.title,
              d.library_id, l.name AS library_name, l.scope AS library_scope, l.derived AS library_derived,
@@ -845,7 +847,7 @@ export class Store {
       FROM passages p
       JOIN documents d ON d.id = p.document_id
       JOIN libraries l ON l.id = d.library_id
-      WHERE ${likeClauses}${filterSql}
+      WHERE (${likeClauses})${filterSql}
       ORDER BY p.id
       LIMIT ?
     `).all(...likeParams, ...filterParams, limit) as SearchRow[];
@@ -869,6 +871,31 @@ export class Store {
     const out = new Array<number>(Math.floor(buf.length / 4));
     for (let i = 0; i < out.length; i += 1) out[i] = buf.readFloatLE(i * 4);
     return out;
+  }
+
+  /** Read many embeddings in one query. Avoids the per-row N+1 scan during ranking. */
+  readEmbeddings(passageIds: number[], model: string): Map<number, number[]> {
+    const out = new Map<number, number[]>();
+    const ids = [...new Set(passageIds)].filter((id) => Number.isInteger(id) && id > 0);
+    if (ids.length === 0) return out;
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = this.db.prepare(
+      `SELECT passage_id, vector FROM passage_embeddings WHERE model = ? AND passage_id IN (${placeholders})`,
+    ).all(model, ...ids) as Array<{ passage_id: number; vector: Buffer }>;
+    for (const row of rows) {
+      const buf = row.vector;
+      const vector = new Array<number>(Math.floor(buf.length / 4));
+      for (let i = 0; i < vector.length; i += 1) vector[i] = buf.readFloatLE(i * 4);
+      out.set(row.passage_id, vector);
+    }
+    return out;
+  }
+
+  /** Vector width actually stored for a model, if anything is indexed yet. */
+  embeddingDim(model: string): number | undefined {
+    const row = this.db.prepare('SELECT dim FROM passage_embeddings WHERE model = ? LIMIT 1')
+      .get(model) as { dim: number } | undefined;
+    return row?.dim;
   }
 
   /** Persist a passage embedding, replacing any prior vector for the same model. */

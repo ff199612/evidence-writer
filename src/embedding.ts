@@ -1,12 +1,18 @@
 /**
- * Local semantic embeddings — no cloud, no claim text leaves the machine.
+ * Semantic embeddings — local by default, optionally delegated to a local
+ * vector service. No cloud, no claim text leaves the machine.
  *
- * Uses transformers.js with a quantized Chinese embedding model. The model is
- * downloaded ONCE from a mirror (HuggingFace proper is unreachable from some
- * networks) and cached under the data directory, then runs entirely offline.
+ * Two providers:
+ * - local:  transformers.js with a quantized Chinese model inside this process
+ * - remote: an OpenAI-compatible embedding endpoint on this machine
+ *           (Ollama / TEI / llama.cpp), which lets a much stronger model such as
+ *           bge-m3 (1024-dim, 8192-token window) run without loading gigabytes
+ *           into Node. If the service is down we silently fall back to local.
  *
- * This module is deliberately lazy: importing it has zero cost, and the model
- * is loaded only when semantic retrieval is explicitly enabled and used.
+ * Two asymmetries matter for recall quality and are handled here:
+ * - BGE v1.5 models expect an instruction prefix on the QUERY side only.
+ * - A passage vector is meaningless without its document/section context, so we
+ *   embed "title · heading\nbody" instead of the bare chunk.
  */
 import { join } from 'node:path';
 import type { AppConfig } from './config.js';
@@ -15,12 +21,22 @@ import type { Store } from './db.js';
 export const DEFAULT_EMBED_MODEL = 'Xenova/bge-small-zh-v1.5';
 /** China mirror; users can override via HF_ENDPOINT env var. */
 export const DEFAULT_HF_ENDPOINT = 'https://hf-mirror.com';
+/** Bump when the embedded text format changes, so old vectors are re-built. */
+export const EMBED_TEXT_VERSION = 'ctx1';
+/** Legacy dimension of the default local model; real dim is read from the store. */
+export const EMBEDDING_DIM = 512;
+const REMOTE_BATCH = 32;
+const REMOTE_TIMEOUT_MS = 60_000;
 
 type FeatureExtractor = (text: string, options: { pooling: 'mean'; normalize: boolean }) => Promise<{ data: Float32Array | number[] }>;
 
 export interface EmbeddingStatus {
   enabled: boolean;
   model: string;
+  provider: 'local' | 'remote';
+  baseUrl: string;
+  remoteModel: string;
+  key: string;
   loaded: boolean;
   modelPath: string;
   endpoint: string;
@@ -32,6 +48,41 @@ let loadedModelId = '';
 
 function modelPath(config: AppConfig): string {
   return join(config.dataDir, 'models');
+}
+
+/** Which provider a config resolves to; remote needs an actual base URL. */
+export function semanticProvider(config: AppConfig): { provider: 'local' | 'remote'; name: string; baseUrl: string } {
+  const semantic = config.semantic;
+  const baseUrl = semantic?.baseUrl?.trim() ?? '';
+  if (semantic?.provider === 'remote' && baseUrl) {
+    return { provider: 'remote', name: semantic.remoteModel?.trim() || 'bge-m3', baseUrl };
+  }
+  return { provider: 'local', name: semantic?.model?.trim() || DEFAULT_EMBED_MODEL, baseUrl: '' };
+}
+
+/**
+ * Storage key for vectors. It encodes provider + model + text format, so
+ * switching model or changing the embedded text forces a clean re-index
+ * instead of silently comparing incompatible vectors.
+ */
+export function embeddingModelKey(config: AppConfig): string {
+  const { provider, name } = semanticProvider(config);
+  return `${provider}:${name}#${EMBED_TEXT_VERSION}`;
+}
+
+/** BGE v1.5 retrieval models want an instruction on the query side; m3 does not. */
+export function queryPrefixFor(model: string): string {
+  const name = model.toLowerCase();
+  if (name.includes('m3')) return '';
+  if (name.includes('bge')) return '为这个句子生成表示以用于检索相关文章：';
+  return '';
+}
+
+/** Passage text as it should be embedded: document/section context first. */
+export function passageEmbedText(title: string, heading: string, text: string): string {
+  const head = [title?.trim(), heading?.trim()].filter(Boolean).join(' · ');
+  const body = text.trim();
+  return head ? `${head}\n${body}` : body;
 }
 
 /** Cosine similarity for two normalized vectors. Clamps to [-1, 1]. */
@@ -48,6 +99,14 @@ export function cosineSimilarity(a: ArrayLike<number>, b: ArrayLike<number>): nu
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   if (denom === 0) return 0;
   return Math.max(-1, Math.min(1, dot / denom));
+}
+
+function normalize(vector: number[]): number[] {
+  let norm = 0;
+  for (const value of vector) norm += value * value;
+  const scale = Math.sqrt(norm);
+  if (scale === 0) return vector;
+  return vector.map((value) => value / scale);
 }
 
 /** Resolve the feature-extraction pipeline, loading the model at most once. */
@@ -82,21 +141,13 @@ async function getExtractor(config: AppConfig): Promise<FeatureExtractor> {
   }
 }
 
-/** Embed a single text into a normalized vector. */
-export async function embedText(text: string, config: AppConfig): Promise<number[]> {
-  const extractor = await getExtractor(config);
-  const out = await extractor(text, { pooling: 'mean', normalize: true });
-  return Array.from(out.data);
-}
-
-/** Embed a batch sequentially; isolates per-item failures so one bad chunk does not abort all. */
-export async function embedBatch(texts: string[], config: AppConfig): Promise<Array<number[] | undefined>> {
+async function embedLocal(texts: string[], config: AppConfig): Promise<Array<number[] | undefined>> {
   const extractor = await getExtractor(config);
   const results: Array<number[] | undefined> = [];
   for (const text of texts) {
     try {
       const out = await extractor(text, { pooling: 'mean', normalize: true });
-      results.push(Array.from(out.data));
+      results.push(normalize(Array.from(out.data)));
     } catch {
       results.push(undefined);
     }
@@ -104,23 +155,102 @@ export async function embedBatch(texts: string[], config: AppConfig): Promise<Ar
   return results;
 }
 
+/** OpenAI-compatible `/v1/embeddings`, with Ollama's native `/api/embed` as fallback. */
+async function embedRemote(texts: string[], config: AppConfig): Promise<number[][]> {
+  const { name, baseUrl } = semanticProvider(config);
+  const root = baseUrl.replace(/\/+$/, '');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (config.semantic?.apiKey?.trim()) headers.Authorization = `Bearer ${config.semantic.apiKey.trim()}`;
+
+  const openai = await fetch(`${root}/v1/embeddings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ model: name, input: texts }),
+    signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
+  });
+  if (openai.ok) {
+    const payload = await openai.json() as { data?: Array<{ embedding?: number[] }> };
+    const rows = payload.data ?? [];
+    const usable = rows.length === texts.length
+      && rows.every((row) => Array.isArray(row.embedding) && row.embedding.length > 0);
+    if (usable) return rows.map((row) => normalize(row.embedding!));
+  }
+
+  const native = await fetch(`${root}/api/embed`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ model: name, input: texts }),
+    signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
+  });
+  if (!native.ok) throw new Error(`embedding service HTTP ${native.status}`);
+  const payload = await native.json() as { embeddings?: number[][] };
+  const rows = payload.embeddings ?? [];
+  if (rows.length !== texts.length) throw new Error('embedding service returned a different row count');
+  return rows.map((row) => normalize(row));
+}
+
+/**
+ * Embed a batch. Remote first when configured, local otherwise; a dead service
+ * degrades to the in-process model instead of losing semantic recall.
+ */
+export async function embedTexts(
+  texts: string[],
+  config: AppConfig,
+  kind: 'query' | 'passage' = 'passage',
+): Promise<Array<number[] | undefined>> {
+  if (texts.length === 0) return [];
+  const { provider, name } = semanticProvider(config);
+  const prefix = kind === 'query' ? queryPrefixFor(name) : '';
+  const prepared = prefix ? texts.map((text) => `${prefix}${text}`) : texts;
+
+  if (provider === 'remote') {
+    try {
+      const out: Array<number[] | undefined> = [];
+      for (let i = 0; i < prepared.length; i += REMOTE_BATCH) {
+        const vectors = await embedRemote(prepared.slice(i, i + REMOTE_BATCH), config);
+        out.push(...vectors);
+      }
+      return out;
+    } catch {
+      // Service unreachable: fall through to the in-process model.
+    }
+  }
+  return embedLocal(prepared, config);
+}
+
+/** Embed a single text into a normalized vector. */
+export async function embedText(text: string, config: AppConfig): Promise<number[]> {
+  const [vector] = await embedTexts([text], config, 'query');
+  if (!vector) throw new Error('embedding failed');
+  return vector;
+}
+
+/** Embed a batch sequentially; isolates per-item failures so one bad chunk does not abort all. */
+export async function embedBatch(texts: string[], config: AppConfig): Promise<Array<number[] | undefined>> {
+  return embedTexts(texts, config, 'passage');
+}
+
 export function embeddingStatus(config: AppConfig): EmbeddingStatus {
   const enabled = config.semantic?.enabled === true;
+  const { provider, name, baseUrl } = semanticProvider(config);
   const model = config.semantic?.model?.trim() || DEFAULT_EMBED_MODEL;
   return {
     enabled,
     model,
-    loaded: Boolean(extractorPromise) && loadedModelId === model,
+    provider,
+    baseUrl,
+    remoteModel: config.semantic?.remoteModel?.trim() ?? '',
+    key: embeddingModelKey(config),
+    loaded: provider === 'local' && Boolean(extractorPromise) && loadedModelId === model,
     modelPath: modelPath(config),
     endpoint: process.env.HF_ENDPOINT?.trim() || DEFAULT_HF_ENDPOINT,
-    message: enabled
-      ? (extractorPromise ? '语义检索已启用，模型已加载' : '语义检索已启用，模型将在首次使用时加载')
-      : '语义检索未启用',
+    message: !enabled
+      ? '语义检索未启用'
+      : provider === 'remote'
+        ? `语义检索已启用，向量由本机服务 ${baseUrl}（${name}）计算；服务不可用时回退到本地 ${model}`
+        : (extractorPromise ? '语义检索已启用，模型已加载' : '语义检索已启用，模型将在首次使用时加载'),
   };
 }
-
-/** Vector dimension for the configured model (bge-small-zh is 512). */
-export const EMBEDDING_DIM = 512;
 
 export interface SemanticSearchOptions {
   /** Restrict candidate passages to these libraries. */
@@ -151,48 +281,56 @@ export async function semanticSearch(
   config: AppConfig,
   options: SemanticSearchOptions,
 ): Promise<SemanticSearchResult> {
-  const model = config.semantic?.model?.trim() || DEFAULT_EMBED_MODEL;
+  const key = embeddingModelKey(config);
   const limit = Math.max(1, options.limit);
-  const stats = store.embeddingStats(model);
 
-  // Gather candidate passage IDs from the requested libraries.
-  let candidates: Array<{ id: number; text: string; preview: number }> = [];
+  // Gather candidate passage IDs from the requested libraries, with the document
+  // and section context needed to build a meaningful embedding.
+  let candidates: Array<{ id: number; title: string; heading: string; text: string; preview: number }> = [];
+  const select = `
+    SELECT p.id, d.title, p.heading, p.text, p.preview_only AS preview
+    FROM passages p JOIN documents d ON d.id = p.document_id
+  `;
   if (options.libraryIds && options.libraryIds.length > 0) {
     const placeholders = options.libraryIds.map(() => '?').join(',');
-    candidates = store.db.prepare(`
-      SELECT p.id, p.text, p.preview_only AS preview
-      FROM passages p JOIN documents d ON d.id = p.document_id
-      WHERE d.library_id IN (${placeholders})
-    `).all(...options.libraryIds) as Array<{ id: number; text: string; preview: number }>;
+    candidates = store.db.prepare(`${select} WHERE d.library_id IN (${placeholders})`)
+      .all(...options.libraryIds) as typeof candidates;
   } else {
-    candidates = store.db.prepare('SELECT id, text, preview_only AS preview FROM passages').all() as Array<{ id: number; text: string; preview: number }>;
+    candidates = store.db.prepare(select).all() as typeof candidates;
   }
   // OCR previews are too short/unreliable to be semantic anchors.
   candidates = candidates.filter((row) => !row.preview && row.text && row.text.trim().length >= 8);
 
   // Backfill missing embeddings, in bounded batches to bound first-run time.
   if (options.backfill !== false) {
-    const missing = candidates.filter((row) => !store.readEmbedding(row.id, model));
-    const BATCH = 32;
-    for (let i = 0; i < missing.length; i += BATCH) {
-      const chunk = missing.slice(i, i + BATCH);
-      const vectors = await embedBatch(chunk.map((row) => row.text), config);
+    const indexed = new Set(store.indexedEmbeddingIds(key, options.libraryIds));
+    const missing = candidates.filter((row) => !indexed.has(row.id));
+    for (let i = 0; i < missing.length; i += REMOTE_BATCH) {
+      const chunk = missing.slice(i, i + REMOTE_BATCH);
+      const vectors = await embedTexts(
+        chunk.map((row) => passageEmbedText(row.title, row.heading, row.text)),
+        config,
+        'passage',
+      );
       for (let j = 0; j < chunk.length; j += 1) {
-        if (vectors[j]) store.writeEmbedding(chunk[j].id, model, vectors[j]!);
+        if (vectors[j]) store.writeEmbedding(chunk[j].id, key, vectors[j]!);
       }
     }
   }
 
-  const queryVector = await embedText(query, config);
+  const [queryVector] = await embedTexts([query], config, 'query');
+  if (!queryVector) return { ids: [], scores: [], indexed: 0, total: candidates.length };
+
+  const vectors = store.readEmbeddings(candidates.map((row) => row.id), key);
   const scored: Array<{ id: number; score: number }> = [];
   for (const row of candidates) {
-    const vector = store.readEmbedding(row.id, model);
-    if (!vector) continue;
+    const vector = vectors.get(row.id);
+    if (!vector || vector.length !== queryVector.length) continue;
     scored.push({ id: row.id, score: cosineSimilarity(queryVector, vector) });
   }
   scored.sort((a, b) => b.score - a.score);
   const top = scored.slice(0, limit);
-  const after = store.embeddingStats(model);
+  const after = store.embeddingStats(key);
   return {
     ids: top.map((item) => item.id),
     scores: top.map((item) => Number(item.score.toFixed(4))),
