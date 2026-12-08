@@ -137,6 +137,32 @@ describe('evidence card identity', () => {
     store.addEvidenceCard({ ...base, draft_id: draft.id, verdict: 'contradict' });
     expect(store.listEvidenceCards(draft.id)).toHaveLength(2);
   });
+
+  it('collapses legacy duplicate rows on migration without dropping either verdict', () => {
+    const draft = store.createDraft('legacy', '<p>x</p>');
+    // Migration only runs when the identity index is absent, i.e. a legacy database.
+    store.db.exec('DROP INDEX IF EXISTS idx_cards_identity');
+    const insert = store.db.prepare(`
+      INSERT INTO evidence_cards
+        (draft_id, claim, verdict, source_document_id, source_path, source_file_hash,
+         offset_start, offset_end, page, quote, confidence, source_kind)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    `);
+    // Simulate the old append-only behaviour that produced 109 rows for 79 claims.
+    for (let i = 0; i < 3; i += 1) {
+      insert.run(draft.id, base.claim, 'support', null, base.source_path, 'hash', 10, 20, 1, 'q', 0.8, 'local');
+    }
+    insert.run(draft.id, base.claim, 'contradict', null, base.source_path, 'hash', 10, 20, 1, 'q', 0.8, 'local');
+
+    store.close();
+    store = new Store(config);
+
+    const cards = store.listEvidenceCards(draft.id);
+    expect(cards).toHaveLength(2);
+    const support = cards.find((card) => card.verdict === 'support')!;
+    expect(support.recheck_count).toBe(3);
+    expect(cards.some((card) => card.verdict === 'contradict')).toBe(true);
+  });
 });
 
 describe('vector index maintenance', () => {

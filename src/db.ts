@@ -710,7 +710,9 @@ export class Store {
       this.db.exec('ALTER TABLE evidence_cards ADD COLUMN recheck_count INTEGER NOT NULL DEFAULT 1');
     }
     if (!cardIdentityColumns.some((c) => c.name === 'last_checked_at')) {
-      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT (datetime('now'))");
+      // SQLite refuses a non-constant DEFAULT in ADD COLUMN, so backfill afterwards.
+      this.db.exec("ALTER TABLE evidence_cards ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT ''");
+      this.db.exec("UPDATE evidence_cards SET last_checked_at = created_at WHERE last_checked_at = ''");
     }
     const hasIdentityIndex = this.db
       .prepare("SELECT 1 AS x FROM sqlite_master WHERE type='index' AND name='idx_cards_identity'")
@@ -734,7 +736,7 @@ export class Store {
       this.db.prepare(`
         DELETE FROM evidence_cards WHERE id NOT IN (
           SELECT MAX(id) FROM evidence_cards
-          GROUP BY ifnull(draft_id, 0), claim, source_kind, source_path, offset_start, offset_end
+          GROUP BY ifnull(draft_id, 0), claim, verdict, source_kind, source_path, offset_start, offset_end
         )
       `).run();
       this.db.exec(`
