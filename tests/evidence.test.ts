@@ -155,17 +155,35 @@ describe('evidence validation', () => {
 
     expect(result.paragraphs).toHaveLength(1);
     expect(result.dropped).toHaveLength(2);
-    expect(result.paragraphs[0].markers).toBe('[EP1.1]');
+    expect(result.paragraphs[0].markers).toBe('[1]');
   });
 
-  it('renders markers that match the evidence legend', () => {
+  it('renders sequential markers with a paper-style reference list', () => {
     const pointers = [pointer(3, 'The method indexes passages.', 2)];
     const validated = validateParagraphs([
       { text: '方法部分建立了索引。', evidence: [{ passageId: 3, quote: 'indexes passages' }] },
     ], pointers);
     const rendered = renderDraft(validated.paragraphs);
-    expect(rendered).toContain('[EP1.1]');
-    expect(rendered).toContain('/data/doc-3.pdf | p.2 · offset 100-');
-    expect(rendered).toContain('offset 100-');
+    expect(rendered).toContain('[1]');
+    expect(rendered).toContain('参考文献');
+    expect(rendered).toContain('doc-3 · p.2 · offset 100-');
+    expect(rendered).toContain('“indexes passages”');
+  });
+
+  it('numbers passages globally and reuses a number for the same source', () => {
+    const pointers = [
+      pointer(3, 'The method indexes passages.', 2),
+      pointer(8, 'Offsets allow jumping back.', 4),
+    ];
+    const validated = validateParagraphs([
+      { text: '第一段。', evidence: [{ passageId: 3, quote: 'indexes passages' }, { passageId: 8, quote: 'jumping back' }] },
+      { text: '第二段再次引用同一来源。', evidence: [{ passageId: 3, quote: 'indexes passages' }] },
+    ], pointers);
+    expect(validated.paragraphs[0].markers).toBe('[1][2]');
+    expect(validated.paragraphs[1].markers).toBe('[1]');
+    const rendered = renderDraft(validated.paragraphs);
+    // The same source appears once in the reference list even though cited twice.
+    expect(rendered.match(/^\[1\] /gm)).toHaveLength(1);
+    expect(rendered).toContain('[2] doc-8');
   });
 });

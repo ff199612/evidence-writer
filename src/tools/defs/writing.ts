@@ -4,7 +4,7 @@ import { sagSearch } from '../../sag.js';
 import type { Verdict } from '../../db.js';
 import { SAG_ID_BASE } from '../../db.js';
 import { chatJson, checkModelConfig } from '../../model.js';
-import { validateCitations, validateParagraphs, renderDraft, extractKeywords, bridgeTerms, buildCardSuggestion, type ValidatedCitation } from '../../evidence.js';
+import { validateCitations, validateParagraphs, renderDraft, numberedCitations, extractKeywords, bridgeTerms, buildCardSuggestion, type ValidatedCitation } from '../../evidence.js';
 import type { ToolDefinition } from '../context.js';
 import { askWithContextSchema, autocompleteSchema, continueWritingSchema, cowriteSchema, draftWithEvidenceSchema, listCowriteLogSchema, polishWithEvidenceSchema, suggestEvidenceSchema } from '../schema.js';
 import { escapeFtsQuery, headingForCitation } from '../chunking.js';
@@ -110,10 +110,8 @@ export const draftWithEvidenceTool: ToolDefinition = {
       );
 
       const markerMap: Record<string, number> = {};
-      for (const paragraph of validation.paragraphs) {
-        paragraph.citations.forEach((citation, j) => {
-          markerMap[`[E${paragraph.label}.${j + 1}]`] = citation.passageId;
-        });
+      for (const { marker, citation } of numberedCitations(validation.paragraphs)) {
+        markerMap[marker] = citation.pointer.passageId;
       }
 
       return {

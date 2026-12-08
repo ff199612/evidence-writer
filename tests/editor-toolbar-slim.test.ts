@@ -40,4 +40,28 @@ describe('editor toolbar keeps only non-redundant actions', () => {
     expect(editor).toContain('onContinue(contextThroughSelection()');
     expect(editor).toContain('生成带出处段落');
   });
+
+  it('does not render the Tab autocomplete button or preview', () => {
+    expect(editor).not.toContain('Tab 补全');
+    expect(editor).not.toContain('suggestion-preview');
+    expect(editor).not.toContain('AUTOCOMPLETE');
+    expect(editor).not.toContain('onAutocomplete');
+    expect(editor).not.toContain('suggestionRef');
+  });
+
+  it('has no orphaned autocomplete props, state or Tab key handler', () => {
+    expect(editor).not.toContain('onAcceptSuggestion');
+    expect(editor).not.toContain('onDismissSuggestion');
+    expect(editor).not.toContain('acceptRef');
+    expect(editor).not.toContain("event.key === 'Tab' && suggestionRef");
+  });
+
+  it('removes autocomplete handler and state from App', () => {
+    const app = readFileSync(join(root, 'web/src/App.tsx'), 'utf8');
+    expect(app).not.toContain("'/api/autocomplete'");
+    expect(app).not.toContain('const autocomplete =');
+    expect(app).not.toContain('const acceptSuggestion =');
+    expect(app).not.toContain('useState<Suggestion | null>');
+    expect(app).not.toContain('onAutocomplete={autocomplete}');
+  });
 });

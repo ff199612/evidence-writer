@@ -208,7 +208,7 @@ describe('web API', () => {
         topic: '证据写作', passageIds,
       }));
       expect(drafted.body.draftId).toBeGreaterThan(0);
-      expect(drafted.body.markerMap).toHaveProperty('[EP1.1]');
+      expect(drafted.body.markerMap).toHaveProperty('[1]');
       expect(drafted.body.cards.length).toBeGreaterThan(0);
 
       const cards = await json('/api/cards');

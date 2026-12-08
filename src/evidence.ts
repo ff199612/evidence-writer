@@ -479,6 +479,11 @@ export function validateParagraphs(raw: unknown, pointers: EvidencePointer[]): P
   const rejected: RejectedCitation[] = [];
   if (!Array.isArray(raw)) return { paragraphs, dropped, rejected: [{ passageId: null, quote: '', reason: 'paragraphs is not an array' }] };
 
+  // Paper-style sequential numbering: the same passage keeps its number across
+  // paragraphs, so the in-text marker maps one-to-one to the reference list.
+  const markerByPassage = new Map<number, string>();
+  let nextNumber = 1;
+
   raw.forEach((item, index) => {
     const paragraph = (item ?? {}) as RawParagraph;
     const text = typeof paragraph.text === 'string' ? paragraph.text.trim() : '';
@@ -493,7 +498,13 @@ export function validateParagraphs(raw: unknown, pointers: EvidencePointer[]): P
       return;
     }
     const label = `P${index + 1}`;
-    const labels = validation.accepted.map((_, j) => `[E${label}.${j + 1}]`).join('');
+    const labels = validation.accepted.map((citation) => {
+      const existing = markerByPassage.get(citation.pointer.passageId);
+      if (existing) return existing;
+      const marker = `[${nextNumber++}]`;
+      markerByPassage.set(citation.pointer.passageId, marker);
+      return marker;
+    }).join('');
     paragraphs.push({
       label,
       text,
@@ -503,6 +514,26 @@ export function validateParagraphs(raw: unknown, pointers: EvidencePointer[]): P
   });
 
   return { paragraphs, dropped, rejected };
+}
+
+/**
+ * Unique numbered citations across all paragraphs, in first-appearance order.
+ * Kept as the single source for the reference list and the UI marker map so
+ * an in-text [n] always resolves to the same entry at the end of the draft.
+ */
+export function numberedCitations(paragraphs: ValidatedParagraph[]): Array<{ marker: string; citation: ValidatedCitation }> {
+  const seen = new Set<string>();
+  const out: Array<{ marker: string; citation: ValidatedCitation }> = [];
+  for (const paragraph of paragraphs) {
+    const markers = paragraph.markers.match(/\[\d+\]/g) ?? [];
+    paragraph.citations.forEach((citation, i) => {
+      const marker = markers[i];
+      if (!marker || seen.has(marker)) return;
+      seen.add(marker);
+      out.push({ marker, citation });
+    });
+  }
+  return out;
 }
 
 export interface CardSuggestion {
@@ -589,20 +620,18 @@ export function buildCardSuggestion(input: {
 export function renderDraft(paragraphs: ValidatedParagraph[]): string {
   const body = paragraphs.map((p) => `${p.text}${p.markers}`).join('\n\n');
   if (!body) return '';
-  const legend = paragraphs.flatMap((p) =>
-    p.citations.map((c, j) => {
-      const label = `[E${p.label}.${j + 1}]`;
-      const location = c.pointer.sourceKind === 'sag'
-        ? `lines ${c.pointer.lineStart}-${c.pointer.lineEnd}`
-        : c.pointer.sourceKind === 'web'
-          ? `联网核查 · ${c.pointer.fetchedAt ?? '抓取时间未知'} · 需人工复核`
-          : c.pointer.sourceKind === 'mcp'
-            ? '外部 MCP · 仅供比对 · 需人工复核'
-            : `${c.pointer.page > 1 ? `p.${c.pointer.page} · ` : ''}offset ${c.pointer.offsetStart}-${c.pointer.offsetEnd}`;
-      return `${label} ${c.pointer.path} | ${location} | ${c.quote}`;
-    })
-  );
-  return `${body}\n\n---\nEvidence Cards\n${legend.join('\n')}`;
+  const references = numberedCitations(paragraphs).map(({ marker, citation }) => {
+    const location = citation.pointer.sourceKind === 'sag'
+      ? `lines ${citation.pointer.lineStart}-${citation.pointer.lineEnd}`
+      : citation.pointer.sourceKind === 'web'
+        ? `联网核查 · ${citation.pointer.fetchedAt ?? '抓取时间未知'} · 需人工复核`
+        : citation.pointer.sourceKind === 'mcp'
+          ? '外部 MCP · 仅供比对 · 需人工复核'
+          : `${citation.pointer.page > 1 ? `p.${citation.pointer.page} · ` : ''}offset ${citation.pointer.offsetStart}-${citation.pointer.offsetEnd}`;
+    const name = sourceDisplayName(citation.pointer.path) || citation.pointer.path;
+    return `${marker} ${name} · ${location} · “${citation.quote}”`;
+  });
+  return `${body}\n\n参考文献\n${references.join('\n')}`;
 }
 
 export interface ConflictInput {

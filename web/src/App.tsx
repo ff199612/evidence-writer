@@ -5,7 +5,7 @@ import {
   type ConflictDecision, type ConflictGroup,
   type CardAdoptionRequest, type CowriteResult, type Draft, type EditorInsertion, type EditorRange, type EvidenceCardView, type EvidenceTier,
   type LibraryView, type McpSourceView, type ProjectView, type SearchHit, type Status,
-  type Suggestion, type TieredResult, type UsageData, type Verdict,
+  type TieredResult, type UsageData, type Verdict,
 } from './api';
 import {
   AskPanel, BatchPanel, ConflictPanel, EvidencePanel, LibraryPanel,
@@ -90,7 +90,6 @@ export default function App() {
   const [usage, setUsage] = useState<UsageData | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('model');
-  const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
   const [insertion, setInsertion] = useState<EditorInsertion | null>(null);
   const [cardAdoption, setCardAdoption] = useState<CardAdoptionRequest | null>(null);
   const [verifyMarks, setVerifyMarks] = useState<ParagraphMark[]>([]);
@@ -682,39 +681,6 @@ export default function App() {
     }
   };
 
-  const autocomplete = async (before: string, after: string, _range: EditorRange) => {
-    setSuggestion(null);
-    setBusy(true);
-    try {
-      const result = await post<{
-        suggestion: string;
-        evidenceBacked: boolean;
-        warning?: string;
-      }>('/api/autocomplete', {
-        prefix: before,
-        suffix: after,
-        passageIds: [...selected],
-      });
-      setSuggestion({
-        text: result.suggestion ?? '',
-        evidenceBacked: Boolean(result.evidenceBacked),
-        warning: result.warning,
-      });
-      refreshUsage();
-    } catch (error) {
-      setNotice(String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const acceptSuggestion = () => {
-    if (!suggestion?.text) return;
-    setInsertion({ html: escapeHtml(suggestion.text), mode: 'insert', token: Date.now() });
-    setSuggestion(null);
-    setNotice('补全已插入；可继续核验该段');
-  };
-
   const exportBundle = async () => {
     const passageIds = [...new Set(
       cards.map((card) => card.passageId).filter((id): id is number => typeof id === 'number')
@@ -1187,10 +1153,6 @@ export default function App() {
               onMentionInsert={insertMentionReference}
               references={references}
               onContinue={continueWriting}
-              onAutocomplete={autocomplete}
-              onAcceptSuggestion={acceptSuggestion}
-              onDismissSuggestion={() => setSuggestion(null)}
-              suggestion={suggestion}
               insertion={insertion}
               onInserted={() => setInsertion(null)}
               busy={busy}

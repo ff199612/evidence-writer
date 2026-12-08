@@ -25,7 +25,7 @@ import {
 import { post } from './api';
 import { FindReplacePopover, RevisionPopover } from './EditorPopovers';
 import type {
-  BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange, Suggestion,
+  BibliographyEntry, CardAdoptionRequest, EditorInsertion, EditorRange,
   TierKey, CowriteMode, CowriteResult,
 } from './api';
 import { EvidenceRef } from './EvidenceRef';
@@ -47,10 +47,6 @@ interface EditorProps {
   onMentionInsert: (entry: BibliographyEntry, range: EditorRange) => void;
   references: BibliographyEntry[];
   onContinue: (before: string, after: string, range: EditorRange) => void;
-  onAutocomplete: (before: string, after: string, range: EditorRange) => void;
-  onAcceptSuggestion: () => void;
-  onDismissSuggestion: () => void;
-  suggestion: Suggestion | null;
   insertion: EditorInsertion | null;
   onInserted: () => void;
   busy: boolean;
@@ -101,14 +97,11 @@ function ToolButton({
 export function Editor({
   content, onChange, onCitationClick, onVerifySelection, onVerifyFull, onGenerate,
   onRecall, onAsk, onReferences, onMentionOpen, onMentionInsert, references,
-  onContinue, onAutocomplete,
-  onAcceptSuggestion, onDismissSuggestion, suggestion, insertion, onInserted, busy, jumpTo,
+  onContinue, insertion, onInserted, busy, jumpTo,
   verifyMarks, highlightKeywords, onVerifyGutterClick, onClearHighlights,
   cardAdoption, onCardAdopted, draftId, tiers, onCowriteApplied,
 }: EditorProps) {
   const shellRef = useRef<HTMLElement | null>(null);
-  const suggestionRef = useRef(suggestion);
-  const acceptRef = useRef(onAcceptSuggestion);
   const mentionRef = useRef<MentionState | null>(null);
   const mentionIndexRef = useRef(0);
   const mentionOpenRef = useRef(onMentionOpen);
@@ -153,8 +146,6 @@ export function Editor({
   const [cowriteResultNote, setCowriteResultNote] = useState('');
   const cowriteInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => { suggestionRef.current = suggestion; }, [suggestion]);
-  useEffect(() => { acceptRef.current = onAcceptSuggestion; }, [onAcceptSuggestion]);
   useEffect(() => { mentionRef.current = mention; }, [mention]);
   useEffect(() => { mentionIndexRef.current = mentionIndex; }, [mentionIndex]);
   useEffect(() => { mentionOpenRef.current = onMentionOpen; }, [onMentionOpen]);
@@ -276,10 +267,6 @@ export function Editor({
           setLinkUrl(typeof href === 'string' ? href : '');
           setLinkText(state.doc.textBetween(from, to, ' '));
           setRichMenu('link');
-          return true;
-        }
-        if (event.key === 'Tab' && suggestionRef.current?.text) {
-          acceptRef.current();
           return true;
         }
         return false;
@@ -751,9 +738,6 @@ export function Editor({
           <button type="button" className="action-btn subtle" disabled={busy} onClick={() => onVerifyFull(editor.getText())}>
             全文核验
           </button>
-          <button type="button" className="action-btn subtle" disabled={busy} onClick={() => onAutocomplete(contextBefore(), contextAfter(), range())}>
-            Tab 补全
-          </button>
           <button type="button" className="action-btn" disabled={busy} onClick={() => onContinue(contextBefore(), contextAfter(), range())}>
             续写
           </button>
@@ -785,15 +769,6 @@ export function Editor({
               <span className="mention-raw">{entry.raw.slice(0, 160)}</span>
             </button>
           ))}
-        </div>
-      )}
-
-      {suggestion && (
-        <div className={`suggestion-preview ${suggestion.evidenceBacked ? '' : 'unverified'}`}>
-          <span className="eyebrow">AUTOCOMPLETE · {suggestion.evidenceBacked ? '证据已回验' : '未回验'}</span>
-          <span className="suggestion-text">{suggestion.text || suggestion.warning || '无可用补全'}</span>
-          <button type="button" className="action-btn small" disabled={!suggestion.text} onClick={onAcceptSuggestion}>插入 · Tab</button>
-          <button type="button" className="action-btn small subtle" onClick={onDismissSuggestion}>忽略</button>
         </div>
       )}
 

@@ -248,10 +248,12 @@ describe('MCP tools', () => {
       expect(result.ok).toBe(true);
       expect(result.paragraphCount).toBe(1);
       expect(result.dropped).toHaveLength(1);
-      expect(result.content).toContain('[EP');
+      expect(result.content).toContain('[1]');
+      expect(result.content).toContain('参考文献');
+      expect(result.markerMap).toHaveProperty('[1]');
       expect(result.evidenceCount).toBe(1);
       const draft = ctx.store.getDraft(result.draftId);
-      expect(draft?.content).toContain('Evidence Cards');
+      expect(draft?.content).toContain('参考文献');
       expect(ctx.store.listEvidenceCards(result.draftId)).toHaveLength(1);
     } finally {
       await mock.close();
