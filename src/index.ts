@@ -9,6 +9,7 @@ import { checkPdfExtractor } from './pdf.js';
 import { checkModelConfig, probeModels } from './model.js';
 import { tools } from './tools/registry.js';
 import { createWebApp } from './web/api.js';
+import { rebuildAllDocuments, rebuildLegacyDocuments } from './rebuild.js';
 
 const command = process.argv[2] ?? 'serve';
 
@@ -40,6 +41,23 @@ async function main(): Promise<void> {
           console.warn('Web assets not built. Run: npm run build:web');
         }
       });
+      break;
+    }
+    case 'rebuild-index': {
+      const store = new Store(config);
+      const target = process.argv[3];
+      const results = target === 'all'
+        ? await rebuildAllDocuments(config, store)
+        : await rebuildLegacyDocuments(config, store);
+      if (results.length === 0) {
+        console.log('No documents need rebuilding.');
+      }
+      for (const result of results) {
+        const status = result.note && result.chunks === 0 ? `FAILED ${result.note}` : 'ok';
+        console.log(`  #${result.documentId} ${result.title}: ${result.chunks} chunks, ${result.characters} chars, ` +
+          `relocated ${result.relocated}, orphaned ${result.orphaned} [${status}]`);
+      }
+      store.close();
       break;
     }
     case 'doctor': {
@@ -74,7 +92,7 @@ async function main(): Promise<void> {
     }
     default:
       console.error(`Unknown command: ${command}`);
-      console.error('Usage: evidence-writer <serve|web|doctor|tools>');
+      console.error('Usage: evidence-writer <serve|web|doctor|tools|rebuild-index>');
       process.exit(1);
   }
 }

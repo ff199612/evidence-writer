@@ -19,6 +19,7 @@ import { defaultWebSearchConfig, normalizeProvider, searchWeb, type WebSearchCon
 import { checkPdfExtractor, extractPdf } from '../pdf.js';
 import { getPageLayout } from '../pdf-cache.js';
 import { backfillDocumentContent } from '../document-text.js';
+import { rebuildDocumentIndex, rebuildLegacyDocuments } from '../rebuild.js';
 import type { PdfBlock } from '../pdf.js';
 import { buildDocx } from '../export.js';
 import { buildFidelityDocx } from '../fidelity-export.js';
@@ -984,6 +985,34 @@ export function createWebApp(
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(doc.title)}.pdf"`);
     res.sendFile(doc.path);
+  }));
+
+  /**
+   * Rebuild one document's index with the current chunker and re-point its cards.
+   * Needed for documents imported before the offset basis was stored: their passages
+   * carry offsets that no stored string reproduces.
+   */
+  app.post('/api/documents/:docId/rebuild', wrap(async (req, res) => {
+    const doc = store.getDocument(Number(req.params.docId));
+    if (!doc) {
+      res.status(404).json({ ok: false, error: 'Document not found' });
+      return;
+    }
+    const result = await rebuildDocumentIndex(config, store, doc.id);
+    if ('error' in result) {
+      res.status(409).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, ...result, message: `已重建 ${result.chunks} 个段落，重定位 ${result.relocated} 条引文` });
+  }));
+
+  app.post('/api/documents/rebuild-legacy', wrap(async (_req, res) => {
+    const results = await rebuildLegacyDocuments(config, store);
+    res.json({
+      ok: true,
+      documents: results,
+      message: results.length ? `已重建 ${results.length} 个旧版文档` : '没有需要重建的文档',
+    });
   }));
 
   app.get('/api/pdf-map/:docId', wrap(async (req, res) => {

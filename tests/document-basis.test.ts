@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { Store } from '../src/db.js';
 import { joinPageText } from '../src/chunk.js';
 import { findTool } from '../src/tools/registry.js';
+import { locateQuote } from '../src/rebuild.js';
 import type { AppConfig } from '../src/config.js';
 
 let dir: string;
@@ -162,6 +163,27 @@ describe('evidence card identity', () => {
     const support = cards.find((card) => card.verdict === 'support')!;
     expect(support.recheck_count).toBe(3);
     expect(cards.some((card) => card.verdict === 'contradict')).toBe(true);
+  });
+});
+
+describe('quote relocation', () => {
+  it('finds a quote across CRLF/LF differences and returns the real span', () => {
+    const basis = '第一条 总则\r\n本行于1996年1月29日注册登记领取\r\n《企业法人营业执照》。\r\n第二条 经营范围';
+    const quote = '本行于1996年1月29日注册登记领取\n《企业法人营业执照》。';
+    const found = locateQuote(basis, quote)!;
+    expect(found).toBeTruthy();
+    expect(basis.slice(found.start, found.end)).toContain('1996年1月29日');
+    expect(basis.slice(found.start, found.end)).toContain('营业执照');
+  });
+
+  it('returns null for a quote that is not in the text', () => {
+    expect(locateQuote('短文内容', '完全无关的一段话')).toBeNull();
+  });
+
+  it('prefers the occurrence near the old offset when a sentence repeats', () => {
+    const basis = '重复句。中间内容。重复句。';
+    const found = locateQuote(basis, '重复句。', 9);
+    expect(found?.start).toBe(9);
   });
 });
 

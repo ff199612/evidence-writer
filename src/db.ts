@@ -1276,6 +1276,33 @@ export class Store {
     return this.db.prepare('SELECT * FROM evidence_cards WHERE id = ?').get(id) as EvidenceCard | undefined;
   }
 
+  /** Cards pointing at one document, across every draft. */
+  listCardsByDocument(documentId: number): EvidenceCard[] {
+    return this.db
+      .prepare('SELECT * FROM evidence_cards WHERE source_document_id = ? ORDER BY id')
+      .all(documentId) as EvidenceCard[];
+  }
+
+  /**
+   * Re-point a card after its document was re-indexed. `citation_invalid` is set when
+   * the quote can no longer be found at all — that is a real loss of provenance and
+   * must surface in the UI instead of silently pointing at arbitrary text.
+   */
+  relocateEvidenceCard(
+    id: number,
+    patch: { offset_start: number; offset_end: number; page: number; citation_invalid: boolean },
+  ): void {
+    this.db.prepare(`
+      UPDATE evidence_cards SET offset_start = ?, offset_end = ?, page = ?, citation_invalid = ?
+      WHERE id = ?
+    `).run(patch.offset_start, patch.offset_end, patch.page, patch.citation_invalid ? 1 : 0, id);
+  }
+
+  passageIdsForDocument(documentId: number): number[] {
+    return (this.db.prepare('SELECT id FROM passages WHERE document_id = ?').all(documentId) as Array<{ id: number }>)
+      .map((row) => row.id);
+  }
+
   listEvidenceCards(draftId?: number): EvidenceCard[] {
     if (draftId === undefined) {
       return this.db.prepare('SELECT * FROM evidence_cards ORDER BY id DESC LIMIT 100').all() as EvidenceCard[];

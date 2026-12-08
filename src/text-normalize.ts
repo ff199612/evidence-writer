@@ -104,6 +104,18 @@ export function normalizeIndexText(text: string): string {
 }
 
 /**
+ * Canonicalize line endings and non-breaking spaces in a stored text basis.
+ *
+ * Word/DOCX extraction yields CRLF while model-generated quotes carry LF, so a quote
+ * would never be found by exact search even though the words match. Normalizing the
+ * basis at the moment it is written keeps offsets, quotes and the viewer on one form.
+ */
+export function normalizeTextBasis(text: string): string {
+  if (!text) return '';
+  return text.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').replace(/\ufeff/g, '');
+}
+
+/**
  * True when a passage looks like spaced-out OCR output that should be
  * normalized before indexing (used by the one-off migration).
  */
