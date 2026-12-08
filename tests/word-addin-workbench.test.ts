@@ -11,6 +11,7 @@ const addinApi = read('word-addin/src/api.ts');
 const addinWord = read('word-addin/src/word.ts');
 const addinTypes = read('word-addin/src/types.ts');
 const taskpane = read('word-addin/taskpane.html');
+const viteConfig = read('word-addin/vite.config.ts');
 const manifest = read('word-addin/manifest.xml');
 const styles = read('web/src/styles.css');
 const webApp = read('web/src/App.tsx');
@@ -65,6 +66,12 @@ describe('Word add-in is the writing workbench', () => {
     expect(taskpane).toContain('src="/office.js"');
     expect(taskpane).not.toContain('appsforoffice.microsoft.com/lib');
     expect(manifest).toContain('alcdn.msauth.net');
+  });
+
+  it('emits a classic script so IE11-based task panes can load the bundle', () => {
+    expect(viteConfig).toContain("target: 'es2015'");
+    expect(viteConfig).toContain("format: 'iife'");
+    expect(viteConfig).toContain('classic-script-for-word-webview');
   });
 
   it('keeps card badges for every stance including doubt and contradiction', () => {
