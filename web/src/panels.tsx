@@ -405,9 +405,27 @@ export function EvidencePanel({
 
   return (
     <aside className="panel evidence-panel">
-      <div className="panel-head">
-        <span className="eyebrow">EVIDENCE CARDS</span>
-        <h2>证据卡片 <span className="head-count">{independent.length}</span></h2>
+      <div className="panel-head evidence-head">
+        <div className="head-title">
+          <span className="eyebrow">EVIDENCE CARDS</span>
+          <h2>证据卡片 <span className="head-count">{independent.length}</span></h2>
+        </div>
+        <div className="bundle-actions">
+          <button type="button" className="action-btn small subtle" onClick={onExportBundle} disabled={cards.length === 0}>
+            导出核验包
+          </button>
+          <label className="action-btn small subtle bundle-import">
+            导入核验包
+            <input
+              type="file" accept="application/json,.json" hidden
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) onImportBundle(file);
+                event.target.value = '';
+              }}
+            />
+          </label>
+        </div>
       </div>
 
       {note && <div className="verify-note">{note}</div>}
@@ -433,30 +451,16 @@ export function EvidencePanel({
         <div className="selfref-hidden-note">已隐藏 {selfRefCount} 条同源自证卡片（不能独立佐证）</div>
       )}
 
-      <div className="bundle-actions">
-        <button type="button" className="action-btn small subtle" onClick={onExportBundle} disabled={cards.length === 0}>
-          导出核验包
-        </button>
-        <label className="action-btn small subtle bundle-import">
-          导入核验包
-          <input
-            type="file" accept="application/json,.json" hidden
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) onImportBundle(file);
-              event.target.value = '';
-            }}
-          />
-        </label>
-      </div>
-
       {conflicts.length > 0 && (
-        <button type="button" className="conflict-banner" onClick={onConflictClick}>
+        <button
+          type="button"
+          className="conflict-banner"
+          onClick={onConflictClick}
+          title="同一论断出现不一致判定，需人工复核"
+        >
           <span className="conflict-icon">!</span>
-          <span>
-            <strong>检测到 {conflicts.length} 组判定冲突</strong>
-            <small>同一论断出现不一致判定，需人工复核</small>
-          </span>
+          <strong>检测到 {conflicts.length} 组判定冲突</strong>
+          <small>需人工复核</small>
           <span className="arrow">›</span>
         </button>
       )}
