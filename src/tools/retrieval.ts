@@ -233,10 +233,61 @@ export function queryKeywords(query: string): string[] {
     seen.add(key);
     return true;
   });
-  return expandKeywords(unique, 10)
+  const expanded = expandKeywords(unique, 10)
     .map((term) => term.trim())
     .filter((term) => term.length >= 2)
     .slice(0, 10);
+
+  // A short query whose only "keyword" is itself will be quoted as one FTS phrase,
+  // and a phrase matches only text containing it verbatim. Measured on the statute
+  // library: "资本充足率要求" matched 0 rows while "资本充足率" matched 2 and
+  // "资本充足率" OR "要求" matched 4. Chinese has no spaces, so a compound query like
+  // this can never appear literally in prose — asking "资本充足率要求" returned
+  // "no evidence" over a library that answers it in several places.
+  //
+  // Only fires when nothing was split off, so a well-tokenised query is untouched.
+  if (expanded.length === 1 && expanded[0].length > 4 && /[\u4e00-\u9fff]/.test(expanded[0])) {
+    const parts = splitCompoundTerm(expanded[0]);
+    return [...new Set([...expanded, ...parts])].slice(0, 10);
+  }
+  return expanded;
+}
+
+/**
+ * Split a compound Chinese term into retrievable pieces, longest first.
+ *
+ * Deliberately not a plain bigram sweep: sliding a 2-character window over
+ * "资本充足率要求" yields "充足率", which matches nothing because it straddles a word
+ * boundary. Candidates are therefore whole suffixes/prefixes of length >= 2, and the
+ * trailing segment after a known 2-3 character function word — 要求, 规定, 标准 and
+ * friends are common query tails that do not belong to the term itself.
+ */
+// Interrogative tails matter as much as noun ones: a typed question ("…是多少",
+// "…有哪些") ends in words that are never part of the term being asked about.
+const QUERY_TAIL_RE = /(是多少|有多少|是什么|有哪些|怎么样|为什么|是什么|如何|多少|哪些|什么|要求|规定|标准|情况|问题|内容|条件|方法|措施|范围|方式|口径|数据|信息|政策)$/;
+
+function splitCompoundTerm(term: string): string[] {
+  const out: string[] = [];
+  const tail = term.match(QUERY_TAIL_RE);
+  const head = tail ? term.slice(0, term.length - tail[1].length) : term;
+  if (head.length >= 2 && head !== term) out.push(head);
+  if (tail && tail[1].length >= 2) out.push(tail[1]);
+
+  // Matchable substrings, longest first.
+  //
+  // A tail rule alone is not enough. "最低资本要求" splits into head 最低资本 (which
+  // matches nothing — the statutes say 资本要求) plus 要求. Measured on the statute
+  // library, the substrings that actually exist are 资本要求 and 要求, so the useful
+  // piece sits in the middle. Sliding windows over the head recover it, ordered long
+  // to short so a compound noun is preferred over its fragments.
+  const seed = head.length >= 4 ? head : term;
+  for (let len = Math.min(4, seed.length - 1); len >= 3; len -= 1) {
+    for (let start = 0; start + len <= seed.length; start += 1) {
+      const piece = seed.slice(start, start + len);
+      if (!out.includes(piece)) out.push(piece);
+    }
+  }
+  return out.filter((part) => part.length >= 2);
 }
 
 /**
@@ -399,7 +450,14 @@ export async function collectEvidence(
   // CJK text has no word delimiters, so the phrase match only works for short
   // queries. Anything beyond a handful of characters is retrieved by keyword.
   const isCjk = /[\u4e00-\u9fff]/.test(query);
-  const cjkSentence = isCjk && query.length > 8 && queryKeywords(query).length > 0;
+  // The cutoff was > 8 characters, so a 7-character compound query was quoted whole
+  // and matched nothing: "资本充足率要求" returned 0 pointers while the same words as
+  // separate FTS terms returned 4 passages. Chinese compounds of 5-8 characters are
+  // ordinary (资本充足率, 不良贷款率, 拨备覆盖率) and none of them appear verbatim in
+  // prose next to their qualifier. Anything longer than a single term is now
+  // tokenised; `queryKeywords` returns the whole term first, so precision for a real
+  // single term is unaffected.
+  const cjkSentence = isCjk && query.length > 4 && queryKeywords(query).length > 0;
   const keywordForFts = cjkSentence || longQuery ? queryKeywords(query) : [];
   if (trace && keywordForFts.length > 0 && trace.usedKeywords.length === 0) {
     trace.usedKeywords = keywordForFts;

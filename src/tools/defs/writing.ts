@@ -272,9 +272,16 @@ export const askWithContextTool: ToolDefinition = {
           sourceKind: point.sourceKind, title: point.title, path: point.path,
         })),
       };
-      if (pointers.length === 0) {
-        return { ok: true, answer: '证据不足：当前没有可引用的证据片段。', evidenceCards: [], rejected: [], search, model: { skipped: true } };
-      }
+      // No early return when retrieval comes back empty.
+      //
+      // It used to answer "证据不足：当前没有可引用的证据片段。" in 7 ms without calling
+      // the model at all. A retrieval miss — a compound Chinese query that FTS could
+      // not match, see queryKeywords — was therefore reported as an absence of
+      // evidence, so a library full of the answer looked empty, and the author got a
+      // dead end instead of guidance on where to look. The model now answers, is told
+      // plainly that nothing was retrieved, and the reply is flagged so it cannot be
+      // mistaken for a sourced one.
+      const noEvidence = pointers.length === 0;
       const modelStatus = checkModelConfig(ctx.config);
       if (!modelStatus.available) return { ok: false, error: modelStatus.message };
       assertQuota(ctx, 'ask_with_context');
@@ -282,7 +289,10 @@ export const askWithContextTool: ToolDefinition = {
       const selectionBlock = selection
         ? `SELECTED TEXT (context only — never cite this as an evidence passage):\n${selection.slice(0, 6000)}\n\n`
         : '';
-      const userContent = `${selectionBlock}QUESTION:\n${parsed.question}\n\nEVIDENCE PASSAGES:\n${evidenceBlock(pointers, ctx.config)}`;
+      const passages = noEvidence
+        ? '(none — no passage in the enabled libraries matched this question)'
+        : evidenceBlock(pointers, ctx.config);
+      const userContent = `${selectionBlock}QUESTION:\n${parsed.question}\n\nEVIDENCE PASSAGES:\n${passages}`;
       const { data, result } = await chatJson<{
         answer?: string;
         evidence?: unknown;
@@ -303,11 +313,16 @@ export const askWithContextTool: ToolDefinition = {
       // genuinely unsupported claim. The answer now stands, with the citation problem
       // reported and no cards attached, so nothing unverifiable is presented as
       // evidence.
-      const warning = validation.accepted.length === 0
-        ? (answer
-          ? '回答未附可回验引用，请自行核对结论。'
-          : '模型未给出回答，也未提供可回验引用。')
-        : undefined;
+      // Distinguish "nothing was retrieved" from "retrieved but the citations failed".
+      // They look identical to the author otherwise, and the remedies differ: the
+      // first is a search problem worth rephrasing, the second is a checking problem.
+      const warning = noEvidence
+        ? '未在已启用的库中检索到相关段落，以下回答不含引用，请自行核实并考虑调整问法或启用更多来源。'
+        : validation.accepted.length === 0
+          ? (answer
+            ? '回答未附可回验引用，请自行核对结论。'
+            : '模型未给出回答，也未提供可回验引用。')
+          : undefined;
       return {
         ok: true,
         question: parsed.question,
