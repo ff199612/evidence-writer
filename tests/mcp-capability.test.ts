@@ -360,6 +360,22 @@ describe('external tier gate', () => {
     expect(t.externalGate?.reason).toContain('已达');
   }, 40000);
 
+  it('consults an explicitly requested external tier even when local coverage is enough', async () => {
+    // Ticking "MCP" or "联网" in the pane is a request to use it. The coverage gate
+    // exists to skip an unnecessary round trip, not to veto that request: with a
+    // 通用库 full of regulation text, every query cleared the gate and the external
+    // switches looked broken.
+    const draft = ctx.store.createDraft('显式勾选');
+    const library = ctx.store.createLibrary('项目库', '', 'project', draft.id);
+    await index(library.id, '材料', 'QuasarToken 的可回验证据原则。'.repeat(40), join(dir, 'own.txt'));
+    addFixture();
+
+    const t = trace();
+    await collectEvidence({ query: 'QuasarToken 是什么', draftId: draft.id, limit: 5, tiers: ['project', 'mcp'] }, ctx, t);
+    expect(t.externalGate?.consulted).toBe(true);
+    expect(t.externalGate?.reason).toContain('已勾选外部来源');
+  }, 40000);
+
   it('asks the external tier for a long claim even when local recall is healthy', async () => {
     const draft = ctx.store.createDraft('长断言');
     const library = ctx.store.createLibrary('项目库', ' ', 'project', draft.id);

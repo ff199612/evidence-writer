@@ -374,17 +374,38 @@ export async function collectEvidence(
   if (input.includeWeb === true && !tiers.includes('web')) tiers.push('web');
   // Per-channel recall width. Wide recall + RRF fusion + cross-encoder rerank is
   // what makes the semantic channel usable; a narrow single list cannot.
-  const pool = Math.min(30, Math.max(12, (input.limit ?? 6) * 3));
-  // Still gates whether LOWER tiers (MCP / web) are consulted at all. Local
-  // enhancement channels below are never gated by it.
-  const enough = Math.min(Math.max(1, Math.min(input.limit, 6)), 3);
+  const recallWidth = Number.isFinite(input.limit) ? Math.max(1, input.limit) : 6;
+  const pool = Math.min(30, Math.max(12, recallWidth * 3));
+  // Gates whether LOWER tiers (MCP / web) are consulted at all. Local enhancement
+  // channels below are never gated by it.
+  //
+  // `input.limit` is optional at this layer: the tool schemas default it, but
+  // collectEvidence is also called directly (SAG bridge, tests, callers that pass
+  // only a claim). An undefined limit used to make this `NaN`, and every
+  // comparison against NaN is false — so `consultExternal` became false and MCP
+  // and web were silently skipped even with zero local evidence.
+  const enough = Math.min(Math.max(1, Math.min(recallWidth, 6)), 3);
   // A long claim (up to 30k chars) is one giant FTS token with no whitespace and can
   // never match. Retrieve with extracted keywords first instead of probing the whole text.
   const longQuery = query.length > 2000;
   const leadingKeywords = longQuery ? queryKeywords(query) : [];
   if (longQuery && trace && leadingKeywords.length > 0) trace.usedKeywords = leadingKeywords;
-  const fts = escapeFtsQuery(longQuery && leadingKeywords.length > 0
-    ? leadingKeywords.join(' ')
+
+  // A whole Chinese sentence is quoted as one FTS phrase, which only matches a
+  // document containing it verbatim — "商业银行应当按照资本管理办法计算资本充足率"
+  // returned zero local rows while "资本充足率" returned ten. That zero made the
+  // coverage gate conclude "no independent evidence" on a library full of it.
+  //
+  // CJK text has no word delimiters, so the phrase match only works for short
+  // queries. Anything beyond a handful of characters is retrieved by keyword.
+  const isCjk = /[\u4e00-\u9fff]/.test(query);
+  const cjkSentence = isCjk && query.length > 8 && queryKeywords(query).length > 0;
+  const keywordForFts = cjkSentence || longQuery ? queryKeywords(query) : [];
+  if (trace && keywordForFts.length > 0 && trace.usedKeywords.length === 0) {
+    trace.usedKeywords = keywordForFts;
+  }
+  const fts = escapeFtsQuery(keywordForFts.length > 0
+    ? keywordForFts.join(' ')
     : query);
   const explicit = input.libraryIds?.filter((id) => Boolean(ctx.store.getLibrary(id)));
 
@@ -558,15 +579,30 @@ export async function collectEvidence(
   const mcpWanted = tiers.includes('mcp') && externalTiersInOrder.includes('mcp');
   const webWanted = tiers.includes('web') && input.includeWeb !== false
     && webConfig(ctx).enabled && externalTiersInOrder.includes('web');
-  const consultExternal = independent < enough || complexClaim;
+  // A source the caller deliberately selected is consulted regardless of how much
+  // local material matched.
+  //
+  // The gate exists to avoid an external round trip when the local corpus already
+  // answers the question. That reasoning does not apply to a tier the caller asked
+  // for: choosing "MCP" or "联网" in the UI is a request to consult it, and letting
+  // the gate veto it made those switches look broken — the pane showed only 通用库
+  // hits because 18 local rows had already cleared a threshold of 3.
+  //
+  // Only an explicit `tiers` list counts as a request. The default ladder keeps the
+  // coverage gate, otherwise every plain query would pay for an external call.
+  const explicitTiers = Array.isArray(input.tiers) && input.tiers.length > 0;
+  const explicitlyRequested = explicitTiers && (mcpWanted || webWanted);
+  const consultExternal = independent < enough || complexClaim || explicitlyRequested;
   if (trace) {
     trace.externalGate = {
       consulted: consultExternal && (mcpWanted || webWanted),
-      reason: !consultExternal
-        ? `本地独立命中 ${independent} 条，已达 ${enough} 条门槛`
-        : independent < enough
-          ? `本地独立命中仅 ${independent} 条，不足 ${enough} 条`
-          : '长断言：即使本地命中充足也需外部独立印证',
+      reason: explicitlyRequested && independent >= enough && !complexClaim
+        ? `已勾选外部来源，强制执行（本地独立命中 ${independent} 条）`
+        : !consultExternal
+          ? `本地独立命中 ${independent} 条，已达 ${enough} 条门槛`
+          : independent < enough
+            ? `本地独立命中仅 ${independent} 条，不足 ${enough} 条`
+            : '长断言：即使本地命中充足也需外部独立印证',
       independentLocal: independent,
     };
   }
