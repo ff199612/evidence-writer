@@ -582,10 +582,27 @@ export function rankPassagesByCoverage<T extends { heading: string; text: string
     }
     return coverage;
   };
+  // Combined score rather than a strict lexicographic order.
+  //
+  // bm25-first (the previous rule) let a short passage matching one common term beat a
+  // long passage matching all of them: measured on the statute library, a 372-character
+  // page of chart captions outranked the 477-character passage containing 银行 + 金融 +
+  // 科技金融. Coverage-as-tie-break never rescued it either, because bm25 is a float
+  // and two rows practically never tie.
+  //
+  // Pure coverage swings too far the other way and ignores how well a term is matched.
+  // Here coverage dominates but bm25 still counts: a passage one term short can win if
+  // bm25 likes it enough, and a marginally better bm25 cannot overturn a full term
+  // deficit. Rank is inverted (`1/rank`) and bounded so it can shift the result by at
+  // most one coverage level.
+  const bm25Bonus = (row: T): number => {
+    if (!Number.isFinite(row.rank) || row.rank <= 0) return 0;
+    return Math.min(1, 1 / row.rank);
+  };
   return [...rows].sort((a, b) => {
-    // bm25 rank first (smaller = more relevant), coverage as tie-breaker.
-    if (a.rank !== b.rank) return a.rank - b.rank;
-    return score(b) - score(a);
+    const delta = (score(b) + bm25Bonus(b)) - (score(a) + bm25Bonus(a));
+    if (delta !== 0) return delta;
+    return a.rank - b.rank;
   });
 }
 

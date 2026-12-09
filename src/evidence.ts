@@ -759,6 +759,12 @@ const FUNCTION_WORD_PARTS = [
   '计算', '确定', '规定', '制定', '执行', '适用', '采取', '建立', '完善', '加强', '负责',
   '较上年', '比上年', '同比', '环比', '分为', '包括', '分别', '以及', '增长', '下降', '上升',
   '个百分点', '已', '将', '拟', '正', '逐步', '持续', '进一步', '同时', '此外', '因此',
+  // Comparison and quantity words. Without these, "杠杆率不得低于百分之四" splits
+  // only at 不得 and leaves "低于百分之四", which matches nothing — the statute says
+  // 百分之四 nowhere, it says 4%. Keeping these as boundaries leaves 杠杆率 intact and
+  // lets the coverage ranker find it.
+  '不得低于', '不得高于', '不低于', '不高于', '低于', '高于', '超过', '达到', '保持',
+  '百分之', '水平', '程度', '以上', '以下', '之间', '其中', '左右', '约', '较',
   // First-person references carry no retrieval signal and would match every page.
   '本行', '我行', '该行', '本集团', '本公司', '本机构',
   '念及', '少时', '尝至', '至于', '曾与', '望其', '以备', '日后', '共谋',
@@ -855,9 +861,16 @@ export function extractKeywords(text: string, max = 8): string[] {
     const raw = run.split(BOUNDARY_RE).map((part) => part.trim()).filter(Boolean);
     const phrases: string[] = [];
     for (const part of raw) {
-      const previous = phrases.length > 0 ? phrases[phrases.length - 1] : '';
-      if (part.length === 1 && previous && previous.length >= 2) {
-        phrases[phrases.length - 1] = previous + part;
+      if (part.length === 1 && phrases.length > 0 && phrases[phrases.length - 1].length >= 2) {
+        // Re-attach a trailing single character, but keep the bare term too.
+        //
+        // Chinese terms routinely end in one character (资本充足率, 杠杆率), so the
+        // character is often part of the term. It is not always: after 不得低于,
+        // "百分之四" leaves a bare 四 that has nothing to do with 杠杆率, and gluing it
+        // produced 杠杆率四 — a term that matches nothing. Emitting both lets the
+        // coverage ranker pick whichever the passage actually contains.
+        const previous = phrases[phrases.length - 1];
+        if (!phrases.includes(previous + part)) phrases.push(previous + part);
       } else if (part.length >= 2) {
         phrases.push(part);
       }

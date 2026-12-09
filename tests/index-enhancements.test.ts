@@ -46,12 +46,28 @@ describe('SAG2-style BM25 coverage ranking', () => {
     expect(ranked[0].text).toContain('废少帝');
   });
 
-  it('keeps a better bm25 rank ahead of coverage when ranks differ', () => {
+  it('lets a passage covering every query term outrank a short one-term match', () => {
+    // This used to assert the opposite, and that rule was the bug: bm25 divides by
+    // length, so a 372-character page of chart captions outranked the passage holding
+    // all three query terms (银行 + 金融 + 科技金融) and the verifier's real evidence
+    // fell below its noise.
     const rows = [
       { heading: '董卓洛阳废少帝', text: '董卓 洛阳 废少帝', rank: 9 },
       { heading: '', text: '董卓', rank: 1 },
     ];
     const ranked = rankPassagesByCoverage(rows, ['董卓', '洛阳', '废少帝']);
+    expect(ranked[0].rank).toBe(9);
+  });
+
+  it('still prefers a much better bm25 rank at equal coverage', () => {
+    // The bm25 bonus has to keep working, or ranking collapses to raw coverage alone
+    // and a page that merely contains the words ties with one that states them
+    // sharply. Both rows cover 洛阳 only; the better bm25 wins.
+    const rows = [
+      { heading: '', text: '附录 提到洛阳 一次', rank: 40 },
+      { heading: '', text: '洛阳', rank: 1 },
+    ];
+    const ranked = rankPassagesByCoverage(rows, ['洛阳']);
     expect(ranked[0].rank).toBe(1);
   });
 });

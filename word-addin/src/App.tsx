@@ -589,7 +589,13 @@ export default function App() {
         setError(data.error || data.refusal || data.warning || '人机双写未生成内容');
         return;
       }
-      setResult({ ok: true, claim: ctx.selection, verdict: 'qualify', evidenceCards: data.evidenceCards ?? [] });
+      // Only publish cards when the rewrite actually cited something. The old call
+      // always set verdict 'qualify', which put a fabricated 部分印证 badge in the
+      // column for a result that carried no verdict at all.
+      const cited = data.evidenceCards ?? [];
+      if (cited.length > 0) {
+        setResult({ ok: true, claim: ctx.selection, verdict: 'qualify', evidenceCards: cited });
+      }
       setPendingEdit({
         text: data.text,
         original: ctx.selection,
@@ -770,6 +776,16 @@ export default function App() {
     // reports into the card column, so it must not toggle a panel either.
     if (key === 'draft') { setAction(null); void runDocumentVerify(); return; }
     setAction((current) => current === key ? null : key);
+    // 问AI and 人机双写 own the card column while they are open.
+    //
+    // Leaving the previous verification's cards in place made the column read as a
+    // result of the current action — the author would see 核验 verdicts next to a
+    // freshly generated rewrite and assume they applied to it. Clearing the result
+    // leaves the column empty until the new action produces its own evidence.
+    if (key === 'ask' || key === 'cowrite') {
+      setResult(null);
+      setDocResult(null);
+    }
     if (key === 'ask') setMessages([]);
     if (key === 'cowrite') {
       setInstruction('');

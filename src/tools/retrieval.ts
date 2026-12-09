@@ -742,7 +742,13 @@ export async function collectEvidence(
     ];
   }
 
-  return ctx.store.getEvidencePointers([...finalIds, ...externalIds]).slice(0, POINTER_LIMIT);
+  // Honour the caller's limit. This used to slice to POINTER_LIMIT (12) regardless,
+  // so a `limit: 6` request returned twelve passages — six of them pure noise. The
+  // verifier then fed all twelve to the model, which mis-attributed quotes across the
+  // extras and cited passage ids that were not even in the set. The hard cap stays as
+  // an upper bound, but recall width now decides.
+  const take = Math.min(recallWidth, POINTER_LIMIT);
+  return ctx.store.getEvidencePointers([...finalIds, ...externalIds]).slice(0, take);
 }
 
 /** How many fused candidates a cross-encoder may reorder, and how many pointers the model sees. */
