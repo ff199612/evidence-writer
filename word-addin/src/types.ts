@@ -100,6 +100,8 @@ export interface SearchHit {
   text: string;
   rank?: number;
   warning?: string;
+  /** Lexical overlap with the query, same measure the verifier uses. */
+  relevance?: number;
 }
 
 export interface TieredResult {

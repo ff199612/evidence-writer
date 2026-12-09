@@ -7,6 +7,7 @@ import { DEFAULT_TIER_ORDER } from '../../retrieval.js';
 import { semanticSearch } from '../../embedding.js';
 import { backfillDocumentContent } from '../../document-text.js';
 import { queryMcpSource } from '../../mcp-bridge.js';
+import { claimQuoteRelevance } from '../../evidence.js';
 import { localHit, webConfig } from '../context.js';
 import type { ToolDefinition } from '../context.js';
 import { TIER_VALUES, readPassageSchema, searchEvidenceSchema, searchTieredSchema } from '../schema.js';
@@ -175,6 +176,12 @@ export const searchTieredTool: ToolDefinition = {
               text: row.text,
               rank: row.rank,
             };
+            // Score every candidate against the query. The candidate list is what
+            // the author sees before deciding whether to verify, so an unranked list
+            // gives no way to tell the provision they need from an incidental match
+            // on a common word.
+            const relevance = claimQuoteRelevance(parsed.query, String(row.text ?? ''));
+            if (relevance !== undefined) (hit as Record<string, unknown>).relevance = relevance;
             if (library.derived) derivedHits.push(hit);
             else tiers[tier].push(hit);
           }
@@ -187,7 +194,11 @@ export const searchTieredTool: ToolDefinition = {
         for (const source of ctx.store.listMcpSources(true)) {
           try {
             for (const hit of await queryMcpSource(source, parsed.query, parsed.limit)) {
-              tiers.mcp.push({ ...hit });
+              // Score MCP snippets the same way as local rows. External material is
+              // more varied and noisier than a curated statute, so an unranked list
+              // here is where the "not very relevant" impression came from.
+              const relevance = claimQuoteRelevance(parsed.query, String(hit.text ?? ''));
+              tiers.mcp.push({ ...hit, ...(relevance !== undefined ? { relevance } : {}) });
             }
           } catch (error) {
             warnings.push((error as Error).message);
@@ -242,14 +253,23 @@ export const searchTieredTool: ToolDefinition = {
             path: hit.url,
             url: hit.url,
             text: hit.snippet,
+            ...(claimQuoteRelevance(parsed.query, String(hit.snippet ?? '')) !== undefined
+              ? { relevance: claimQuoteRelevance(parsed.query, String(hit.snippet ?? '')) }
+              : {}),
             fetchedAt: hit.fetchedAt,
             warning: '联网检索片段：来源与时效需人工复核，不可直接作为权威引用',
           });
         }
       }
 
+      // Rank by relevance before truncating. FTS order is a bag-of-words signal that
+      // happily puts a provision matched on one common word above the one that
+      // actually states the claim, and slicing first would then discard the good hit.
       for (const key of TIER_VALUES) {
-        tiers[key] = tiers[key].slice(0, parsed.limit);
+        tiers[key] = tiers[key]
+          .sort((a, b) => Number((b as { relevance?: number }).relevance ?? -1)
+            - Number((a as { relevance?: number }).relevance ?? -1))
+          .slice(0, parsed.limit);
       }
       const derived = derivedHits.slice(0, parsed.limit);
       const counts = Object.fromEntries(

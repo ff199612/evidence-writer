@@ -707,10 +707,24 @@ const KEYWORD_STOPWORDS = new Set([
  * Without this, n-gram extraction emits cross-word fragments like "马昭亦念".
  */
 const FUNCTION_WORD_PARTS = [
+  // Modern regulatory / officialese. These are the boundaries that matter when a
+  // claim is quoted from a statute: without them "商业银行应当按照资本管理办法计算
+  // 资本充足率" is windowed into "业银行应 / 银行应当 / 行应当按", all of which
+  // match any text containing 银行 and drag unrelated articles into the result set.
+  '应当按照', '应当', '应该', '按照', '依据', '根据', '及其', '以及', '并应', '应',
+  '不得', '可以', '必须', '需要', '予以', '加以', '进行', '对于', '关于', '其中',
+  '属于', '作为', '成为', '实行', '开展', '提供', '实现', '确保', '符合', '满足',
+  // Generic verbs that glue two terms together when stripped. They carry no
+  // retrieval signal on their own and leave straddling fragments like "办法计算".
+  '计算', '确定', '规定', '制定', '执行', '适用', '采取', '建立', '完善', '加强', '负责',
+  '较上年', '比上年', '同比', '环比', '分为', '包括', '分别', '以及', '增长', '下降', '上升',
+  '个百分点', '已', '将', '拟', '正', '逐步', '持续', '进一步', '同时', '此外', '因此',
+  // First-person references carry no retrieval signal and would match every page.
+  '本行', '我行', '该行', '本集团', '本公司', '本机构',
   '念及', '少时', '尝至', '至于', '曾与', '望其', '以备', '日后', '共谋',
   '亦', '尝', '曾', '望', '以', '其', '之', '乎', '者', '也', '矣', '焉', '哉',
   '而', '且', '夫', '盖', '故', '乃', '遂', '即', '则', '于', '为', '所', '此',
-  '彼', '以', '与', '及', '若', '如', '虽', '然', '但', '却', '又', '未', '不',
+  '彼', '以', '与', '及', '若', '如', '虽', '然', '但', '却', '又', '未',
   '皆', '咸', '悉', '方', '才', '刚', '已', '把', '被', '从', '向', '对', '将',
   '这', '那', '的', '了', '和', '在', '有', '等',
 ];
@@ -790,21 +804,76 @@ export function extractKeywords(text: string, max = 8): string[] {
       add(run, 3);
       continue;
     }
-    for (const size of [4, 3, 2]) {
-      for (let index = 0; index + size <= run.length; index += 1) {
-        add(run.slice(index, index + size), size === 4 ? 2 : 1);
+    // Split on function words before windowing. A sliding window over a whole
+    // Chinese sentence manufactures fragments that straddle word boundaries
+    // ("业银行应", "行应当按"); OR-ing those into an FTS query matches anything
+    // containing 银行, so an unrelated statute ranks alongside the real provision.
+    // Function words are the free word boundaries Chinese gives us.
+    // Re-attach a trailing single character to the phrase before it. Chinese terms
+    // routinely end in one: 资本充足率, 杠杆率, 集中度, 净额, 加权数, 处置权 all split
+    // to "…term…" + one char, and dropping that char loses the term entirely.
+    const raw = run.split(BOUNDARY_RE).map((part) => part.trim()).filter(Boolean);
+    const phrases: string[] = [];
+    for (const part of raw) {
+      const previous = phrases.length > 0 ? phrases[phrases.length - 1] : '';
+      if (part.length === 1 && previous && previous.length >= 2) {
+        phrases[phrases.length - 1] = previous + part;
+      } else if (part.length >= 2) {
+        phrases.push(part);
       }
+    }
+    for (const phrase of phrases) {
+      // A phrase delimited by function words IS the term. Do not window it further:
+      // these splits are exact ("商业银行 / 资本管理办法 / 资本充足率"), and windowing a
+      // correct term only reintroduces fragments that then outrank the real one.
+      add(phrase, 6);
     }
   }
 
-  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+  const ranked = [...counts.entries()].sort(
+    (a, b) => b[1] - a[1] || a[0].length - b[0].length,
+  );
   const selected: string[] = [];
+  const covered = (term: string): boolean =>
+    selected.some((current) => current.includes(term) || term.includes(current));
   for (const [term] of ranked) {
-    if (selected.some((current) => current.includes(term) || term.includes(current))) continue;
+    if (covered(term)) continue;
     selected.push(term);
     if (selected.length >= max) break;
   }
-  return selected;
+  // A kept long phrase can shadow the shorter terms inside it, which are the ones a
+  // corpus actually matches on. Decompose each long phrase into the maximal
+  // substrings that start at a word boundary, and drop everything else.
+  //
+  // Windowed candidates like "理办法计" straddle two terms ("资本管理办法" + "计算"):
+  // they are not wrong about being present, but they are not terms, and OR-ing them
+  // into an FTS query makes any article containing 办法 rank as relevant.
+  const kept: string[] = [];
+  const push = (term: string): void => {
+    if (term.length < 2 || KEYWORD_STOPWORDS.has(term)) return;
+    if (kept.some((item) => item.includes(term) || term.includes(item))) return;
+    kept.push(term);
+  };
+  for (const term of selected) {
+    const parts = [...counts.keys()]
+      .filter((other) => other !== term && term.includes(other) && other.length >= 3)
+      .filter((other) => !KEYWORD_STOPWORDS.has(other))
+      .sort((a, b) => b.length - a.length);
+    if (parts.length === 0) { push(term); continue; }
+    // Walk the phrase from the left, always taking the longest part that begins at
+    // the current offset. Anything not produced by this walk is a fragment.
+    let offset = 0;
+    while (offset < term.length) {
+      const matched = parts.find((part) => term.startsWith(part, offset));
+      if (matched) {
+        push(matched);
+        offset += matched.length;
+      } else {
+        offset += 1;
+      }
+    }
+  }
+  return kept.slice(0, max);
 }
 
 /**

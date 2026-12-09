@@ -820,6 +820,13 @@ export default function App() {
                   <div className="card-head">
                     <span className="card-index">{index + 1}</span>
                     <span className="pill">{TIER_LABEL[hit.tier ?? hit.source] ?? hit.source}</span>
+                    {/* Candidates are unverified, so showing relevance lets the author
+                        pick which one is worth verifying instead of clicking blindly. */}
+                    {typeof hit.relevance === 'number' && (
+                      <span className="relevance-score" title="与本句的措辞相关度">
+                        {Math.round(hit.relevance * 100)}%
+                      </span>
+                    )}
                     {hit.derived && <span className="note">派生副本</span>}
                   </div>
                   <p className="path" title={hit.path}>{hitSource(hit)}</p>
