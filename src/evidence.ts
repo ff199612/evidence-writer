@@ -216,7 +216,11 @@ function quoteMatches(quote: string, passageText: string): boolean {
 /** CJK-dominant text is compared by character bigrams; mixed/English text is left to the model. */
 function isCjkDominant(value: string): boolean {
   const cjk = (value.match(/[\u4e00-\u9fff]/g) ?? []).length;
-  return cjk >= 6 && cjk / Math.max(1, value.length) >= 0.45;
+  // The floor used to be 6 characters, so a short query like "北京银行" fell through
+  // to the Latin path and scored nothing at all — the candidate showed no percentage
+  // and sank to the bottom of a relevance-ordered list. 4 still guarantees two
+  // bigrams, which is the minimum this measure needs to say anything.
+  return cjk >= 4 && cjk / Math.max(1, value.length) >= 0.45;
 }
 
 function cjkBigrams(value: string): Set<string> {
@@ -234,12 +238,48 @@ function cjkBigrams(value: string): Set<string> {
  * it never becomes a false negative for legitimate cross-language citations.
  */
 export function claimQuoteRelevance(claim: string, quote: string): number | undefined {
-  if (!isCjkDominant(claim) || !isCjkDominant(quote)) return undefined;
-  const a = cjkBigrams(claim);
-  const b = cjkBigrams(quote);
-  if (a.size < 2 || b.size < 2) return undefined;
+  if (isCjkDominant(claim) && isCjkDominant(quote)) {
+    const a = cjkBigrams(claim);
+    const b = cjkBigrams(quote);
+    if (a.size >= 2 && b.size >= 2) {
+      let shared = 0;
+      for (const gram of a) if (b.has(gram)) shared += 1;
+      return shared / Math.min(a.size, b.size);
+    }
+  }
+  // Non-Chinese pairs still need a score.
+  //
+  // Returning undefined left an English candidate with no number at all, so the
+  // list showed rows both with and without a percentage and the sort had nothing to
+  // order them by — they sank to the bottom by accident rather than on merit.
+  return latinWordRelevance(claim, quote);
+}
+
+/**
+ * Content-word overlap for Latin text.
+ *
+ * Stopwords are dropped first: without that, two unrelated English passages share
+ * "the/of/and" and score as related. Jaccard over the remaining terms is deliberately
+ * conservative — this feeds a display rank, not a retrieval decision.
+ */
+const LATIN_STOPWORDS = new Set([
+  'the', 'a', 'an', 'of', 'and', 'or', 'to', 'in', 'on', 'at', 'by', 'for', 'with',
+  'is', 'are', 'was', 'were', 'be', 'been', 'as', 'that', 'this', 'these', 'those',
+  'it', 'its', 'from', 'has', 'have', 'had', 'not', 'but', 'which', 'who', 'whom',
+]);
+
+function latinWords(value: string): Set<string> {
+  const words = (value.toLowerCase().match(/[a-z][a-z0-9'-]{1,}/g) ?? [])
+    .filter((word) => word.length >= 3 && !LATIN_STOPWORDS.has(word));
+  return new Set(words);
+}
+
+function latinWordRelevance(claim: string, quote: string): number | undefined {
+  const a = latinWords(claim);
+  const b = latinWords(quote);
+  if (a.size === 0 || b.size === 0) return undefined;
   let shared = 0;
-  for (const gram of a) if (b.has(gram)) shared += 1;
+  for (const word of a) if (b.has(word)) shared += 1;
   return shared / Math.min(a.size, b.size);
 }
 

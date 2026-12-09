@@ -8,6 +8,7 @@ import { semanticSearch } from '../../embedding.js';
 import { backfillDocumentContent } from '../../document-text.js';
 import { queryMcpSource } from '../../mcp-bridge.js';
 import { claimQuoteRelevance } from '../../evidence.js';
+import { trimToRelevantExcerpt } from '../../excerpt.js';
 import { localHit, webConfig } from '../context.js';
 import type { ToolDefinition } from '../context.js';
 import { TIER_VALUES, readPassageSchema, searchEvidenceSchema, searchTieredSchema } from '../schema.js';
@@ -182,6 +183,10 @@ export const searchTieredTool: ToolDefinition = {
             // on a common word.
             const relevance = claimQuoteRelevance(parsed.query, String(row.text ?? ''));
             if (relevance !== undefined) (hit as Record<string, unknown>).relevance = relevance;
+            // The candidate list is for scanning, not citing: show only the sentences
+            // that matched. The full passage stays available through read_passage, and
+            // verification re-quotes from the stored text, so nothing is lost.
+            (hit as Record<string, unknown>).text = trimToRelevantExcerpt(parsed.query, String(row.text ?? ''));
             if (library.derived) derivedHits.push(hit);
             else tiers[tier].push(hit);
           }
@@ -198,7 +203,11 @@ export const searchTieredTool: ToolDefinition = {
               // more varied and noisier than a curated statute, so an unranked list
               // here is where the "not very relevant" impression came from.
               const relevance = claimQuoteRelevance(parsed.query, String(hit.text ?? ''));
-              tiers.mcp.push({ ...hit, ...(relevance !== undefined ? { relevance } : {}) });
+              tiers.mcp.push({
+                ...hit,
+                text: trimToRelevantExcerpt(parsed.query, String(hit.text ?? '')),
+                ...(relevance !== undefined ? { relevance } : {}),
+              });
             }
           } catch (error) {
             warnings.push((error as Error).message);

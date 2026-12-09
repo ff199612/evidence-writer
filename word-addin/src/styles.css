@@ -615,3 +615,112 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 .doc-problem:hover { background: #fafafa; border-color: #ddd; }
 .doc-problem .badge { flex: 0 0 auto; }
 .doc-problem-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: #555; }
+
+/* ---- Co-write: target first, then a reviewable proposal ----------------- */
+.target-row { margin: 8px 0 4px; }
+.target-label {
+  display: block;
+  font-size: 11px;
+  color: #8a8a8a;
+  margin-bottom: 5px;
+}
+
+/* Original and replacement sit stacked so the change reads top-to-bottom. */
+.diff-block { margin-bottom: 8px; }
+.diff-label {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  margin-bottom: 3px;
+}
+.diff-label.removed { background: #fcebeb; color: #a32d2d; }
+.diff-label.added { background: #e1f5ee; color: #0f6e56; }
+
+.diff-text {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.diff-text.removed {
+  background: #fdf7f6;
+  color: #8a6b68;
+  text-decoration: line-through;
+  text-decoration-color: #d8b9b5;
+}
+.diff-text.added { background: #f4fbf8; color: #1f4d3f; }
+/* The replacement is editable: the author usually wants a small adjustment, not a
+   full regeneration. */
+.diff-text.added.editable {
+  width: 100%;
+  border: 1px solid #cfe6dd;
+  resize: vertical;
+  min-height: 70px;
+  font-family: inherit;
+}
+.diff-text.added.editable:focus { outline: 2px solid #b6ddd0; border-color: #9fd0c0; }
+
+/* ---- Ask: passage as context, thread as conversation -------------------- */
+.ask-context {
+  border-left: 3px solid #e2ded8;
+  padding: 6px 0 6px 9px;
+  margin-bottom: 10px;
+  background: #fbfaf9;
+  border-radius: 0 5px 5px 0;
+}
+.ask-context-label {
+  display: block;
+  font-size: 10.5px;
+  color: #9a938a;
+  margin-bottom: 3px;
+}
+.ask-context p { margin: 0; font-size: 12px; line-height: 1.6; color: #5a5550; }
+
+.ask-log { margin-bottom: 10px; }
+
+.ask-message { margin-bottom: 10px; }
+.ask-role {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #9a938a;
+  margin-bottom: 2px;
+}
+.ask-message p {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.ask-message.user p { background: #f3f1ee; color: #3a3a3a; }
+.ask-message.assistant p { background: #fff; border: 1px solid var(--line); color: #333; }
+
+.ask-compose-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* Quote toggle: a text link, not a button — it should not compete with the card's
+   verdict badges for attention. */
+.quote-toggle {
+  display: inline-block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #9a938a;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.quote-toggle:hover { color: var(--accent); }

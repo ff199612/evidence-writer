@@ -16,6 +16,9 @@ import type {
 } from './types';
 import './styles.css';
 
+/** Characters of a quote shown before offering an expand toggle. */
+const QUOTE_PREVIEW = 120;
+
 const VERDICT_LABEL: Record<Verdict, string> = {
   support: '支持',
   contradict: '不支持',
@@ -94,21 +97,9 @@ function sourceStrength(card: EvidenceCardView): { label: string; className: str
 }
 
 /**
- * Interleave candidates from every tier instead of concatenating then truncating.
- *
- * `Object.values(tiers).flat().slice(0, 6)` took the first six rows in object order
- * (project → general → mcp → sag → web), so a general library holding six matches
- * filled every slot and the MCP and web results were silently dropped. The pane then
- * looked as though only the local library had been searched.
- *
- * One round per tier keeps each source represented; leftover slots are filled by
- * the remaining rows in order.
- */
-/**
  * Describe which tiers the candidate list actually came from.
  *
- * The header used to read "本地候选 N" no matter what, which read as "the MCP and web
- * tiers were not consulted" even when they had returned rows.
+ * A hard-coded "本地候选 N" made an all-local list and a mixed list look identical.
  */
 function tierBreakdown(hits: SearchHit[]): string {
   const counts = new Map<string, number>();
@@ -118,25 +109,6 @@ function tierBreakdown(hits: SearchHit[]): string {
   }
   const parts = [...counts.entries()].map(([key, count]) => `${TIER_LABEL[key] ?? key} ${count}`);
   return parts.length ? parts.join(' · ') : `候选 ${hits.length}`;
-}
-
-function mergeCandidates(
-  tiers: Partial<Record<string, SearchHit[]>>,
-  limit: number,
-): SearchHit[] {
-  const order: Array<keyof typeof tiers> = ['project', 'general', 'mcp', 'sag', 'web'];
-  const queues = order.map((key) => [...(tiers[key] ?? [])]);
-  const merged: SearchHit[] = [];
-  let progressed = true;
-  while (merged.length < limit && progressed) {
-    progressed = false;
-    for (const queue of queues) {
-      if (merged.length >= limit) break;
-      const next = queue.shift();
-      if (next) { merged.push(next); progressed = true; }
-    }
-  }
-  return merged;
 }
 
 /**
@@ -160,6 +132,51 @@ function Spinner({ label }: { label?: string }) {
   );
 }
 
+/**
+ *
+ * Two earlier versions were wrong in opposite ways. Concatenating then truncating
+ * (`Object.values(tiers).flat().slice(0, 6)`) took the first six rows in object
+ * order, so one talkative tier filled the budget and the rest vanished. Pure
+ * round-robin fixed that but ignored relevance, so a 10% row could outrank an 84% one
+ * just because its tier came earlier in the rotation.
+ *
+ * Here relevance decides order, with one guaranteed slot per tier so a single strong
+ * library cannot hide the others entirely.
+ */
+function mergeCandidates(
+  tiers: Partial<Record<string, SearchHit[]>>,
+  limit: number,
+): SearchHit[] {
+  const order = ['project', 'general', 'mcp', 'sag', 'web'];
+  const relevanceOf = (hit: SearchHit): number => hit.relevance ?? -1;
+
+  const pools = order
+    .map((key) => ({ key, rows: [...(tiers[key] ?? [])].sort((a, b) => relevanceOf(b) - relevanceOf(a)) }))
+    .filter((pool) => pool.rows.length > 0);
+
+  const picked: SearchHit[] = [];
+  // Reserve the best row of the first tiers whose best row is genuinely relevant,
+  // so the list cannot be all-one-source while another tier found something useful.
+  const best = pools
+    .map((pool) => ({ pool, top: pool.rows[0] }))
+    .filter((entry) => relevanceOf(entry.top) > 0)
+    .sort((a, b) => relevanceOf(b.top) - relevanceOf(a.top));
+  for (const entry of best) {
+    if (picked.length >= Math.max(1, Math.min(limit - 1, best.length))) break;
+    picked.push(entry.top);
+    entry.pool.rows.shift();
+  }
+
+  // Fill the remainder strictly by relevance across all tiers.
+  const rest = pools.flatMap((pool) => pool.rows).sort((a, b) => relevanceOf(b) - relevanceOf(a));
+  for (const hit of rest) {
+    if (picked.length >= limit) break;
+    picked.push(hit);
+  }
+
+  return picked.sort((a, b) => relevanceOf(b) - relevanceOf(a)).slice(0, limit);
+}
+
 export default function App() {
   const [apiInput, setApiInput] = useState(getApiBase());
   const [connected, setConnected] = useState<boolean | null>(null);
@@ -175,6 +192,21 @@ export default function App() {
   const [busy, setBusy] = useState<Action | 'write' | null>(null);
   /** Candidate retrieval is silent otherwise: external tiers can take seconds. */
   const [searching, setSearching] = useState(false);
+  /**
+   * Pending co-write result.
+   *
+   * Held here instead of jumping to the generic write-back panel so the author can
+   * compare against the original in place and accept or reject without leaving the
+   * instruction they just typed. `mode` records where it will land.
+   */
+  const [pendingEdit, setPendingEdit] = useState<{
+    text: string;
+    original: string;
+    mode: WriteMode;
+    warning?: string;
+  } | null>(null);
+  /** Card ids whose full quote is expanded; long statute articles are clipped by default. */
+  const [expandedQuotes, setExpandedQuotes] = useState<number[]>([]);
   /** Full-document verification result; rendered in the evidence-card column. */
   const [docResult, setDocResult] = useState<DocumentVerifyResponse | null>(null);
   const [message, setMessage] = useState('');
@@ -422,12 +454,20 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
+  /**
+   * Generate a co-written edit and hold it as a pending proposal.
+   *
+   * The previous flow handed the text to the generic write-back panel, which asked
+   * the author to choose a landing position again after they had already chosen one.
+   * Here the target is fixed by `mode` when the request goes out, the original stays
+   * on screen for comparison, and accepting applies it during a single step.
+   */
   const runCowrite = async (mode: WriteMode = 'replace') => {
     if (!instruction.trim()) { setError('请先填写改写指令'); return; }
-    setBusy('cowrite'); setError(''); setMessage('');
+    setBusy('cowrite'); setError(''); setMessage(''); setPendingEdit(null);
     try {
       const ctx = await getSelectionContext();
-      if (mode === 'replace' && !ctx.selection) { setError('替换模式需要选中文字'); return; }
+      if (mode === 'replace' && !ctx.selection) { setError('替换模式需要先选中文字'); return; }
       const data = await cowrite({
         instruction: instruction.trim(),
         selection: ctx.selection,
@@ -436,11 +476,35 @@ export default function App() {
         mode,
         ...verifyOptions(),
       });
-      if (!data.ok || !data.text) { setError(data.error || data.refusal || data.warning || '人机双写未生成内容'); return; }
+      if (!data.ok || !data.text) {
+        setError(data.error || data.refusal || data.warning || '人机双写未生成内容');
+        return;
+      }
       setResult({ ok: true, claim: ctx.selection, verdict: 'qualify', evidenceCards: data.evidenceCards ?? [] });
-      setInstruction(data.text);
-      setMessage('生成完成，请在下方回填（保留原文可对照）');
-      setAction('write');
+      setPendingEdit({
+        text: data.text,
+        original: ctx.selection,
+        mode,
+        ...(data.warning ? { warning: data.warning } : {}),
+      });
+    } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
+  };
+
+  /** Apply the pending edit exactly where the request targeted. */
+  const acceptPendingEdit = async () => {
+    if (!pendingEdit) return;
+    setBusy('write'); setError(''); setMessage('');
+    try {
+      if (pendingEdit.mode === 'replace') {
+        await replaceSelectionIfUnchanged(pendingEdit.text, pendingEdit.original);
+      } else {
+        await applyWrite(pendingEdit.text, pendingEdit.mode);
+      }
+      setMessage('已写入 Word 文档');
+      setPendingEdit(null);
+      setAction(null);
+      setInstruction('');
+      await refreshSelection();
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
@@ -889,7 +953,26 @@ export default function App() {
                     <p className="card-locator">§ {card.sourceHeading}</p>
                   )}
 
-                  <blockquote>{card.quote}</blockquote>
+                  {/* Quote is capped so one verbose article cannot fill the pane. The
+                      full text stays one click away; the card's job is to show the
+                      matched clause, not to reproduce the statute. */}
+                  <blockquote>
+                    {expandedQuotes.includes(card.id) || card.quote.length <= QUOTE_PREVIEW
+                      ? card.quote
+                      : `${card.quote.slice(0, QUOTE_PREVIEW).trimEnd()}…`}
+                  </blockquote>
+                  {card.quote.length > QUOTE_PREVIEW && (
+                    <button
+                      className="link quote-toggle"
+                      onClick={() => setExpandedQuotes((current) => (
+                        current.includes(card.id)
+                          ? current.filter((id) => id !== card.id)
+                          : [...current, card.id]
+                      ))}
+                    >
+                      {expandedQuotes.includes(card.id) ? '收起引用' : `展开全文（${card.quote.length} 字）`}
+                    </button>
+                  )}
 
                   {/* Why this passage matters to the claim is the single most useful line
                       on a card, so it sits directly under the quote. */}
@@ -991,31 +1074,130 @@ export default function App() {
 
       {action === 'cowrite' && (
         <section className="panel">
-          <h2>人机双写 · 改写指令</h2>
-          <textarea
-            className="instruction-input"
-            placeholder="例如：压缩成一句 / 补一段证据支撑 / 改成公文语体"
-            value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
-          />
-          <div className="actions wrap">
-            <button disabled={busy !== null || !instruction.trim()} onClick={() => void runCowrite('replace')}>改写选中区</button>
-            <button disabled={busy !== null || !instruction.trim()} onClick={() => void runCowrite('insert_after')}>插到选中后</button>
-            <button disabled={busy !== null || !instruction.trim()} onClick={() => void runCowrite('insert_before')}>插到选中前</button>
-            <button disabled={busy !== null || !instruction.trim()} onClick={() => void runCowrite('append')}>追加文末</button>
+          <div className="row">
+            <h2>人机双写</h2>
+            <span className="source">{pendingEdit ? '待确认' : '选目标位置后生成'}</span>
           </div>
+
+          {!pendingEdit && (
+            <>
+              <textarea
+                className="instruction-input"
+                placeholder="例如：压缩成一句 / 补一句证据支撑 / 改成公文语体"
+                value={instruction}
+                onChange={(event) => setInstruction(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && instruction.trim()) {
+                    void runCowrite('replace');
+                  }
+                }}
+              />
+              {/* Target first, generation second. Picking "替换选中区" after the text
+                  arrives meant reading the result without knowing where it would land. */}
+              <div className="target-row">
+                <span className="target-label">写入位置</span>
+                <div className="actions wrap">
+                  <button
+                    className="ghost small"
+                    disabled={busy !== null || !instruction.trim() || !selection}
+                    onClick={() => void runCowrite('replace')}
+                  >替换选中区</button>
+                  <button
+                    className="ghost small"
+                    disabled={busy !== null || !instruction.trim() || !selection}
+                    onClick={() => void runCowrite('insert_after')}
+                  >插到选中后</button>
+                  <button
+                    className="ghost small"
+                    disabled={busy !== null || !instruction.trim() || !selection}
+                    onClick={() => void runCowrite('insert_before')}
+                  >插到选中前</button>
+                  <button
+                    className="ghost small"
+                    disabled={busy !== null || !instruction.trim()}
+                    onClick={() => void runCowrite('append')}
+                  >追加文末</button>
+                </div>
+              </div>
+              <p className="note">Ctrl+Enter 以「替换选中区」生成</p>
+            </>
+          )}
+
+          {pendingEdit && (
+            <>
+              {pendingEdit.original && pendingEdit.mode === 'replace' && (
+                <div className="diff-block">
+                  <span className="diff-label removed">原文</span>
+                  <p className="diff-text removed">{pendingEdit.original}</p>
+                </div>
+              )}
+              <div className="diff-block">
+                <span className="diff-label added">
+                  {pendingEdit.mode === 'replace' ? '改为' : '新增'}
+                </span>
+                <textarea
+                  className="diff-text added editable"
+                  value={pendingEdit.text}
+                  onChange={(event) => setPendingEdit({ ...pendingEdit, text: event.target.value })}
+                />
+              </div>
+              {pendingEdit.warning && <p className="note warn">{pendingEdit.warning}</p>}
+              <div className="actions wrap">
+                <button disabled={busy !== null || !pendingEdit.text.trim()} onClick={() => void acceptPendingEdit()}>
+                  {pendingEdit.mode === 'replace' ? '接受并替换' : '接受并插入'}
+                </button>
+                <button className="ghost" disabled={busy !== null} onClick={() => setPendingEdit(null)}>放弃</button>
+                <button
+                  className="ghost"
+                  disabled={busy !== null || !instruction.trim()}
+                  onClick={() => void runCowrite(pendingEdit.mode)}
+                >重新生成</button>
+              </div>
+              <p className="note">写入位置：{pendingEdit.mode === 'replace' ? '替换选中区' : pendingEdit.mode === 'insert_after' ? '选中之后' : pendingEdit.mode === 'insert_before' ? '选中之前' : '文末'}</p>
+            </>
+          )}
         </section>
       )}
 
       {action === 'ask' && (
         <section className="panel">
-          <h2>就选中内容提问</h2>
-          <AskBox busy={busy === 'ask'} onSubmit={(question) => void runAsk(question)} />
-          <div className="ask-log">
-            {messages.map((item, index) => (
-              <div key={index} className={`ask-bubble ${item.role}`}>{item.content}</div>
-            ))}
+          <div className="row">
+            <h2>就选中内容提问</h2>
+            {messages.length > 0 && (
+              <button className="link" onClick={() => setMessages([])}>清空对话</button>
+            )}
           </div>
+
+          {/* The passage is context, not a citation. Showing it makes clear what the
+              answer is grounded in; labelling that role stops the author from
+              assuming the answer is quotable because the selection was sent. */}
+          {selection && (
+            <div className="ask-context">
+              <span className="ask-context-label">选段 · 仅作背景，不作引用</span>
+              <p>{selection.length > 180 ? `${selection.slice(0, 180)}…` : selection}</p>
+            </div>
+          )}
+
+          <div className="ask-log">
+            {messages.length === 0 && (
+              <p className="muted">
+                {selection
+                  ? '问题会连同当前勾选的证据一起发送，回答需挂可回验的引用。'
+                  : '先在文档中选中一段文字，提问会带上该段的背景与已检索到的证据。'}
+              </p>
+            )}
+            {messages.map((item, index) => (
+              <div key={index} className={`ask-message ${item.role}`}>
+                <span className="ask-role">{item.role === 'user' ? '你' : '证据助手'}</span>
+                <p>{item.content}</p>
+              </div>
+            ))}
+            {busy === 'ask' && (
+              <div className="loading-row"><Spinner label="正在检索证据并作答…" /></div>
+            )}
+          </div>
+
+          <AskBox busy={busy === 'ask'} onSubmit={(question) => void runAsk(question)} />
         </section>
       )}
 
@@ -1048,17 +1230,31 @@ export default function App() {
 
 function AskBox({ busy, onSubmit }: { busy: boolean; onSubmit: (question: string) => void }) {
   const [value, setValue] = useState('');
+  const submit = () => {
+    if (busy || !value.trim()) return;
+    onSubmit(value.trim());
+    setValue('');
+  };
   return (
-    <div className="ask-box">
-      <input
+    <div className="ask-compose">
+      <textarea
+        className="instruction-input"
         value={value}
-        placeholder="输入问题…"
+        placeholder="例如：这段关于合规风险的表述，证据是否充分？"
         onChange={(event) => setValue(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' && value.trim() && !busy) { onSubmit(value.trim()); setValue(''); }
+          // Ctrl/Cmd+Enter sends; plain Enter inserts a newline so a multi-part
+          // question is not submitted halfway through.
+          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+            event.preventDefault();
+            submit();
+          }
         }}
       />
-      <button disabled={busy || !value.trim()} onClick={() => { onSubmit(value.trim()); setValue(''); }}>提问</button>
+      <div className="ask-compose-foot">
+        <span className="note">Ctrl+Enter 发送</span>
+        <button disabled={busy || !value.trim()} onClick={submit}>提问</button>
+      </div>
     </div>
   );
 }
