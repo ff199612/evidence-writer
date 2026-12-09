@@ -224,6 +224,10 @@ export default function App() {
    * cannot isolate the contradiction they need to act on, nor check whether the
    * 通用库 and 联网 tiers agree. Persisted so the choice survives a re-verify.
    */
+  /** Ask without carrying the selection, for document-level questions. */
+  const [askWithoutSelection, setAskWithoutSelection] = useState(false);
+  /** How the last verification was performed; shown above the counts. */
+  const [verifyNote, setVerifyNote] = useState('');
   const [verdictFilter, setVerdictFilter] = useState<Verdict | 'all'>(
     () => (localStorage.getItem('evidence-writer:verdict-filter') as Verdict | null) ?? 'all',
   );
@@ -471,16 +475,56 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
+  /**
+   * One-line account of how the verdict was reached, mirroring the web panel.
+   *
+   * The web panel has always shown this; the add-in only said "核验完成", which left the
+   * author unable to tell a genuine absence of evidence from a search that never ran,
+   * or a local hit from a web fallback. Each clause answers a question the author
+   * would otherwise have to ask: how much evidence, how much was discarded, did it
+   * use the manuscript itself, how many passages were examined, was the web consulted,
+   * and did any MCP source fail.
+   */
+  const describeVerify = (response: VerifyResponse): string => {
+    const cards = response.evidenceCards ?? [];
+    const independent = cards.filter((card) => !card.selfReference).length;
+    const considered = response.passagesConsidered ?? [];
+    const webHits = considered.filter((item) => item.sourceKind === 'web').length;
+    const search = response.search;
+    const parts: string[] = [];
+    if (response.verdict) parts.push(VERDICT_LABEL[response.verdict] ?? response.verdict);
+    parts.push(`独立证据 ${independent}`);
+    if ((response.rejected?.length ?? 0) > 0) parts.push(`丢弃 ${response.rejected?.length}`);
+    if (independent < cards.length) parts.push(`本稿自引 ${cards.length - independent}`);
+    if (considered.length > 0) parts.push(`已查 ${considered.length}${webHits ? `（联网 ${webHits}）` : ''}`);
+    if (search?.rewritten?.length) parts.push(`改写 ${Math.min(search.rewritten.length, 4)} 角度`);
+    if (search?.semanticHits) parts.push(`语义召回 ${search.semanticHits}`);
+    // External tiers are gated: "0 external snippets" may mean "never asked", which is
+    // a different problem from "asked and got nothing". Say which one happened.
+    const gate = search?.externalGate;
+    if (gate) {
+      if (!gate.consulted) parts.push(`未问外部（${gate.reason.slice(0, 18)}）`);
+      else if (!search?.mcp?.length) parts.push('已问外部 · 无可用来源');
+    }
+    if (search?.mcp?.length) {
+      const hits = search.mcp.reduce((sum, item) => sum + (item.hits ?? 0), 0);
+      const failures = search.mcp.filter((item) => item.error).length;
+      parts.push(`外部 ${search.mcp.length} 源 ${hits} 命中${failures ? ` · ${failures} 源异常` : ''}`);
+    }
+    if (response.cache?.hit) parts.push('缓存命中');
+    return parts.join(' · ');
+  };
+
   const runVerify = async () => {
     if (!selection) { setError('请先在 Word 中选中要核验的句子'); return; }
     setBusy('verify');
-    setError(''); setMessage(''); setResult(null);
+    setError(''); setMessage(''); setResult(null); setVerifyNote('');
     try {
       const response = await verifyClaim(selection, verifyOptions());
       setResult(response);
-      const cacheTag = response.cache?.hit ? '命中核验缓存' : '核验完成';
-      const webUsed = response.passagesConsidered?.some((item) => item.sourceKind === 'web') ?? false;
-      setMessage(`${cacheTag}${webUsed ? ' · 已使用联网核查，需人工复核' : ''}`);
+      const note = describeVerify(response);
+      setVerifyNote(note);
+      setMessage(note);
       void refreshConflicts(project?.id ?? draftId ?? undefined);
     } catch (cause) {
       setError((cause as Error).message);
@@ -521,13 +565,14 @@ export default function App() {
     // Echo the passage the question is about. The thread outlives the selection —
     // the author moves the cursor while reading — so a bare question later reads as
     // if it came from nowhere.
-    const shownQuestion = selection
-      ? `针对选段「${selection.slice(0, 120)}${selection.length > 120 ? '…' : ''}」：${question}`
+    const carried = askWithoutSelection ? '' : selection;
+    const shownQuestion = carried
+      ? `针对选段「${carried.slice(0, 120)}${carried.length > 120 ? '…' : ''}」：${question}`
       : question;
     setMessages((current) => [...current, { role: 'user', content: shownQuestion }]);
     try {
       const data = await askQuestion(question, {
-        selectionText: selection || undefined,
+        selectionText: carried || undefined,
         messages: messages.slice(-6),
         ...verifyOptions(),
       });
@@ -1073,6 +1118,8 @@ export default function App() {
             qualify: ranked.filter((card) => card.verdict === 'qualify').length,
             unclear: ranked.filter((card) => card.verdict === 'unclear').length,
           };
+          /** Cards whose cited source changed after the citation was made. */
+          const staleCount = ranked.filter((card) => card.stale).length;
 
           return (
             <>
@@ -1167,6 +1214,18 @@ export default function App() {
                     </div>
                   )}
                 </div>
+              )}
+
+              {/* Pinned above the counts, as on the web panel: this answers "what did
+                  the verifier actually do", which is a different question from "how
+                  many cards of each verdict came back". */}
+              {verifyNote && <div className="verify-note">{verifyNote}</div>}
+
+              {/* A cited source that has since been re-indexed no longer says what it
+                  said when it was cited. Silence here would present a stale quote as
+                  current evidence. */}
+              {staleCount > 0 && (
+                <div className="stale-banner">⚠ {staleCount} 条引用的来源已变更，建议重新核验</div>
               )}
 
               {/* Verdict summary doubles as the filter. Counts first, because the
@@ -1514,8 +1573,20 @@ export default function App() {
               assuming the answer is quotable because the selection was sent. */}
           {selection && (
             <div className="ask-context">
-              <span className="ask-context-label">选段 · 仅作背景，不作引用</span>
-              <p>{selection.length > 180 ? `${selection.slice(0, 180)}…` : selection}</p>
+              <div className="row">
+                <span className="ask-context-label">选段 · 仅作背景，不作引用</span>
+                {/* The author may want to ask a document-level question without the
+                    passage colouring the answer. Clearing it here does not touch the
+                    Word selection — only what this question carries. */}
+                {askWithoutSelection ? (
+                  <button className="link small" onClick={() => setAskWithoutSelection(false)}>恢复选段</button>
+                ) : (
+                  <button className="link small" onClick={() => setAskWithoutSelection(true)}>清除选段</button>
+                )}
+              </div>
+              {!askWithoutSelection && (
+                <p>{selection.length > 180 ? `${selection.slice(0, 180)}…` : selection}</p>
+              )}
             </div>
           )}
 

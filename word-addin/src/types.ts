@@ -74,7 +74,19 @@ export interface VerifyResponse {
   evidenceCards?: EvidenceCardView[];
   rejected?: unknown[];
   cache?: { hit: boolean };
-  passagesConsidered?: Array<{ sourceKind?: string; path?: string; url?: string }>;
+  passagesConsidered?: Array<{ sourceKind?: string; path?: string; url?: string; selfReference?: boolean }>;
+  /** How retrieval was performed. The web panel has shown this all along; without it
+   *  a "0 cards" result is indistinguishable from "never searched", so the author
+   *  cannot tell a genuine absence of evidence from a query that found nothing. */
+  search?: {
+    query: string;
+    keywords: string[];
+    hops?: number;
+    rewritten?: string[];
+    semanticHits?: number;
+    externalGate?: { consulted: boolean; reason: string; independentLocal: number };
+    mcp?: Array<{ name: string; hits: number; queries: number; merged?: number; error?: string }>;
+  };
 }
 
 export interface SearchHit {
