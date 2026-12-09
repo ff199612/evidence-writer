@@ -3,6 +3,39 @@
 在 Windows 桌面 Word 里直接划词核验、改写、人机双写，并在任务窗格实时显示证据卡片。
 证据链、回验、缓存和模型调用全部由本机 Evidence Writer 服务完成；网页端退居项目管理后台。
 
+## 双宿主架构：浏览器沙箱优先，Word 平移
+
+同一份任务窗格代码跑在两种宿主上，靠 `word.ts` 里的 `HostKind` 分流：
+
+| 宿主 | 进入方式 | 文档来源 | 用途 |
+| --- | --- | --- | --- |
+| `word` | Word 内「Evidence Writer → 证据核验」 | Office.js / Word 文档对象 | 生产环境 |
+| `plain` | 浏览器打开 `taskpane.html?shell=plain` | 页面内 `contenteditable` 沙箱文档 | 开发验证、功能演示 |
+| `none` | 其他入口 | 无 | 给出明确提示，不白屏 |
+
+设计意图：**先在浏览器里把交互与回写链路跑通，再原样迁到 Word**。
+因为两态共用同一套面板组件、同一套 API 调用、同一套标记逻辑，
+浏览器里验证通过的行为在 Word 里就是同一份代码，不存在「网页能跑、插件不能跑」的漂移。
+
+沙箱模式额外提供两个演练按钮（仅在 `plain` 下出现）：
+「演练：高亮+批注」不调用模型，直接验证 `markSelection` 的回写链路；
+「清除标记」验证 `clearMarks`。这样在模型未配置时也能证明写回是通的。
+
+## 当前文档 ↔ 项目库
+
+任务窗格顶部有「当前文档 · 项目」面板，把正在编辑的 Word 文件与网页端的项目绑定：
+
+| 状态 | 含义 |
+| --- | --- |
+| 未关联 | 打开 Word 只做查找，不创建项目（避免开一次 Word 就多一个空项目） |
+| 已关联 | 点了「纳入项目库」后，文档路径写入项目，重开仍对应同一个项目 |
+
+绑定后到网页端「项目」页上传材料，核验时「项目库」一档就只来自该项目。
+「解除关联」只断开路径，项目与材料仍留在网页端。
+
+接口：`POST /api/projects/resolve`（`create:false` 纯查找）、`POST /api/projects/detach`。
+详见 [word-project-binding.md](./word-project-binding.md)。
+
 ## 功能范围
 
 - **常驻选区操作条**：在 Word 中选中文字，任务窗格顶部的六个动作自动激活：
@@ -36,13 +69,53 @@ npm run build:addin
 启动服务：`npm run web`（默认 `http://127.0.0.1:5173`）。插件页面由同一服务托管在
 `/word-addin/taskpane.html`，API 同源，无需 CORS。
 
+**插件可脱离网页端独立运行。** 只需本机服务进程 + `word-addin-dist/` 构建产物，
+不必构建 `web-dist/`；此时访问 `/` 会自动跳转到任务窗格。只做插件调试时：
+
+```bash
+npm run build && npm run build:addin && npm run web
+```
+
+模型只需配一次（写入运行时配置，无需重启）：`PUT /api/model`
+传 `{baseUrl, apiKey, model}` 即可，之后 `/api/verify` 立即可用。
+
+**先验沙箱，再验 Word**（推荐顺序）：
+
+1. 浏览器打开 `http://127.0.0.1:5173/word-addin/taskpane.html?shell=plain`
+   —— 左侧出现沙箱文档，右上是任务窗格本体。
+2. 划选一句 → 确认右侧「选中文字」同步、证据卡片自动出现。
+3. 点「演练：高亮+批注」→ 确认左侧文字变色、提示出现；再点「清除标记」→ 确认复原。
+4. 以上三步在浏览器里全绿，说明面板渲染、API 连通、回写逻辑都没问题，
+   剩下的差异只可能在 Office.js 宿主侧，排查范围立刻收窄。
+
 若 5173 被占用，用 `WEB_PORT=5180 npm run web` 启动，并把 `word-addin/manifest.xml`
 里所有 `5173` 替换为实际端口（SourceLocation、3 个图标 URL、TaskPaneUrl，共 5 处）。
 
-在 Word 中：插入 → 我的加载项 → 上传我的加载项 → 选择 `word-addin/manifest.xml`。
-加载成功后功能区出现「Evidence Writer」选项卡，点「证据核验」打开任务窗格。
+> 你的 Word 版本（16.0 / Build 20625）不一定显示 `文件 → 获取加载项`。
+> 最稳的办法是用标题栏搜索框；三个入口打开的是同一个「Office 加载项」对话框。
 
-> 公司环境禁用「上传我的加载项」时，可由 IT 将 `word-addin/` 放到受信任网络共享目录后部署 manifest。
+**入口 A（最稳）**：点标题栏中间的 `搜索` 框（或按 `Alt+Q`），输入 `加载项`，
+在结果里选 `获取加载项` 或 `管理加载项` → 切到 `共享文件夹` → 选 `Evidence Writer` → `添加`。
+如果进到的是 `我的加载项`，先点 `刷新`。
+
+**入口 B**：`开始` → 功能区最右侧 `加载项` → `更多加载项`。
+「加载项」按钮在「开始」页，不在「插入」页。
+
+**入口 C**：`文件` → `获取加载项`（仅部分版本显示，没有就跳过）。
+
+打开后功能区出现「Evidence Writer」选项卡，点「证据核验」打开任务窗格。
+
+**本机旁加载状态**：已通过受信任共享目录 `\\127.0.0.1\EvidenceAddin` 部署，
+注册表键 `HKCU:\Software\Microsoft\Office\16.0\Wef\TrustedCatalogs\{7b4e9c21-3f5a-4d8e-b6c1-2a9e5f0d7c33}`
+（`Url=\\127.0.0.1\EvidenceAddin`，`Flags=1`）。
+若改完注册表或 manifest，必须**完全退出所有 Office 程序再重新打开 Word**，否则自定义选项卡不会出现。
+
+> **改 manifest 地址必须同时升 `<Version>`。** Office 按「ID + Version」缓存清单，
+> 地址变了但版本号没变，Word 会继续用缓存里旧地址，表现为「加载项错误：请确保你具有网络连接」。
+> 当前版本：`1.0.0.7`。
+
+> 公司环境禁用「上传我的加载项」时，可由 IT 将 manifest 放到受信任网络共享目录；
+> 用户在 `我的加载项` → `共享文件夹` 分组中点 `添加`。
 
 ## 使用流程
 
@@ -75,12 +148,25 @@ word-addin/
   manifest.xml        Office 加载项清单（功能区按钮）
   taskpane.html       任务窗格入口（本地 /office.js）
   public/office.js    内置 Office.js 运行时
+  public/microsoftajax.js            Office.js 依赖
+  public/word-win32-16.01.js         Office.js 宿主定义
+  public/zh-cn/office_strings.js     简体中文语言包
+  public/en-us/office_strings.js     英文语言包
   src/App.tsx         任务窗格 UI：选区操作条、六种动作、实时卡片
   src/api.ts          调用 Evidence Writer HTTP API
-  src/word.ts         Office.js 选区/前后文/回填/高亮/批注/书签
+  src/word.ts         宿主抽象：word / plain 两态共用的选区、回填、高亮、批注、书签
   src/types.ts        API 返回类型
   src/styles.css      样式
   public/icon*.png    功能区图标
 ```
 
+> office.js 是「加载器」，运行时会再拉取 microsoftajax.js、宿主定义与语言包。
+> 这 4 个文件必须与 office.js 放在同一站点下（`public/`），缺任何一个都会导致
+> 「Neither the locale ... are supported」或「MicrosoftAjax.js is not loaded」，
+> 表现为任务窗格空白或只显示图标。
+
 构建产物输出到 `word-addin-dist/`，由主 Express 服务挂载在 `/word-addin/`，已加入 `.gitignore`。
+
+注意 `vite.config.ts` 里剥掉 `type="module"` 时必须保留 `defer`，否则打包脚本会在
+`<div id="root">` 解析前执行，触发 React error #299（Target container is not a
+DOM element），任务窗格同样只显示图标。

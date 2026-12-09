@@ -1,6 +1,6 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { ZodError } from 'zod';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFile, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileHash, parseSightings, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
@@ -190,6 +190,18 @@ export function createWebApp(
 ) {
   const app = express();
   app.disable('x-powered-by');
+  // Request trace for the add-in: when a pane renders blank there is otherwise no
+  // way to tell "Word never asked for the page" from "the page loaded and failed".
+  // Only paths under /word-addin are logged, so API chatter stays out of the file.
+  const addinTraceLog = process.env.EVIDENCE_WRITER_ADDIN_LOG;
+  if (addinTraceLog) {
+    app.use((req, res, next) => {
+      if (!req.path.startsWith('/word-addin')) { next(); return; }
+      const stamp = new Date().toISOString();
+      appendFile(addinTraceLog, `${stamp} ${req.method} ${req.originalUrl} host=${req.headers.host ?? '-'} ua=${(req.headers['user-agent'] ?? '-').slice(0, 80)}\n`, () => undefined);
+      next();
+    });
+  }
   // Hardening comes first: a rejected Host/token must not reach any handler.
   const security = loadSecuritySettings();
   app.use(hostGuard(security));
@@ -758,6 +770,28 @@ export function createWebApp(
   }));
 
   /** Projects are editable drafts; each one owns exactly one project-scoped evidence library. */
+  /**
+   * Receive a diagnostic line from the add-in's WebView.
+   *
+   * When the task pane shows nothing there is no way to read its console, so the
+   * page posts what it saw here and the same file the request trace uses records
+   * it. Deliberately tiny and unauthenticated-but-loopback-only: it carries no
+   * user content, only host/version/error strings.
+   */
+  app.post('/api/client-log', wrap(async (req, res) => {
+    const target = process.env.EVIDENCE_WRITER_ADDIN_LOG;
+    if (target) {
+      const entry = JSON.stringify({
+        at: new Date().toISOString(),
+        kind: String(req.body?.kind ?? 'info').slice(0, 40),
+        message: String(req.body?.message ?? '').slice(0, 2000),
+        detail: typeof req.body?.detail === 'string' ? req.body.detail.slice(0, 4000) : undefined,
+      });
+      appendFile(target, `${entry}\n`, () => undefined);
+    }
+    res.json({ ok: true });
+  }));
+
   app.get('/api/projects', wrap(async (_req, res) => {
     res.json({ ok: true, projects: store.listProjects() });
   }));
@@ -767,6 +801,65 @@ export function createWebApp(
     const draft = store.createDraft(title, String(req.body?.content ?? ''));
     const project = store.getProject(draft.id)!;
     res.json({ ok: true, project });
+  }));
+
+  /**
+   * Resolve the project bound to a Word document.
+   *
+   * The add-in knows only the open file's name and path — never a draft id. With
+   * `create=false` this is a pure lookup so the pane can show "已关联 / 未关联"
+   * without silently creating empty projects just because someone opened Word.
+   */
+  app.post('/api/projects/resolve', wrap(async (req, res) => {
+    const sourcePath = String(req.body?.sourcePath ?? '').trim();
+    const title = String(req.body?.title ?? '').trim();
+    const create = req.body?.create === true;
+    if (!sourcePath && !title) {
+      res.status(400).json({ ok: false, error: '请提供文档路径或标题' });
+      return;
+    }
+
+    if (sourcePath) {
+      const bound = (store.listProjects(500)).find((project) => project.sourcePath === sourcePath);
+      if (bound) { res.json({ ok: true, project: bound, created: false }); return; }
+      // A path that is not bound means the document is not part of any project.
+      // Falling through to a title match here would re-attach a document the user
+      // just detached, so a pure lookup stops at the bound-path test.
+      if (!create) { res.json({ ok: true, project: null, created: false }); return; }
+    } else if (!create) {
+      // No path and no willingness to create: the most a lookup can do is report
+      // a same-titled project so the pane can offer it.
+      const byTitleOnly = title ? store.findProjectByTitle(title) : undefined;
+      res.json({ ok: true, project: byTitleOnly ?? null, created: false });
+      return;
+    }
+
+    const byTitle = title ? store.findProjectByTitle(title) : undefined;
+    if (byTitle) {
+      // Adopt the document into an existing same-named project instead of
+      // creating a duplicate: the user already made it in the web UI.
+      if (sourcePath && !byTitle.sourcePath) {
+        store.attachProjectSource(byTitle.id, sourcePath);
+        res.json({ ok: true, project: store.getProject(byTitle.id)!, created: false });
+        return;
+      }
+      res.json({ ok: true, project: byTitle, created: false });
+      return;
+    }
+
+    const project = store.findOrCreateProjectForSource(sourcePath, title || '未命名项目');
+    res.json({ ok: true, project, created: true });
+  }));
+
+  /** Detach the open document. The project and its uploaded materials stay in the web UI. */
+  app.post('/api/projects/detach', wrap(async (req, res) => {
+    const draftId = Number(req.body?.draftId ?? 0);
+    if (!store.getProject(draftId)) {
+      res.status(404).json({ ok: false, error: '项目不存在' });
+      return;
+    }
+    store.detachProjectSource(draftId);
+    res.json({ ok: true, project: store.getProject(draftId) });
   }));
 
   /** Uploaded documents become projects, with the source indexed into their bound library. */
@@ -1279,6 +1372,12 @@ export function createWebApp(
 
   if (options.addinDir) {
     app.use('/word-addin', express.static(options.addinDir));
+    // The add-in is a first-class client, not a sub-page of the management UI.
+    // When only the add-in is built, `/` has nothing to serve: send the user to
+    // the pane instead of failing with ENOENT.
+    if (!options.staticDir) {
+      app.get('/', (_req, res) => res.redirect('/word-addin/taskpane.html'));
+    }
   }
 
   if (options.staticDir) {

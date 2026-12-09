@@ -120,6 +120,8 @@ export interface ProjectView extends Draft {
   verifiedCount: number;
   contentLength: number;
   exportedAt: string;
+  /** The Word document this project is bound to, so the add-in can recognise it. */
+  sourcePath: string;
 }
 
 export type Verdict = 'support' | 'contradict' | 'qualify' | 'unclear';
@@ -992,6 +994,47 @@ export class Store {
     ).get(draftId) as Library | undefined;
   }
 
+  /**
+   * Find the project bound to a source document, creating one on first use.
+   *
+   * The Word add-in has no draft id: it only knows which file is open. Binding by
+   * `source_path` makes "one document = one project" hold across sessions, so the
+   * materials uploaded for a project stay attached to that document instead of
+   * piling into whichever draft happened to be newest.
+   */
+  findOrCreateProjectForSource(path: string, title: string): ProjectView {
+    const cleanPath = path.trim();
+    const cleanTitle = title.trim() || '未命名项目';
+    if (cleanPath) {
+      const existing = this.db.prepare(
+        'SELECT id FROM drafts WHERE source_path = ? LIMIT 1'
+      ).get(cleanPath) as { id: number } | undefined;
+      if (existing) return this.getProject(existing.id)!;
+    }
+    const draft = this.createDraft(cleanTitle, '', cleanPath ? { path: cleanPath, hash: '' } : undefined);
+    return this.getProject(draft.id)!;
+  }
+
+  /** First project whose title matches, for documents the add-in cannot path-identify. */
+  findProjectByTitle(title: string): ProjectView | undefined {
+    const clean = title.trim();
+    if (!clean) return undefined;
+    const row = this.db.prepare(
+      'SELECT id FROM drafts WHERE title = ? ORDER BY updated_at DESC LIMIT 1'
+    ).get(clean) as { id: number } | undefined;
+    return row ? this.getProject(row.id) : undefined;
+  }
+
+  /** Bind a document path to an existing project, so later opens resolve to it. */
+  attachProjectSource(draftId: number, sourcePath: string): void {
+    this.db.prepare('UPDATE drafts SET source_path = ? WHERE id = ?').run(sourcePath.trim(), draftId);
+  }
+
+  /** Detach a document from its project without deleting the project or its materials. */
+  detachProjectSource(draftId: number): void {
+    this.db.prepare("UPDATE drafts SET source_path = '' WHERE id = ?").run(draftId);
+  }
+
   listMcpSources(enabledOnly = false): McpSource[] {
     return (enabledOnly
       ? this.db.prepare('SELECT * FROM mcp_sources WHERE enabled = 1 ORDER BY id').all()
@@ -1642,6 +1685,7 @@ export class Store {
       verifiedCount: cards.filter((card) => card.epistemic_status === 'verified_fact').length,
       contentLength: draft.content.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length,
       exportedAt: draft.exported_at ?? '',
+      sourcePath: draft.source_path ?? '',
     };
   }
 
@@ -1661,6 +1705,7 @@ export class Store {
         verifiedCount: cards.filter((card) => card.epistemic_status === 'verified_fact').length,
         contentLength: draft.content.replace(/<[^>]+>/g, '').replace(/\s+/g, '').length,
         exportedAt: draft.exported_at ?? '',
+        sourcePath: draft.source_path ?? '',
       };
     });
   }
