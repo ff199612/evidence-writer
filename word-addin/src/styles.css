@@ -1026,3 +1026,35 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   line-height: 1.5;
   color: #7a5410;
 }
+
+/* While 问AI / 人机双写 is open the card column is not the task at hand. */
+.cards-panel-hidden {
+  display: none;
+}
+
+/* ---- Collapsible evidence cards ------------------------------------------ */
+/* With several results the column reads as a list of verdicts; the quote and its
+   actions are one click away. A collapsed card keeps its height down to a single
+   row so a whole verification fits on one screen. */
+.card-head.clickable {
+  cursor: pointer;
+  border-radius: 4px;
+}
+.card-head.clickable:hover {
+  background: #faf8f6;
+}
+.card-head.clickable:focus-visible {
+  outline: 2px solid #c94f4f;
+  outline-offset: 1px;
+}
+.card-caret {
+  margin-left: auto;
+  padding-left: 6px;
+  color: #a09890;
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.card-collapsed {
+  padding-bottom: 7px;
+}

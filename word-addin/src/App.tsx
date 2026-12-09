@@ -251,6 +251,15 @@ export default function App() {
   const [cowriteSnapshot, setCowriteSnapshot] = useState('');
   /** Card ids whose full quote is expanded; long statute articles are clipped by default. */
   const [expandedQuotes, setExpandedQuotes] = useState<number[]>([]);
+  /**
+   * Cards opened for detail. With two or more results the column defaults to a
+   * single line per card — verdict, source, relevance — so a whole verification fits
+   * on one screen and the distribution is readable at a glance. The web panel has
+   * always behaved this way; here every card rendered in full, which turned five
+   * results into a page of scrolling before the author could see any of them.
+   */
+  const [expandedCards, setExpandedCards] = useState<number[]>([]);
+
   /** Full-document verification result; rendered in the evidence-card column. */
   const [docResult, setDocResult] = useState<DocumentVerifyResponse | null>(null);
   const [message, setMessage] = useState('');
@@ -1081,7 +1090,11 @@ export default function App() {
         </section>
       )}
 
-      <section className="panel cards-panel">
+      {/* The card column belongs to verification. When 问AI or 人机双写 is open it is
+          either empty (nothing verified yet) or holds the previous sentence's cards,
+          and in both cases it pushes the panel the author is actually using off
+          screen. It returns as soon as that panel closes. */}
+      <section className={`panel cards-panel${action === 'ask' || action === 'cowrite' ? ' cards-panel-hidden' : ''}`}>
         {(() => {
           // Order by relevance alone, strongest first.
           //
@@ -1280,9 +1293,35 @@ export default function App() {
                 <p className="note">当前筛选下没有卡片。调整「来源」或点击判定标签取消筛选。</p>
               )}
 
-              {cards.length > 0 && visible.map((card, index) => (
-                <article key={`card-${card.id}`} className={`card ${card.lowRelevance ? 'weak' : ''}`}>
-                  <div className="card-head">
+              {cards.length > 0 && visible.map((card, index) => {
+                // Collapse only when there is more than one card: a single result has
+                // nothing to compare against, so opening it saves a click.
+                const collapsible = visible.length >= 2;
+                const open = !collapsible || expandedCards.includes(card.id);
+                const toggleCard = () => {
+                  if (!collapsible) return;
+                  setExpandedCards((current) => (
+                    current.includes(card.id)
+                      ? current.filter((id) => id !== card.id)
+                      : [...current, card.id]
+                  ));
+                };
+                return (
+                <article key={`card-${card.id}`} className={`card ${card.lowRelevance ? 'weak' : ''} ${open ? '' : 'card-collapsed'}`}>
+                  <div
+                    className={`card-head${collapsible ? ' clickable' : ''}`}
+                    role={collapsible ? 'button' : undefined}
+                    tabIndex={collapsible ? 0 : undefined}
+                    aria-expanded={collapsible ? open : undefined}
+                    title={collapsible ? (open ? '收起' : '展开引文与操作') : undefined}
+                    onClick={toggleCard}
+                    onKeyDown={(event) => {
+                      if (collapsible && (event.key === 'Enter' || event.key === ' ')) {
+                        event.preventDefault();
+                        toggleCard();
+                      }
+                    }}
+                  >
                     <span className="card-index">{index + 1}</span>
                     {/* Verdict sits beside relevance, not above it: a contradiction is
                         as relevant as a confirmation, and the number makes the order
@@ -1313,10 +1352,19 @@ export default function App() {
                       </span>
                     )}
                     {card.sourceKind === 'web' && card.url && (
-                      <a className="card-link" href={card.url} target="_blank" rel="noreferrer">原文 ↗</a>
+                      <a
+                        className="card-link"
+                        href={card.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                      >原文 ↗</a>
                     )}
+                    {collapsible && <span className="card-caret">{open ? '▾' : '▸'}</span>}
                   </div>
 
+                  {open && (
+                  <>
                   <p className="path" title={card.path}>{cardSource(card)}</p>
 
                   {/* The heading locates the quote inside a long document; without it a
@@ -1366,12 +1414,47 @@ export default function App() {
                       <p>{card.suggestion}</p>
                     </div>
                   )}
+                  </>
+                  )}
                 </article>
-              ))}
+                );
+              })}
 
-              {!cards.length && hits.length > 0 && hits.map((hit, index) => (
-                <article key={`hit-${hit.passageId ?? index}`} className="card local">
-                  <div className="card-head">
+              {!cards.length && hits.length > 0 && hits.map((hit, index) => {
+                // Candidates collapse on the same rule as verified cards. They were the
+                // worst offender: before any verification ran, every candidate rendered
+                // its full passage, so the column was several screens of text before the
+                // author had seen a single relevance score.
+                const hitKey = hit.passageId ?? -(index + 1);
+                const hitCollapsible = hits.length >= 2;
+                const hitOpen = !hitCollapsible || expandedCards.includes(hitKey);
+                const toggleHit = () => {
+                  if (!hitCollapsible) return;
+                  setExpandedCards((current) => (
+                    current.includes(hitKey)
+                      ? current.filter((id) => id !== hitKey)
+                      : [...current, hitKey]
+                  ));
+                };
+                return (
+                <article
+                  key={`hit-${hit.passageId ?? index}`}
+                  className={`card local${hitOpen ? '' : ' card-collapsed'}`}
+                >
+                  <div
+                    className={`card-head${hitCollapsible ? ' clickable' : ''}`}
+                    role={hitCollapsible ? 'button' : undefined}
+                    tabIndex={hitCollapsible ? 0 : undefined}
+                    aria-expanded={hitCollapsible ? hitOpen : undefined}
+                    title={hitCollapsible ? (hitOpen ? '收起引文' : '展开引文') : undefined}
+                    onClick={toggleHit}
+                    onKeyDown={(event) => {
+                      if (hitCollapsible && (event.key === 'Enter' || event.key === ' ')) {
+                        event.preventDefault();
+                        toggleHit();
+                      }
+                    }}
+                  >
                     <span className="card-index">{index + 1}</span>
                     <span className="pill">{TIER_LABEL[hit.tier ?? hit.source] ?? hit.source}</span>
                     {/* Candidates are unverified, so showing relevance lets the author
@@ -1382,11 +1465,17 @@ export default function App() {
                       </span>
                     )}
                     {hit.derived && <span className="note">派生副本</span>}
+                    {hitCollapsible && <span className="card-caret">{hitOpen ? '▾' : '▸'}</span>}
                   </div>
-                  <p className="path" title={hit.path}>{hitSource(hit)}</p>
-                  <blockquote>{hit.text}</blockquote>
+                  {hitOpen && (
+                    <>
+                      <p className="path" title={hit.path}>{hitSource(hit)}</p>
+                      <blockquote>{hit.text}</blockquote>
+                    </>
+                  )}
                 </article>
-              ))}
+                );
+              })}
 
               {cards.length > 0 && weak.length > 0 && (
                 <button className="ghost wide" onClick={() => setShowWeakCards((value) => !value)}>
