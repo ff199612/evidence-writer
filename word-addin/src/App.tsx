@@ -259,6 +259,12 @@ export default function App() {
    * results into a page of scrolling before the author could see any of them.
    */
   const [expandedCards, setExpandedCards] = useState<number[]>([]);
+  /**
+   * Whether the verdict's reasoning is shown. Collapsed by default: the badge, the
+   * summary strip and the cards already state the conclusion, and the full argument
+   * is something the author consults after deciding the result is worth reading.
+   */
+  const [reasonOpen, setReasonOpen] = useState(false);
 
   /** Full-document verification result; rendered in the evidence-card column. */
   const [docResult, setDocResult] = useState<DocumentVerifyResponse | null>(null);
@@ -531,6 +537,7 @@ export default function App() {
     try {
       const response = await verifyClaim(selection, verifyOptions());
       setResult(response);
+      setReasonOpen(false);
       const note = describeVerify(response);
       setVerifyNote(note);
       setMessage(note);
@@ -1076,12 +1083,35 @@ export default function App() {
               return strength ? <span className={`strength ${strength.className}`}>{strength.label}</span> : null;
             })()}
           </div>
-          {result.reason && <p className="reason">{result.reason}</p>}
-          {result.conditions && (
-            <div className="condition-box">
-              <span className="condition-label">适用条件</span>
-              <p>{result.conditions}</p>
-            </div>
+          {/* The reasoning is long by nature — it is a legal argument, not a label.
+              The web panel keeps it out of the verdict block entirely and lets the
+              evidence cards carry the detail; here it stays available but collapsed.
+              Rendering it open was what made a single verification read as a wall of
+              prose before the author could see any verdict at all. */}
+          {(result.reason || result.conditions) && (
+            <button
+              className="reason-toggle"
+              aria-expanded={reasonOpen}
+              onClick={() => setReasonOpen((value) => !value)}
+              title={reasonOpen ? '收起判定理由' : '展开判定理由与适用条件'}
+            >
+              <span className="reason-preview">
+                {reasonOpen ? '判定理由与适用条件' : (result.reason ?? result.conditions ?? '').slice(0, 46)}
+                {!reasonOpen && ((result.reason ?? result.conditions ?? '').length > 46 ? '…' : '')}
+              </span>
+              <span className="card-caret">{reasonOpen ? '▾' : '▸'}</span>
+            </button>
+          )}
+          {reasonOpen && (
+            <>
+              {result.reason && <p className="reason">{result.reason}</p>}
+              {result.conditions && (
+                <div className="condition-box">
+                  <span className="condition-label">适用条件</span>
+                  <p>{result.conditions}</p>
+                </div>
+              )}
+            </>
           )}
           <div className="actions">
             <button disabled={busy !== null} onClick={() => void writeBackVerdict()}>高亮并写入批注</button>
@@ -1289,8 +1319,26 @@ export default function App() {
                 </div>
               )}
 
+              {/* An empty filtered view must not read as "verification found nothing".
+                  Both filters persist in localStorage, so a source the author unticked
+                  on an earlier sentence silently hides every card of that kind — and
+                  the summary strip above still counts them, which looks contradictory
+                  unless the reason is stated and undoable in one click. */}
               {cards.length > 0 && visible.length === 0 && (
-                <p className="note">当前筛选下没有卡片。调整「来源」或点击判定标签取消筛选。</p>
+                <div className="empty-filter">
+                  <p className="note">
+                    共 {cards.length} 张卡片，但被当前筛选隐藏了。
+                  </p>
+                  <button
+                    className="ghost small"
+                    onClick={() => {
+                      setVerdictFilter('all');
+                      setSourceFilter(['project', 'general', 'mcp', 'web']);
+                      localStorage.setItem('evidence-writer:verdict-filter', 'all');
+                      localStorage.setItem('evidence-writer:card-sources', JSON.stringify(['project', 'general', 'mcp', 'web']));
+                    }}
+                  >显示全部卡片</button>
+                </div>
               )}
 
               {cards.length > 0 && visible.map((card, index) => {
