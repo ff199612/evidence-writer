@@ -2,17 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   askQuestion, checkHealth, cowrite, detachProject, generateDraft, getApiBase, getStatus,
   getWebSearchStatus, polishText, resolveProject, searchTiered, setApiBase, setSuggestionStatus,
-  verifyClaim, continueText,
+  verifyClaim, verifyDocument, continueText,
   type ProjectView, type VerifyOptions,
 } from './api';
 import {
-  applyWrite, clearMarks, ensureWord, getDocumentIdentity, getHost, getSelectionContext,
+  applyWrite, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost, getSelectionContext,
   getSelectionText, markSelection, mountPlainDocument, onPlainSelectionChange,
   replaceSelectionIfUnchanged,
   type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
-  AskMessage, EvidenceCardView, SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
+  AskMessage, DocumentVerifyResponse, EvidenceCardView, SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
 } from './types';
 import './styles.css';
 
@@ -44,11 +44,11 @@ const STRENGTH_LABEL: Record<string, string> = {
 
 const ACTIONS: Array<{ key: Action; label: string; title: string }> = [
   { key: 'verify', label: '核验', title: '调用完整核验，给出判定与理由' },
+  { key: 'ask', label: '问AI', title: '就选中内容带证据提问' },
   { key: 'polish', label: '改写', title: '在不超出证据的前提下润色改写' },
   { key: 'continue', label: '续写', title: '基于证据续写当前段落' },
-  { key: 'ask', label: '问AI', title: '就选中内容带证据提问' },
   { key: 'cowrite', label: '人机双写', title: '按指令改写，只动选中区域' },
-  { key: 'draft', label: '生成段落', title: '按选中主题生成带出处的段落' },
+  { key: 'draft', label: '全文核验', title: '核验整篇文档，结果写入证据卡片' },
 ];
 
 type Action = 'verify' | 'polish' | 'continue' | 'ask' | 'cowrite' | 'draft';
@@ -93,6 +93,73 @@ function sourceStrength(card: EvidenceCardView): { label: string; className: str
   return { label: card.strength.label, className: `strength-${card.strength.level}` };
 }
 
+/**
+ * Interleave candidates from every tier instead of concatenating then truncating.
+ *
+ * `Object.values(tiers).flat().slice(0, 6)` took the first six rows in object order
+ * (project → general → mcp → sag → web), so a general library holding six matches
+ * filled every slot and the MCP and web results were silently dropped. The pane then
+ * looked as though only the local library had been searched.
+ *
+ * One round per tier keeps each source represented; leftover slots are filled by
+ * the remaining rows in order.
+ */
+/**
+ * Describe which tiers the candidate list actually came from.
+ *
+ * The header used to read "本地候选 N" no matter what, which read as "the MCP and web
+ * tiers were not consulted" even when they had returned rows.
+ */
+function tierBreakdown(hits: SearchHit[]): string {
+  const counts = new Map<string, number>();
+  for (const hit of hits) {
+    const key = hit.tier ?? hit.source;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([key, count]) => `${TIER_LABEL[key] ?? key} ${count}`);
+  return parts.length ? parts.join(' · ') : `候选 ${hits.length}`;
+}
+
+function mergeCandidates(
+  tiers: Partial<Record<string, SearchHit[]>>,
+  limit: number,
+): SearchHit[] {
+  const order: Array<keyof typeof tiers> = ['project', 'general', 'mcp', 'sag', 'web'];
+  const queues = order.map((key) => [...(tiers[key] ?? [])]);
+  const merged: SearchHit[] = [];
+  let progressed = true;
+  while (merged.length < limit && progressed) {
+    progressed = false;
+    for (const queue of queues) {
+      if (merged.length >= limit) break;
+      const next = queue.shift();
+      if (next) { merged.push(next); progressed = true; }
+    }
+  }
+  return merged;
+}
+
+/**
+ * Spinning gear shown while a request is in flight.
+ *
+ * Retrieval can spend seconds in the external tiers with no other output, and a
+ * disabled button alone reads as "broken" rather than "working". The SVG is inline
+ * so it needs no asset and inherits `currentColor` from its host.
+ */
+function Spinner({ label }: { label?: string }) {
+  return (
+    <span className="spinner" role="status" aria-live="polite">
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false">
+        <path
+          fill="currentColor"
+          d="M19.14 12.94a7.6 7.6 0 0 0 .05-1.88l2.03-1.58a.5.5 0 0 0 .12-.63l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.3 7.3 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.24-1.12.55-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.72 8.85a.5.5 0 0 0 .12.63l2.03 1.58a7.6 7.6 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.63l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.5.39 1.04.7 1.62.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.58-.24 1.12-.55 1.62-.94l2.39.96c.21.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.63l-2.03-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Z"
+        />
+      </svg>
+      {label && <span>{label}</span>}
+    </span>
+  );
+}
+
 export default function App() {
   const [apiInput, setApiInput] = useState(getApiBase());
   const [connected, setConnected] = useState<boolean | null>(null);
@@ -106,6 +173,10 @@ export default function App() {
   /** Weakly related cards are collapsed by default: they are context, not evidence. */
   const [showWeakCards, setShowWeakCards] = useState(false);
   const [busy, setBusy] = useState<Action | 'write' | null>(null);
+  /** Candidate retrieval is silent otherwise: external tiers can take seconds. */
+  const [searching, setSearching] = useState(false);
+  /** Full-document verification result; rendered in the evidence-card column. */
+  const [docResult, setDocResult] = useState<DocumentVerifyResponse | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [marks, setMarks] = useState<MarkupRecord[]>([]);
@@ -121,7 +192,12 @@ export default function App() {
   const [projectBusy, setProjectBusy] = useState(false);
   const [projectNote, setProjectNote] = useState('');
   const [draftId, setDraftId] = useState<number | undefined>(undefined);
-  const [webEnabled, setWebEnabled] = useState(() => localStorage.getItem('evidence-writer.webVerify') === '1');
+  // Web is on unless the author explicitly turned it off. It used to default to
+  // false, so a fresh install silently skipped the web tier even after the server
+  // had been configured for it — the setting existed but did nothing until found.
+  const [webEnabled, setWebEnabled] = useState(
+    () => localStorage.getItem('evidence-writer.webVerify') !== '0',
+  );
   const [webService, setWebService] = useState<WebSearchStatus | null>(null);
   const [tiers, setTiers] = useState<TierKey[]>(() => {
     // v3: MCP became a working source (local SAG knowledge base), so an empty or
@@ -205,6 +281,7 @@ export default function App() {
       if (!text) { setHits([]); return; }
       localTimer.current = setTimeout(async () => {
         const seq = ++requestSeq.current;
+        setSearching(true);
         try {
           const scoped = project?.id ?? draftId;
           const data = await searchTiered(text, {
@@ -213,9 +290,11 @@ export default function App() {
             ...(scoped ? { draftId: scoped } : {}),
           });
           if (seq !== requestSeq.current || selectionRef.current !== text) return;
-          setHits(Object.values(data.tiers).flat().slice(0, 6));
+          setHits(mergeCandidates(data.tiers, 6));
         } catch {
           if (seq === requestSeq.current) setHits([]);
+        } finally {
+          if (seq === requestSeq.current) setSearching(false);
         }
       }, 400);
     } catch (cause) {
@@ -365,17 +444,31 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
-  const runDraft = async () => {
-    if (!selection) { setError('请先选中一个写作主题'); return; }
-    setBusy('draft'); setError(''); setMessage('');
+  /**
+   * Verify the whole document.
+   *
+   * Replaces the old "生成段落" action, which drafted NEW prose from the selected
+   * topic — the opposite of what this pane is for. A manuscript tool should check
+   * what the author already wrote; findings land in the evidence-card column so they
+   * sit beside the per-sentence results instead of in a separate write-back flow.
+   */
+  const runDocumentVerify = async () => {
+    setBusy('draft'); setError(''); setMessage(''); setDocResult(null);
     try {
-      const data = await generateDraft(selection, { ...(draftId ? { draftId } : {}) });
-      if (!data.ok || !data.content) { setError(data.error || '生成失败'); return; }
-      if (data.draftId) setDraftId(data.draftId);
-      setResult({ ok: true, claim: selection, verdict: 'qualify', evidenceCards: data.cards ?? [] });
-      setInstruction(data.content);
-      setMessage(`已生成 ${data.cards?.length ?? 0} 条证据的段落，请在下方回填`);
-      setAction('write');
+      const text = await getDocumentText();
+      if (!text) { setError('文档为空，没有可核验的内容'); return; }
+      const scoped = project?.id ?? draftId;
+      const data = await verifyDocument(text, {
+        tiers: [...tiers, ...(webEnabled && !tiers.includes('web') ? ['web' as TierKey] : [])],
+        ...(scoped ? { draftId: scoped } : {}),
+      });
+      if (!data.ok) { setError(data.error || '全文核验失败'); return; }
+      setDocResult(data);
+      const d = data.distribution;
+      setMessage(
+        `全文核验完成：共 ${data.total ?? 0} 段，`
+        + `支持 ${d?.support ?? 0} · 部分印证 ${d?.qualify ?? 0} · 不支持 ${d?.contradict ?? 0} · 存疑 ${d?.unclear ?? 0}`,
+      );
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
@@ -486,9 +579,12 @@ export default function App() {
   const runAction = (key: Action) => {
     setError(''); setMessage('');
     if (key === 'verify') { setAction(null); void runVerify(); return; }
+    // Document verification has no instruction panel: it acts on the whole body and
+    // reports into the card column, so it must not toggle a panel either.
+    if (key === 'draft') { setAction(null); void runDocumentVerify(); return; }
     setAction((current) => current === key ? null : key);
     if (key === 'ask') setMessages([]);
-    if (key === 'cowrite' || key === 'draft') setInstruction('');
+    if (key === 'cowrite') setInstruction('');
   };
 
   return (
@@ -665,7 +761,10 @@ export default function App() {
               type="button"
               title={item.title}
               className={`action-chip ${action === item.key ? 'active' : ''}`}
-              disabled={busy !== null || !selection}
+              // Full-document verification works on the body, so it must not be gated
+              // on a selection — requiring one left the button permanently greyed out
+              // whenever the cursor sat outside a selection, which read as broken.
+              disabled={busy !== null || (item.key === 'draft' ? false : !selection)}
               onClick={() => runAction(item.key)}
             >{item.label}</button>
           ))}
@@ -741,14 +840,14 @@ export default function App() {
               <div className="row">
                 <h2>证据卡片</h2>
                 <span className="source">
-                  {cards.length
+                  {searching ? '' : cards.length
                     ? `可用 ${strong.length} 条${weak.length ? ` · 弱相关 ${weak.length} 条` : ''}`
-                    : hits.length ? `本地候选 ${hits.length} · 未核验` : '选中即检索'}
+                    : hits.length ? `${tierBreakdown(hits)} · 未核验` : '选中即检索'}
                 </span>
               </div>
 
               {!cards.length && hits.length > 0 && (
-                <p className="note">下方为本地检索候选（未调用模型）。点「核验」获取判定与理由。</p>
+                <p className="note">下方为检索候选（未调用模型）。点「核验」获取判定与理由。</p>
               )}
 
               {cards.length > 0 && visible.map((card, index) => (
@@ -840,7 +939,49 @@ export default function App() {
                 </button>
               )}
 
-              {!cards.length && !hits.length && (
+              {searching && (
+                <div className="loading-row"><Spinner label="正在检索证据…" /></div>
+              )}
+
+              {/* Full-document findings lead the column: a paragraph-level problem
+                  outranks any single-sentence card, and the author needs the counts
+                  before deciding which paragraph to open. */}
+              {docResult && (docResult.total ?? 0) > 0 && (
+                <div className="doc-summary">
+                  <div className="doc-summary-head">
+                    <span className="doc-title">全文核验 · {docResult.total} 段</span>
+                    <button className="link" onClick={() => setDocResult(null)}>关闭</button>
+                  </div>
+                  <div className="doc-distribution">
+                    {(['contradict', 'support', 'qualify', 'unclear'] as Verdict[]).map((verdict) => (
+                      <span key={verdict} className={`doc-chip ${verdict}`}>
+                        <span className="doc-count">{docResult.distribution?.[verdict] ?? 0}</span>
+                        <span className="doc-label">{VERDICT_LABEL[verdict]}</span>
+                      </span>
+                    ))}
+                  </div>
+                  {(docResult.problemParagraphs?.length ?? 0) > 0 ? (
+                    <div className="doc-problems">
+                      <p className="doc-problems-title">需关注的段落（{docResult.problemParagraphs!.length}）</p>
+                      {docResult.problemParagraphs!.map((item) => (
+                        <button
+                          key={`doc-${item.index}`}
+                          className="doc-problem"
+                          onClick={() => setSelection(item.text)}
+                          title="点击选中该段原文"
+                        >
+                          <span className={`badge ${item.verdict}`}>{VERDICT_LABEL[item.verdict]}</span>
+                          <span className="doc-problem-text">第 {item.index} 段 · {item.text}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="note">各段均有可追溯证据，无需重点关注。</p>
+                  )}
+                </div>
+              )}
+
+              {!searching && !cards.length && !hits.length && (
                 <p className="note">选中文字后会自动检索本地证据，无需点击。</p>
               )}
             </>

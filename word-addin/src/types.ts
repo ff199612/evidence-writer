@@ -184,3 +184,28 @@ export interface StatusResponse {
   web?: { enabled: boolean };
   dataDir?: string;
 }
+
+/** One verified paragraph from `verify_document`. */
+export interface DocumentParagraphResult {
+  index: number;
+  text: string;
+  verdict: Verdict;
+  epistemicStatus?: string;
+  conditions?: string;
+  reason?: string;
+  selfReference?: boolean;
+  evidenceCards: EvidenceCardView[];
+  rejected?: unknown[];
+  passagesConsidered?: number;
+  skipped?: boolean;
+}
+
+export interface DocumentVerifyResponse {
+  ok: boolean;
+  error?: string;
+  total?: number;
+  distribution?: { support: number; contradict: number; qualify: number; unclear: number };
+  paragraphs?: DocumentParagraphResult[];
+  problemParagraphs?: Array<{ index: number; text: string; verdict: Verdict; reason: string }>;
+  conflicts?: unknown[];
+}

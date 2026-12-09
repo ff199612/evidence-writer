@@ -1,5 +1,5 @@
 import type {
-  AskMessage, AskResponse, ContinueResponse, CowriteResponse, DraftResponse,
+  AskMessage, AskResponse, ContinueResponse, CowriteResponse, DocumentVerifyResponse, DraftResponse,
   PolishResponse, StatusResponse, TieredResult, VerifyResponse, WebSearchStatus,
 } from './types';
 
@@ -65,6 +65,22 @@ export function verifyClaim(claim: string, options: VerifyOptions = {}): Promise
   return request<VerifyResponse>('/api/verify', {
     method: 'POST',
     body: JSON.stringify({ claim, ...options }),
+  });
+}
+
+/**
+ * Verify the whole document, paragraph by paragraph.
+ *
+ * Separate from verifyClaim because the unit of work is the manuscript, not a
+ * selection: the result carries a distribution and a problem list across paragraphs.
+ */
+export function verifyDocument(
+  text: string,
+  options: { tiers?: string[]; draftId?: number; maxParagraphs?: number } = {},
+): Promise<DocumentVerifyResponse> {
+  return request<DocumentVerifyResponse>('/api/verify-document', {
+    method: 'POST',
+    body: JSON.stringify({ text, ...options }),
   });
 }
 

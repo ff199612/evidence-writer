@@ -93,7 +93,11 @@ body { margin: 0; }
 
 .host-error .notice { margin: 0 0 6px; }
 
+/* The source summary can be long ("通用库 2 · 外部MCP 2 · 联网核查 2"); the title
+   must keep its own width instead of wrapping to two lines. */
 .row { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.row > h2 { flex: 0 0 auto; white-space: nowrap; }
+.row > .source { flex: 1 1 auto; min-width: 0; text-align: right; }
 
 button {
   border: 1px solid #b31f1f;
@@ -512,3 +516,102 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   border-radius: 8px;
   background: #f5f4f2;
 }
+
+/* ---- Loading indicator ------------------------------------------------- */
+/* Retrieval can spend seconds in the external tiers with no visible progress.
+   A spinning gear is the only affordable signal in a pane this size. */
+.spinner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: inherit;
+}
+
+.spinner svg {
+  animation: spinner-rotate 1.1s linear infinite;
+  flex: 0 0 auto;
+}
+
+.spinner span { font-size: 11.5px; }
+
+.loading-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 2px;
+  color: #8a8a8a;
+  font-size: 12px;
+}
+
+@keyframes spinner-rotate {
+  to { transform: rotate(360deg); }
+}
+
+/* Honour a reduced-motion preference: keep the icon, drop the rotation. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner svg { animation: none; opacity: .75; }
+}
+
+/* ---- Full-document verification summary -------------------------------- */
+/* Sits at the top of the card column: paragraph-level findings outrank any single
+   sentence card, so the distribution and the problem list come first. */
+.doc-summary {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  background: #fdfcfb;
+}
+
+.doc-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.doc-title { font-size: 12.5px; font-weight: 600; color: #3a3a3a; }
+
+.doc-distribution { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.doc-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 12px;
+  font-size: 11px;
+}
+.doc-chip .doc-count { font-weight: 700; font-variant-numeric: tabular-nums; }
+.doc-chip.contradict { background: #fcebeb; color: #a32d2d; }
+.doc-chip.support { background: #e1f5ee; color: #0f6e56; }
+.doc-chip.qualify { background: #faeeda; color: #854f0b; }
+.doc-chip.unclear { background: #f1efe8; color: #5f5e5a; }
+
+.doc-problems { margin-top: 10px; }
+.doc-problems-title {
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: #8a8a8a;
+}
+
+/* Each problem paragraph is a jump target, so it renders as a button row. */
+.doc-problem {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  margin-bottom: 5px;
+  border: 1px solid #ececec;
+  border-radius: 6px;
+  background: #fff;
+  color: inherit;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.doc-problem:hover { background: #fafafa; border-color: #ddd; }
+.doc-problem .badge { flex: 0 0 auto; }
+.doc-problem-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: #555; }

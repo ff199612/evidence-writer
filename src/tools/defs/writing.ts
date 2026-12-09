@@ -347,12 +347,34 @@ export const polishWithEvidenceTool: ToolDefinition = {
       recordModelUsage(ctx, 'polish_with_evidence', result, parsed.draftId);
 
       const validation = validateCitations(data.evidence, pointers);
-      if (validation.accepted.length === 0 || typeof data.polished !== 'string' || !data.polished.trim()) {
+      const hasText = typeof data.polished === 'string' && data.polished.trim().length > 0;
+      if (!hasText) {
         return {
           ok: true,
           applied: false,
           polished: parsed.text,
-          warning: '润色结果未通过证据回验，原文未修改。',
+          warning: '模型未返回改写文本，原文未修改。',
+          rejected: validation.rejected,
+          evidenceCards: [],
+          model: modelMeta(result),
+        };
+      }
+      // Citations are optional here.
+      //
+      // A rewrite that only changes register ("more formal", "shorter") introduces no
+      // new facts, so requiring at least one validated citation rejected perfectly
+      // good output: the model was told to cite, produced one bad passageId, and the
+      // whole rewrite was discarded in favour of the original — which looked like the
+      // feature was broken. What matters is that a rewrite does not ADD unsupported
+      // claims; that is what the rejected list reports.
+      // `hasText` above already proved this is a non-empty string.
+      const polished = (data.polished as string).trim();
+      if (validation.rejected.length > 0 && validation.accepted.length === 0) {
+        return {
+          ok: true,
+          applied: true,
+          polished,
+          warning: '改写已生成，但所附引用无法回验，请人工核对是否有新增事实。',
           rejected: validation.rejected,
           evidenceCards: [],
           model: modelMeta(result),
@@ -361,7 +383,7 @@ export const polishWithEvidenceTool: ToolDefinition = {
       return {
         ok: true,
         applied: true,
-        polished: data.polished.trim(),
+        polished,
         note: data.note ?? '',
         evidenceCards: cardsFromCitations(validation.accepted, ctx, {
           claim: parsed.text, verdict: 'support', draftId: parsed.draftId,
@@ -406,12 +428,26 @@ export const autocompleteTool: ToolDefinition = {
 
       const validation = validateCitations(data.evidence, pointers);
       const suggestion = typeof data.suggestion === 'string' ? data.suggestion.trim() : '';
-      if (!suggestion || validation.accepted.length === 0) {
+      if (!suggestion) {
         return {
           ok: true,
           suggestion: '',
           evidenceBacked: false,
-          warning: '补全建议未通过证据回验，未返回内容。',
+          warning: '模型未返回续写内容。',
+          rejected: validation.rejected,
+          model: modelMeta(result),
+        };
+      }
+      // As with rewrite: a failed citation does not invalidate the prose. It means the
+      // passage the model pointed at could not be verified, so `evidenceBacked` stays
+      // false and the author is told to check — but withholding the text entirely left
+      // the button looking dead.
+      if (validation.accepted.length === 0) {
+        return {
+          ok: true,
+          suggestion,
+          evidenceBacked: false,
+          warning: '续写已生成，但所附引用无法回验，请人工核对。',
           rejected: validation.rejected,
           model: modelMeta(result),
         };
@@ -470,12 +506,25 @@ export const continueWritingTool: ToolDefinition = {
 
       const validation = validateCitations(data.evidence, pointers);
       const body = typeof data.text === 'string' ? data.text.trim() : '';
-      if (!body || validation.accepted.length === 0) {
+      if (!body) {
         return {
           ok: true,
           applied: false,
           text: '',
-          warning: '续写内容未通过证据回验，未插入正文。',
+          warning: '模型未返回改写内容。',
+          rejected: validation.rejected,
+          evidenceCards: [],
+          model: modelMeta(result),
+        };
+      }
+      // Same rule as rewrite and continue: unverifiable citations downgrade the result
+      // to "needs review" rather than discarding the author's requested edit.
+      if (validation.accepted.length === 0) {
+        return {
+          ok: true,
+          applied: true,
+          text: body,
+          warning: '已按指令生成，但所附引用无法回验，请人工核对是否有新增事实。',
           rejected: validation.rejected,
           evidenceCards: [],
           model: modelMeta(result),

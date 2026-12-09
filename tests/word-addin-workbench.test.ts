@@ -18,11 +18,19 @@ const webApp = read('web/src/App.tsx');
 const topBar = read('web/src/TopBar.tsx');
 
 describe('Word add-in is the writing workbench', () => {
-  it('exposes all six selection actions in a persistent action bar', () => {
-    for (const label of ['核验', '改写', '续写', '问AI', '人机双写', '生成段落']) {
-      expect(addinApp).toContain(`label: '${label}'`);
-    }
+  it('exposes all six actions in a persistent action bar, in reading order', () => {
+    // 全文核验 replaced 生成段落: the pane checks the author's manuscript rather than
+    // drafting new prose from a topic.
+    const labels = ['核验', '问AI', '改写', '续写', '人机双写', '全文核验'];
+    for (const label of labels) expect(addinApp).toContain(`label: '${label}'`);
+    expect(addinApp).not.toContain("label: '生成段落'");
     expect(addinApp).toContain('action-bar');
+
+    // Order matters: verify and ask are the two actions used per sentence, so they
+    // lead. Assert the declaration order rather than just presence.
+    const positions = labels.map((label) => addinApp.indexOf(`label: '${label}'`));
+    expect(positions.every((position) => position > 0)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
   });
 
   it('fires local model-free retrieval as soon as the selection settles', () => {

@@ -265,6 +265,32 @@ export async function getSelectionText(): Promise<string> {
   });
 }
 
+/**
+ * Read the whole document body.
+ *
+ * Used by full-document verification, which needs every paragraph at once. Word's
+ * `body.text` returns paragraphs separated by `\r`, while the verifier splits on
+ * blank lines, so the separator is normalised here instead of at the call site.
+ * `\r` becomes a newline and runs of blank lines collapse to one blank line.
+ */
+export async function getDocumentText(): Promise<string> {
+  const normalize = (raw: string): string =>
+    raw
+      .replace(/\r\n?/g, '\n')
+      .replace(/\n{2,}/g, '\n\n')
+      .trim();
+  if (host === 'plain') {
+    const doc = plainDoc();
+    return normalize(doc?.innerText || '');
+  }
+  return Word.run(async (context) => {
+    const body = context.document.body;
+    body.load('text');
+    await context.sync();
+    return normalize(body.text || '');
+  });
+}
+
 /** Read the selection plus surrounding read-only context, for co-writing. */
 export async function getSelectionContext(chars = 3000): Promise<SelectionContext> {
   if (host === 'plain') {
