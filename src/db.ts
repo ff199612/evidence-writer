@@ -571,14 +571,37 @@ export function rankPassagesByCoverage<T extends { heading: string; text: string
     .map((term) => term.toLowerCase())
     .filter((term) => term.length > 0);
   if (needles.length === 0) return rows;
+
+  // Term weights by rarity within this candidate set.
+  //
+  // Counting every term equally let a generic word decide the order. Verifying
+  // "商业银行的杠杆率不得低于百分之四" against the statute library, 杠杆率 matched two
+  // passages and 银行 many, so the two rows that actually discuss the ratio were
+  // pushed out of the top six by rows that merely mention a bank. The narrow term is
+  // the one that identifies the passage, so it must weigh more — the same intuition as
+  // IDF, estimated from the rows in hand rather than the whole corpus.
+  const total = Math.max(1, rows.length);
+  const weightOf = (needle: string): number => {
+    let df = 0;
+    for (const row of rows) {
+      const haystack = `${row.heading ?? ''} ${row.index_text || row.text || ''}`.toLowerCase();
+      if (haystack.includes(needle)) df += 1;
+    }
+    // A term in every row carries no discriminating power; a term in one row is the
+    // strongest signal available. Floored at 0.25 so a ubiquitous word still counts.
+    return Math.log(1 + total / Math.max(1, df));
+  };
+  const weights = new Map(needles.map((needle) => [needle, weightOf(needle)]));
+
   const score = (row: T): number => {
     const heading = (row.heading ?? '').toLowerCase();
     // Prefer the retrieval-normalized copy so spaced OCR text still counts as a hit.
     const text = (row.index_text || row.text || '').toLowerCase();
     let coverage = 0;
     for (const needle of needles) {
-      if (heading.includes(needle)) coverage += 2;
-      else if (text.includes(needle)) coverage += 1;
+      const weight = weights.get(needle) ?? 1;
+      if (heading.includes(needle)) coverage += weight * 2;
+      else if (text.includes(needle)) coverage += weight;
     }
     return coverage;
   };
@@ -1269,21 +1292,40 @@ export class Store {
     const terms = query.replace(/["*():]/g, ' ')
       .split(/\s+/).map((term) => term.trim()).filter((term) => term && !/^OR$/i.test(term));
     if (terms.length === 0) return rows;
-    const likeClauses = terms.map(() => '(p.index_text LIKE ? OR p.heading LIKE ?)').join(' OR ');
-    const likeParams = terms.flatMap((term) => [`%${term}%`, `%${term}%`]);
     // Parenthesise the OR group: `a OR b AND filter` parses as `a OR (b AND filter)`,
     // which silently drops the library scope for every clause but the last one.
-    const likeRows = this.db.prepare(`
-      SELECT p.*, d.path AS document_path, d.file_hash, d.title,
-             d.library_id, l.name AS library_name, l.scope AS library_scope, l.derived AS library_derived,
-             100.0 AS rank
-      FROM passages p
-      JOIN documents d ON d.id = p.document_id
-      JOIN libraries l ON l.id = d.library_id
-      WHERE (${likeClauses})${filterSql}
-      ORDER BY p.id
-      LIMIT ?
-    `).all(...likeParams, ...filterParams, limit) as SearchRow[];
+    //
+    // Query one term at a time rather than OR-ing them into a single window.
+    //
+    // A combined LIKE with ORDER BY p.id returns the lowest ids that mention ANY term,
+    // so a ubiquitous token crowds out the rare one that identifies the passage. For
+    // "杠杆率 商业银行 4%" the library has 10 rows containing 杠杆率, 178 containing
+    // 商业银行 and 221 containing 4%; the OR window filled with rows matching only 4%
+    // and the passage holding all three (id 292) never entered it at any window size.
+    // Per-term queries bound each term's contribution, so the ten rows that actually
+    // discuss the ratio always make it into the pool for ranking.
+    const perTermLimit = Math.max(limit * 3, 30);
+    const seenLike = new Set<number>();
+    const likeRows: SearchRow[] = [];
+    for (const term of terms) {
+      const clause = '(p.index_text LIKE ? OR p.heading LIKE ?)';
+      const fetched = this.db.prepare(`
+        SELECT p.*, d.path AS document_path, d.file_hash, d.title,
+               d.library_id, l.name AS library_name, l.scope AS library_scope, l.derived AS library_derived,
+               100.0 AS rank
+        FROM passages p
+        JOIN documents d ON d.id = p.document_id
+        JOIN libraries l ON l.id = d.library_id
+        WHERE ${clause}${filterSql}
+        ORDER BY p.id
+        LIMIT ?
+      `).all(`%${term}%`, `%${term}%`, ...filterParams, perTermLimit) as SearchRow[];
+      for (const row of fetched) {
+        if (seenLike.has(row.id)) continue;
+        seenLike.add(row.id);
+        likeRows.push(row);
+      }
+    }
     const seen = new Set(rows.map((row) => row.id));
     const merged = [...rows, ...likeRows.filter((row) => !seen.has(row.id))];
     return rankPassagesByCoverage(merged, terms).slice(0, limit);

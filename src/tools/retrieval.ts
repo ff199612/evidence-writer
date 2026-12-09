@@ -213,6 +213,70 @@ export function resolveLocalLibraryIds(input: EvidenceScopeInput, ctx: ToolConte
  *   project library > general library > external MCP (live) > web (live, opt-in)
  *   SAG Wiki is an independent local tier and is collected alongside the ladder.
  */
+/**
+ * Alternate spellings of the quantities a query mentions.
+ *
+ * Chinese writes percentages as 百分之四 while statutes and tables write 4%. The two
+ * are the same number and no lexical matcher connects them, so a claim quoting a
+ * provision in the formal register could not find the provision written in digits.
+ * Only unambiguous forms are converted: the result must parse back to the same value.
+ */
+export function numericVariants(query: string): string[] {
+  const out: string[] = [];
+  const DIGIT: Record<string, number> = {
+    零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+  };
+  const toNumber = (text: string): number | undefined => {
+    if (/^\d+(\.\d+)?$/.test(text)) return Number(text);
+    // Handles 四 / 十四 / 二十四 / 一百 — the range percentages actually use.
+    let total = 0;
+    let section = 0;
+    let current = 0;
+    for (const ch of text) {
+      if (ch in DIGIT) { current = DIGIT[ch]; continue; }
+      if (ch === '十') { section += (current || 1) * 10; current = 0; continue; }
+      if (ch === '百') { section += (current || 1) * 100; current = 0; continue; }
+      return undefined;
+    }
+    total = section + current;
+    return total > 0 ? total : undefined;
+  };
+
+  // 百分之四 -> 4%, 百分之二点五 -> 2.5%
+  //
+  // Decimals must round-trip or the variant is worse than no variant: 百分之二点五
+  // converted to 2% would match a passage stating a different requirement and drop
+  // the one that agrees.
+  const toPointNumber = (text: string): number | undefined => {
+    const parts = text.split('点');
+    if (parts.length === 1) return toNumber(text);
+    if (parts.length !== 2) return undefined;
+    const whole = toNumber(parts[0]);
+    const decimals = [...parts[1]].map((ch) => DIGIT[ch]);
+    if (whole === undefined || decimals.some((digit) => digit === undefined)) return undefined;
+    return Number(`${whole}.${decimals.join('')}`);
+  };
+  for (const match of query.matchAll(/百分之([零一二两三四五六七八九十百点\d]+)/g)) {
+    const value = toPointNumber(match[1]);
+    if (value !== undefined) out.push(`${value}%`, `${value}％`);
+  }
+  // 4% -> 百分之四 (only for whole numbers, where the reverse form is unambiguous)
+  const CN = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+  const toChinese = (value: number): string | undefined => {
+    if (!Number.isInteger(value) || value < 0 || value > 100) return undefined;
+    if (value < 10) return CN[value];
+    if (value === 10) return '十';
+    if (value < 20) return `十${CN[value % 10]}`;
+    if (value < 100) return `${CN[Math.floor(value / 10)]}十${value % 10 ? CN[value % 10] : ''}`;
+    return value === 100 ? '一百' : undefined;
+  };
+  for (const match of query.matchAll(/(\d+(?:\.\d+)?)\s*[%％]/g)) {
+    const chinese = toChinese(Number(match[1]));
+    if (chinese) out.push(`百分之${chinese}`);
+  }
+  return [...new Set(out)];
+}
+
 export function queryKeywords(query: string): string[] {
   // Literature-search Skill pattern: expand "大语言模型" -> "LLM / large language model".
   // Bilingual synonyms are static and local; cap the OR breadth so precision is not diluted.
@@ -237,6 +301,16 @@ export function queryKeywords(query: string): string[] {
     .map((term) => term.trim())
     .filter((term) => term.length >= 2)
     .slice(0, 10);
+
+  // Numeric forms of the same quantity.
+  //
+  // A statute writes 杠杆率不得低于4%; a manuscript citing it writes 百分之四. Neither
+  // FTS nor the model reconciles them, so verifying "商业银行的杠杆率不得低于百分之四"
+  // against the passage that says exactly that returned unclear with "未载明百分之四".
+  // Both spellings are added so either form in the corpus can match.
+  for (const variant of numericVariants(query)) {
+    if (!expanded.includes(variant)) expanded.push(variant);
+  }
 
   // A short query whose only "keyword" is itself will be quoted as one FTS phrase,
   // and a phrase matches only text containing it verbatim. Measured on the statute
