@@ -3,35 +3,95 @@
   color: #242424;
   background: #ffffff;
   font-size: 13px;
+  /* The Word task pane is user-resizable and can be dragged wide. A fixed
+     420px cap wasted that space and forced long regulation quotes and file
+     paths to wrap repeatedly. */
+  --pane-max: 560px;
+  --ink: #242424;
+  --ink-soft: #6b6b6b;
+  --line: #e8e8e8;
+  --accent: #b31f1f;
 }
 
 * { box-sizing: border-box; }
 
 body { margin: 0; }
 
-.app { padding: 12px; max-width: 420px; }
-
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-bottom: 10px;
-  border-bottom: 1px solid #e6e6e6;
+.app {
+  padding: 6px 12px 20px;
+  width: 100%;
+  max-width: var(--pane-max);
+  margin: 0 auto;
 }
 
-.header h1 { margin: 0; font-size: 16px; font-weight: 600; }
-.subtitle { margin: 2px 0 0; color: #777; font-size: 12px; }
+/* The sandbox shows the pane beside a document, so it keeps a fixed column. */
+.shell.plain .app, .sandbox-wrap .app { max-width: none; }
 
-.dot { width: 9px; height: 9px; border-radius: 50%; background: #bbb; }
+/* Connection state lives inline in the settings row, so the dot must sit on the
+   text baseline rather than introducing its own line box. */
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #bbb;
+  flex: 0 0 auto;
+  align-self: center;
+}
 .dot.on { background: #1d9e75; }
 .dot.off { background: #e24b4a; }
 
 .panel {
   padding: 12px 0;
-  border-bottom: 1px solid #eee;
+  border-bottom: 1px solid var(--line);
 }
 
 .panel h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+
+/* Panels that hold the reading result get a tinted surface so the eye finds
+   them without scanning every section. */
+.result-panel {
+  background: #fcfbfa;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 10px 0;
+}
+
+/* The verdict is the single most important value on the pane. */
+.verdict-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.verdict-head h2 { margin: 0; font-size: 14px; }
+.verdict-head .badge { font-size: 12px; font-weight: 600; padding: 3px 10px; }
+
+.config-panel .link {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  font-weight: 600;
+  /* The label must never wrap: a two-line "连接与检索设置" reads as broken. */
+  white-space: nowrap;
+}
+.config-summary {
+  margin-left: auto;
+  min-width: 0;
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-tight { display: flex; align-items: center; gap: 6px; }
+
+.host-error .notice { margin: 0 0 6px; }
 
 .row { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
 
@@ -96,24 +156,41 @@ button.ghost:hover:not(:disabled), button.link:hover { background: #fbeeee; }
 
 .card {
   border: 1px solid #e5e5e5;
-  border-left: 3px solid #b31f1f;
-  border-radius: 6px;
-  padding: 9px;
-  margin-bottom: 9px;
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 11px;
+  margin-bottom: 10px;
   background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
 }
 
-.source { font-size: 11px; color: #666; }
-.path { margin: 5px 0; font-size: 11px; color: #777; word-break: break-all; }
+/* Source lines name a file and sometimes a heading; they read as metadata, so
+   they stay quiet and never wrap into the quote below them. */
+.source { font-size: 11px; color: var(--ink-soft); }
+.path {
+  margin: 4px 0 6px;
+  font-size: 11.5px;
+  color: #555;
+  word-break: break-all;
+  line-height: 1.45;
+}
 
 blockquote {
-  margin: 6px 0;
-  padding: 6px 8px;
-  border-left: 2px solid #ddd;
-  background: #fafafa;
-  line-height: 1.55;
+  margin: 6px 0 4px;
+  padding: 8px 10px;
+  border-left: 3px solid #efd9d9;
+  background: #fbf8f8;
+  border-radius: 0 4px 4px 0;
+  line-height: 1.7;
   word-break: break-word;
+  /* Regulation text is dense; a slightly larger body keeps long quotes legible. */
+  font-size: 12.5px;
+  color: #2f2f2f;
 }
+
+/* Cards in a list are individually collapsible targets; keep their header row
+   from collapsing when the quote is long. */
+.card .row { align-items: center; gap: 6px; }
 
 .suggestion { margin-top: 8px; }
 .suggestion p { margin: 4px 0 7px; line-height: 1.55; }
@@ -197,3 +274,241 @@ blockquote {
 .strength-weak { background: #f1efe8; color: #5f5e5a; }
 .strength-invalid { background: #fcebeb; color: #a32d2d; }
 .selection-panel { padding-bottom: 8px; }
+
+/* ---- Shell layout: plain sandbox puts a document beside the pane ---- */
+.shell { display: flex; min-height: 100vh; align-items: flex-start; }
+.shell.word .app, .shell.none .app { flex: 1 1 auto; }
+.shell.plain { background: #f5f5f5; gap: 16px; padding: 16px; }
+
+.plain-host {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 760px;
+  padding: 28px 36px;
+  background: #fff;
+  border: 1px solid #e0e0e0;
+  border-radius: 4px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.sandbox-tip { margin: 0 0 14px; color: #888; font-size: 12px; line-height: 1.6; }
+
+.plain-doc-editor {
+  min-height: 460px;
+  outline: none;
+  white-space: pre-wrap;
+  font-family: "SimSun", "Songti SC", serif;
+  font-size: 15px;
+  line-height: 2;
+  color: #1a1a1a;
+}
+
+.plain-doc-editor:focus { outline: 1px dashed #d8b4b4; outline-offset: 6px; }
+
+.shell.plain .app {
+  /* The sandbox places this pane with grid columns, not flex sizing, so no
+     width is imposed here: the 480px track decides. */
+  min-width: 0;
+  background: #fff;
+  border: 1px solid #e0e0e0;
+  border-radius: 4px;
+  position: sticky;
+  top: 16px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+}
+
+/* Sandbox needs room: the pane floats to the right of a real document. */
+.shell.plain { align-items: flex-start; }
+.sandbox-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 480px;
+  gap: 16px;
+  align-items: start;
+}
+.sandbox-wrap .plain-host { max-width: none; min-width: 0; }
+.sandbox-wrap .app {
+  background: #fff;
+  border: 1px solid #e0e0e0;
+  border-radius: 4px;
+  position: sticky;
+  top: 16px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  /* Grid child: take the 480px track and nothing more. */
+  width: auto;
+  max-width: none;
+}
+
+@media (max-width: 1280px) {
+  .sandbox-wrap { grid-template-columns: minmax(0, 1fr); }
+  .sandbox-wrap .app { position: static; max-height: none; max-width: none; }
+}
+
+/* Long regulation clauses contain no break opportunities, so an unbreakable run
+   can force horizontal scroll in a narrow pane. Break anywhere as a last resort. */
+.panel, .card, .result-panel, .selection, blockquote, .reason, .note {
+  overflow-wrap: anywhere;
+}
+
+/* A narrow pane (Word docked to a half screen) must not spend width on padding. */
+@media (max-width: 380px) {
+  .app { padding: 8px 8px 16px; }
+  .card { padding: 8px 9px; }
+  blockquote { padding: 7px 8px; font-size: 12px; }
+  .action-chip { padding: 4px 7px; font-size: 11.5px; }
+}
+
+/* Sandbox-only helper: exercise the write-back path without a model. */
+.sandbox-tools { display: flex; gap: 8px; margin: 8px 0 0; }
+.sandbox-tools button { font-size: 11px; padding: 4px 8px; }
+
+/* Project binding: "已关联" reads as a settled state, not an alarm. */
+.pill.on { background: #dff3e6; color: #146c43; font-weight: 600; }
+.project-panel .path { word-break: break-all; }
+
+/* ---- Evidence card internals ------------------------------------------- */
+/* A numbered head turns a stack of quotes into a list the author can refer to
+   ("第 2 条证据"), and keeps the verdict badge on one line with its actions. */
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-bottom: 1px;
+}
+
+.card-index {
+  margin-right: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: #f2efec;
+  color: #6b6b6b;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-link {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: #2a6386;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.card-link:hover { text-decoration: underline; }
+
+.suggestion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+button.small { font-size: 11.5px; padding: 2px 8px; }
+button.small.ghost { border: 1px solid #e0c4c4; border-radius: 5px; }
+
+.suggestion { border-top: 1px dashed #e6e6e6; padding-top: 8px; margin-top: 8px; }
+.suggestion p { margin: 0 0 2px; }
+
+/* Keep the recommendation visually attached to its quote. */
+.card blockquote + .suggestion { margin-top: 6px; }
+
+/* ---- Verdict detail ---------------------------------------------------- */
+/* Confidence is the model's self-report, so it is styled as a quiet footnote,
+   never as a score that competes with the verdict badge. */
+.confidence {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.condition-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: #fdf9f0;
+  border-left: 3px solid #e8c98a;
+  border-radius: 0 4px 4px 0;
+}
+.condition-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8a6420;
+  margin-bottom: 2px;
+}
+.condition-box p { margin: 0; line-height: 1.65; font-size: 12.5px; color: #4a3f2a; }
+
+/* Epistemic status: how firmly the claim is established, separate from whether
+   this particular passage supports it. */
+.pill.ep-fact { background: #e1f5ee; color: #0f6e56; }
+.pill.ep-hypo { background: #e8f1fa; color: #2a5b85; }
+.pill.ep-contested { background: #faeeda; color: #854f0b; }
+.pill.ep-rejected { background: #fcebeb; color: #a32d2d; }
+
+/* ---- Card detail ------------------------------------------------------- */
+/* A weak card is context, not support: mute it so a glance separates the two. */
+.card.weak {
+  border-left-color: #d8d3cc;
+  background: #fcfcfb;
+  opacity: .92;
+}
+.pill.weak-pill { background: #f0eeea; color: #7a736a; }
+.pill.self-pill { background: #f1efe8; color: #6b6459; }
+
+.pill.tier-project { background: #e8f1fa; color: #2a5b85; }
+.pill.tier-general { background: #f1efe8; color: #5f5e5a; }
+.pill.tier-mcp { background: #efe9f8; color: #5b3f85; }
+.pill.tier-web { background: #e1f5ee; color: #0f6e56; }
+
+/* Section locator inside the source document. */
+.card-locator {
+  margin: 0 0 5px;
+  font-size: 11px;
+  color: #8a8a8a;
+  line-height: 1.4;
+}
+
+/* Why the passage bears on the claim. This is the card's judgement, so it reads
+   as body text rather than metadata. */
+.stance {
+  margin: 6px 0 0;
+  padding-left: 8px;
+  border-left: 2px solid #e6e6e6;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #4a4a4a;
+}
+
+button.ghost.wide {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  border: 1px dashed #ddd;
+  border-radius: 6px;
+  padding: 7px;
+  font-size: 12px;
+  color: #777;
+}
+button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
+
+/* Relevance is the sort key, so it is shown as a quiet number next to the
+   verdict rather than a coloured badge — direction and strength are different
+   axes and must not be confused at a glance. */
+.relevance-score {
+  font-size: 11px;
+  color: #8a8a8a;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 5px;
+  border-radius: 8px;
+  background: #f5f4f2;
+}

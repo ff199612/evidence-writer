@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  askQuestion, checkHealth, cowrite, generateDraft, getApiBase, getStatus,
-  getWebSearchStatus, polishText, searchTiered, setApiBase, setSuggestionStatus,
+  askQuestion, checkHealth, cowrite, detachProject, generateDraft, getApiBase, getStatus,
+  getWebSearchStatus, polishText, resolveProject, searchTiered, setApiBase, setSuggestionStatus,
   verifyClaim, continueText,
-  type VerifyOptions,
+  type ProjectView, type VerifyOptions,
 } from './api';
 import {
-  applyWrite, clearMarks, ensureWord, getSelectionContext, getSelectionText,
-  markSelection, replaceSelectionIfUnchanged,
-  type MarkupRecord, type WriteMode,
+  applyWrite, clearMarks, ensureWord, getDocumentIdentity, getHost, getSelectionContext,
+  getSelectionText, markSelection, mountPlainDocument, onPlainSelectionChange,
+  replaceSelectionIfUnchanged,
+  type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
   AskMessage, EvidenceCardView, SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
@@ -23,7 +24,22 @@ const VERDICT_LABEL: Record<Verdict, string> = {
 };
 
 const TIER_LABEL: Record<string, string> = {
-  project: '项目库', general: '通用库', mcp: 'MCP', sag: 'SAG', web: '联网',
+  project: '项目库', general: '通用库', mcp: '外部MCP', sag: '外部MCP', web: '联网核查',
+};
+
+/**
+ * The API speaks in enums (`verified_fact`, `support`); the pane must speak in
+ * Chinese. Without this map those tokens leaked straight into the UI.
+ */
+const EPISTEMIC_LABEL: Record<string, { label: string; cls: string }> = {
+  verified_fact: { label: '可核实事实', cls: 'ep-fact' },
+  working_hypothesis: { label: '工作假设', cls: 'ep-hypo' },
+  contested: { label: '存在争议', cls: 'ep-contested' },
+  rejected: { label: '已否定', cls: 'ep-rejected' },
+};
+
+const STRENGTH_LABEL: Record<string, string> = {
+  strong: '证据强', moderate: '证据中', weak: '证据弱', invalid: '不可用',
 };
 
 const ACTIONS: Array<{ key: Action; label: string; title: string }> = [
@@ -36,6 +52,19 @@ const ACTIONS: Array<{ key: Action; label: string; title: string }> = [
 ];
 
 type Action = 'verify' | 'polish' | 'continue' | 'ask' | 'cowrite' | 'draft';
+
+/** Text preloaded into the browser sandbox document. */
+const PLAIN_SEED = [
+  'Evidence Writer 沙箱文档',
+  '',
+  '把光标放在下面这段文字的任意位置，或选中一句话，右侧面板会立刻检索本地证据。',
+  '',
+  'Evidence based writing requires verifiable citations and stable source pointers.',
+  '',
+  '北京银行以科技金融为突破口，通过专营支行与专属产品体系服务硬科技企业，形成了覆盖初创期到成熟期的全周期服务体系。',
+  '',
+  '（在此处直接编辑、粘贴你自己的段落做实测。）',
+].join('\n');
 
 /** Derive a readable source name from a path: the file, never the software. */
 function sourceName(path: string): string {
@@ -69,35 +98,59 @@ export default function App() {
   const [connected, setConnected] = useState<boolean | null>(null);
   const [connectionNote, setConnectionNote] = useState('');
   const [ready, setReady] = useState(false);
+  const [hostKind, setHostKind] = useState<HostKind>('none');
+  const [hostError, setHostError] = useState('');
   const [selection, setSelection] = useState('');
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [hits, setHits] = useState<SearchHit[]>([]);
+  /** Weakly related cards are collapsed by default: they are context, not evidence. */
+  const [showWeakCards, setShowWeakCards] = useState(false);
   const [busy, setBusy] = useState<Action | 'write' | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [marks, setMarks] = useState<MarkupRecord[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  /** Binding details are reference material, not something to read per selection. */
+  const [showProject, setShowProject] = useState(false);
   const [action, setAction] = useState<Action | 'write' | null>(null);
   const [instruction, setInstruction] = useState('');
   const [messages, setMessages] = useState<AskMessage[]>([]);
+  const [plainDemo, setPlainDemo] = useState(false);
+  const [project, setProject] = useState<ProjectView | null>(null);
+  const [docIdentity, setDocIdentity] = useState<{ path: string; title: string } | null>(null);
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [projectNote, setProjectNote] = useState('');
   const [draftId, setDraftId] = useState<number | undefined>(undefined);
   const [webEnabled, setWebEnabled] = useState(() => localStorage.getItem('evidence-writer.webVerify') === '1');
   const [webService, setWebService] = useState<WebSearchStatus | null>(null);
   const [tiers, setTiers] = useState<TierKey[]>(() => {
+    // v3: MCP became a working source (local SAG knowledge base), so an empty or
+    // older saved selection would silently keep it switched off. Re-seed from the
+    // new default and let the author narrow it afterwards.
+    const DEFAULTS: TierKey[] = ['project', 'general', 'mcp'];
     try {
-      const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers:v2') || '[]') as TierKey[];
-      return saved.length ? saved : ['project', 'general', 'mcp'];
-    } catch { return ['project', 'general', 'mcp']; }
+      const saved = JSON.parse(localStorage.getItem('evidence-writer:tiers:v3') || 'null') as TierKey[] | null;
+      if (Array.isArray(saved) && saved.length) return saved;
+      localStorage.setItem('evidence-writer:tiers:v3', JSON.stringify(DEFAULTS));
+      return DEFAULTS;
+    } catch { return DEFAULTS; }
   });
   const localTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectionRef = useRef('');
   const requestSeq = useRef(0);
 
-  const verifyOptions = useCallback((): VerifyOptions => ({
-    includeWeb: webEnabled,
-    tiers: [...tiers, ...(webEnabled && !tiers.includes('web') ? ['web' as TierKey] : [])],
-    ...(draftId ? { draftId } : {}),
-  }), [webEnabled, tiers, draftId]);
+  /**
+   * The project bound to this document wins over any draft id carried over from a
+   * previous action: "项目库" must always mean the file the author is looking at.
+   */
+  const verifyOptions = useCallback((): VerifyOptions => {
+    const scopedDraftId = project?.id ?? draftId;
+    return {
+      includeWeb: webEnabled,
+      tiers: [...tiers, ...(webEnabled && !tiers.includes('web') ? ['web' as TierKey] : [])],
+      ...(scopedDraftId ? { draftId: scopedDraftId } : {}),
+    };
+  }, [webEnabled, tiers, draftId, project]);
 
   const testConnection = useCallback(async (base?: string) => {
     if (base) {
@@ -120,8 +173,26 @@ export default function App() {
   useEffect(() => {
     void testConnection();
     void ensureWord()
-      .then(() => setReady(true))
-      .catch((cause: Error) => setError(cause.message));
+      .then((kind) => { setHostKind(kind); setReady(true); })
+      .catch((cause: Error) => {
+        // A failed host handshake must not leave the pane looking empty: record the
+        // reason as a host-level notice so the panels below still render and explain
+        // themselves instead of showing a blank shell.
+        setHostKind('none');
+        setHostError(cause.message);
+        // Report it too: when the pane is blank there is no console to read.
+        try {
+          void fetch('/api/client-log', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'ensureWord-failed',
+              message: cause.message.slice(0, 1500),
+              detail: (cause.stack ?? '').slice(0, 3000),
+            }),
+          }).catch(() => undefined);
+        } catch { /* ignore */ }
+      });
   }, [testConnection]);
 
   /** Local, model-free retrieval fires as soon as the selection settles. */
@@ -135,7 +206,12 @@ export default function App() {
       localTimer.current = setTimeout(async () => {
         const seq = ++requestSeq.current;
         try {
-          const data = await searchTiered(text, { tiers: [...tiers, ...(webEnabled ? ['web' as TierKey] : [])], limit: 6 });
+          const scoped = project?.id ?? draftId;
+          const data = await searchTiered(text, {
+            tiers: [...tiers, ...(webEnabled ? ['web' as TierKey] : [])],
+            limit: 6,
+            ...(scoped ? { draftId: scoped } : {}),
+          });
           if (seq !== requestSeq.current || selectionRef.current !== text) return;
           setHits(Object.values(data.tiers).flat().slice(0, 6));
         } catch {
@@ -145,11 +221,14 @@ export default function App() {
     } catch (cause) {
       setError((cause as Error).message);
     }
-  }, [tiers, webEnabled]);
+  }, [tiers, webEnabled, project, draftId]);
 
   useEffect(() => {
     if (!ready) return;
     void refreshSelection();
+    if (hostKind === 'plain') {
+      return onPlainSelectionChange(() => { void refreshSelection(); });
+    }
     const handler = () => { void refreshSelection(); };
     try {
       Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, handler);
@@ -157,12 +236,49 @@ export default function App() {
         try { Office.context.document.removeHandlerAsync(Office.EventType.DocumentSelectionChanged, handler); } catch { /* ignore */ }
       };
     } catch { return; }
-  }, [ready, refreshSelection]);
+  }, [ready, hostKind, refreshSelection]);
+
+  /** Sandbox shell only: give the pane a document to read a selection from. */
+  useEffect(() => {
+    if (hostKind !== 'plain') return;
+    const mount = document.getElementById('plain-host');
+    if (mount) {
+      mountPlainDocument(mount, PLAIN_SEED);
+      const editor = document.getElementById('ew-plain-doc');
+      const tip = document.querySelector('.sandbox-tip');
+      if (editor && tip) tip.after(editor);
+    }
+  }, [hostKind]);
+
+  /**
+   * Read the open document's identity and look up (never create) its project.
+   *
+   * Runs for both shells: the sandbox reports a title-only identity, which is
+   * enough for a title-based lookup, and the Word host reports a real path. When
+   * the host never came up there is nothing to identify, so this stays idle.
+   */
+  const refreshProject = useCallback(async () => {
+    if (hostKind === 'none') return;
+    try {
+      const identity = await getDocumentIdentity();
+      setDocIdentity(identity);
+      const result = await resolveProject({
+        ...(identity.path ? { sourcePath: identity.path } : {}),
+        ...(identity.title ? { title: identity.title } : {}),
+        create: false,
+      });
+      setProject(result.project ?? null);
+    } catch (cause) {
+      setProjectNote((cause as Error).message);
+    }
+  }, [hostKind]);
+
+  useEffect(() => { void refreshProject(); }, [refreshProject]);
 
   const toggleTier = (tier: TierKey) => {
     setTiers((current) => {
       const next = current.includes(tier) ? current.filter((item) => item !== tier) : [...current, tier];
-      localStorage.setItem('evidence-writer:tiers:v2', JSON.stringify(next));
+      localStorage.setItem('evidence-writer:tiers:v3', JSON.stringify(next));
       return next;
     });
   };
@@ -308,6 +424,53 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
+  /** Bind the open document to a project, creating one if nothing matches. */
+  const bindProject = async () => {
+    if (!docIdentity) return;
+    setProjectBusy(true); setProjectNote(''); setError('');
+    try {
+      const result = await resolveProject({
+        ...(docIdentity.path ? { sourcePath: docIdentity.path } : {}),
+        title: docIdentity.title,
+        create: true,
+      });
+      setProject(result.project ?? null);
+      if (result.project) {
+        setProjectNote(result.created
+          ? `已新建项目「${result.project.title}」，可在网页端上传项目级材料`
+          : `已关联到已有项目「${result.project.title}」`);
+      }
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setProjectBusy(false); }
+  };
+
+  /** Detach the document. Materials stay in the web UI: nothing is deleted here. */
+  const unbindProject = async () => {
+    if (!project) return;
+    setProjectBusy(true); setProjectNote(''); setError('');
+    try {
+      await detachProject(project.id);
+      setProject(null);
+      setProjectNote('已解除关联。项目与材料仍保留在网页端。');
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setProjectBusy(false); }
+  };
+
+  /** Sandbox only: prove highlight/comment/clear work without calling a model. */
+  const plainMarkDemo = async (verdict: Verdict, withMark: boolean) => {
+    setError(''); setMessage('');
+    if (!withMark) { await clear(); return; }
+    if (!selection) { setError('请先在沙箱文档中选中一段文字'); return; }
+    setBusy('write');
+    try {
+      const record = await markSelection(verdict, `判定：${VERDICT_LABEL[verdict]}（沙箱演练，未调用模型）`);
+      setMarks((previous) => [...previous, record]);
+      setMessage(`已写入高亮与批注：${VERDICT_LABEL[verdict]}（沙箱演练）`);
+    } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
+  };
+
   const adopt = async (card: EvidenceCardView) => {
     const replacement = card.suggestion || result?.suggestion?.text || '';
     if (!replacement) { setError('这条证据没有可用的修改建议'); return; }
@@ -329,18 +492,58 @@ export default function App() {
   };
 
   return (
-    <main className="app">
-      <header className="header">
-        <div>
-          <h1>Evidence Writer</h1>
-          <p className="subtitle">在 Word 中核验与改写 · 证据来自本机服务</p>
+    <div className={`shell ${hostKind}`}>
+      {/*
+        The sandbox document sits beside the pane in the plain shell and is simply
+        absent in Word. Every panel below must stay OUTSIDE this conditional: an
+        earlier revision nested the whole panel column inside the `plain` branch,
+        which left the Word pane rendering a bare header and nothing else.
+      */}
+      {hostKind === 'plain' && (
+        <div className="sandbox-wrap">
+          <div id="plain-host" className="plain-host">
+            <p className="sandbox-tip">
+              浏览器沙箱 · 交互与 Word 内完全一致（Office.js 由本地文档模拟）。
+              在下方文字中划选一句 → 右侧自动检索并核验。
+            </p>
+          </div>
         </div>
-        <span className={`dot ${connected === true ? 'on' : connected === false ? 'off' : ''}`} />
-      </header>
+      )}
+      <main className="app">
+      {/*
+        No product masthead. The pane lives inside Word, where the user already
+        knows which tool they opened; a title and tagline only pushed the working
+        content (selection, verdict, cards) below the fold. The connection dot
+        survives inside the settings strip, which is where its state belongs.
+      */}
+      {hostError && (
+        <section className="panel host-error">
+          <h2>宿主未就绪</h2>
+          <p className="notice err">{hostError}</p>
+          <p className="note">
+            面板功能暂时不可用。若在 Word 中打开，请确认是桌面版 Word 且版本较新；
+            也可在浏览器中打开 <code>/word-addin/taskpane.html?shell=plain</code> 先验证服务端。
+          </p>
+        </section>
+      )}
 
-      <section className="panel">
+      {!hostError && !ready && (
+        <p className="note">正在连接 Word 宿主…</p>
+      )}
+
+      {/*
+        Configuration lives in one collapsed strip. Connection, tier switches and
+        project binding are set once and then rarely touched, while the cards below
+        are read on every selection — so the chrome must not push them down.
+      */}
+      <section className="panel config-panel">
         <button className="link" onClick={() => setShowSettings((value) => !value)}>
+          <span className={`dot ${connected === true ? 'on' : connected === false ? 'off' : ''}`} />
           {showSettings ? '收起设置' : '连接与检索设置'}
+          <span className="config-summary">
+            {tiers.map((tier) => TIER_LABEL[tier]).join('/')}
+            {webEnabled ? ' · 联网兜底' : ''}
+          </span>
         </button>
         {showSettings && (
           <div className="settings">
@@ -377,12 +580,84 @@ export default function App() {
         )}
       </section>
 
+      <section className="panel project-panel">
+        <div className="row">
+          <h2>当前文档 · 项目</h2>
+          <div className="row-tight">
+            {project
+              ? <span className="pill on">{`已关联 · ${project.documentCount} 篇`}</span>
+              : <span className="pill">未关联</span>}
+            <button className="link" onClick={() => setShowProject((value) => !value)}>
+              {showProject ? '收起' : '详情'}
+            </button>
+          </div>
+        </div>
+        {showProject && (
+        <>
+        <p className="path" title={docIdentity?.path || ''}>
+          {docIdentity
+            ? (docIdentity.path || `${docIdentity.title}（尚未保存）`)
+            : '正在读取文档信息…'}
+        </p>
+        {project ? (
+          <>
+            <p className="note">
+              项目「{project.title}」· 材料 {project.documentCount} 篇 / {project.passageCount} 段
+              · 核验时「项目库」一档即来自这里
+            </p>
+            <div className="actions wrap">
+              <button className="ghost" disabled={projectBusy} onClick={() => void unbindProject()}>
+                解除关联
+              </button>
+              <button className="ghost" disabled={projectBusy} onClick={() => void refreshProject()}>
+                刷新状态
+              </button>
+            </div>
+            <p className="note">
+              在网页端打开「项目」页上传本项目材料，索引完成后此处数字会自动更新。
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="note">
+              把当前文档纳入项目库后，就能在网页端为它上传项目级材料（合同、年报、底稿等），
+              核验时会优先使用这些材料。
+            </p>
+            <div className="actions wrap">
+              <button
+                disabled={projectBusy || !docIdentity}
+                onClick={() => void bindProject()}
+              >
+                {projectBusy ? '处理中…' : '纳入项目库'}
+              </button>
+              <button className="ghost" disabled={projectBusy} onClick={() => void refreshProject()}>
+                刷新状态
+              </button>
+            </div>
+            {docIdentity && !docIdentity.path && (
+              <p className="note warn">
+                文档尚未保存，无法建立路径关联。请先保存为 .docx 再纳入项目库。
+              </p>
+            )}
+          </>
+        )}
+        {projectNote && <p className="notice ok">{projectNote}</p>}
+        </>
+        )}
+      </section>
+
+      {/*
+        Layout priority: the evidence result is what the author reads, so the
+        selection + verdict + cards sit at the top. Configuration panels
+        (connection, project binding) are collapsible and start collapsed once a
+        connection is known, because they used to push the cards below the fold.
+      */}
       <section className="panel selection-panel">
         <div className="row">
           <h2>选中文字</h2>
           <button className="ghost" onClick={() => void refreshSelection()}>刷新选区</button>
         </div>
-        <div className="selection">{selection || '请在 Word 中选中一段文字'}</div>
+        <div className="selection">{selection || (hostKind === 'plain' ? '请在左侧沙箱文档中选中一段文字' : '请在 Word 中选中一段文字')}</div>
         <div className="action-bar">
           {ACTIONS.map((item) => (
             <button
@@ -395,6 +670,175 @@ export default function App() {
             >{item.label}</button>
           ))}
         </div>
+        {hostKind === 'plain' && (
+          <div className="sandbox-tools">
+            <button
+              className="ghost"
+              disabled={busy !== null || !selection}
+              title="不调用模型，直接验证高亮与批注回写链路"
+              onClick={() => void plainMarkDemo('support', true)}
+            >演练：高亮+批注</button>
+            <button
+              className="ghost"
+              disabled={busy !== null || marks.length === 0}
+              onClick={() => void plainMarkDemo('support', false)}
+            >清除标记</button>
+          </div>
+        )}
+      </section>
+
+      {result && (
+        <section className="panel result-panel">
+          <div className="verdict-head">
+            <span className={`badge ${result.verdict ?? 'unclear'}`}>
+              {VERDICT_LABEL[result.verdict ?? 'unclear']}
+            </span>
+            {result.epistemicStatus && EPISTEMIC_LABEL[result.epistemicStatus] && (
+              <span className={`pill ${EPISTEMIC_LABEL[result.epistemicStatus].cls}`}>
+                {EPISTEMIC_LABEL[result.epistemicStatus].label}
+              </span>
+            )}
+            {(() => {
+              // Objective strength comes from verifiable signals (exact quote,
+              // independent source), unlike the model's own confidence score.
+              const strength = result.evidenceCards?.length
+                ? sourceStrength(result.evidenceCards[0])
+                : null;
+              return strength ? <span className={`strength ${strength.className}`}>{strength.label}</span> : null;
+            })()}
+          </div>
+          {result.reason && <p className="reason">{result.reason}</p>}
+          {result.conditions && (
+            <div className="condition-box">
+              <span className="condition-label">适用条件</span>
+              <p>{result.conditions}</p>
+            </div>
+          )}
+          <div className="actions">
+            <button disabled={busy !== null} onClick={() => void writeBackVerdict()}>高亮并写入批注</button>
+            <button className="ghost" disabled={busy !== null || marks.length === 0} onClick={() => void clear()}>清除标记</button>
+          </div>
+        </section>
+      )}
+
+      <section className="panel cards-panel">
+        {(() => {
+          // Order by relevance alone, strongest first.
+          //
+          // Verdict direction must never influence this: a passage that contradicts
+          // the claim is exactly as relevant as one that supports it, and burying
+          // counter-evidence below supportive cards would bias every review. The
+          // earlier sort grouped by the weak/strong flag first, which also demoted a
+          // strongly-related contradiction below an unrelated agreement.
+          const cards = result?.evidenceCards ?? [];
+          const ranked = [...cards].sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0));
+          const strong = ranked.filter((card) => !card.lowRelevance);
+          const weak = ranked.filter((card) => card.lowRelevance);
+          const visible = showWeakCards ? ranked : strong;
+
+          return (
+            <>
+              <div className="row">
+                <h2>证据卡片</h2>
+                <span className="source">
+                  {cards.length
+                    ? `可用 ${strong.length} 条${weak.length ? ` · 弱相关 ${weak.length} 条` : ''}`
+                    : hits.length ? `本地候选 ${hits.length} · 未核验` : '选中即检索'}
+                </span>
+              </div>
+
+              {!cards.length && hits.length > 0 && (
+                <p className="note">下方为本地检索候选（未调用模型）。点「核验」获取判定与理由。</p>
+              )}
+
+              {cards.length > 0 && visible.map((card, index) => (
+                <article key={`card-${card.id}`} className={`card ${card.lowRelevance ? 'weak' : ''}`}>
+                  <div className="card-head">
+                    <span className="card-index">{index + 1}</span>
+                    {/* Verdict sits beside relevance, not above it: a contradiction is
+                        as relevant as a confirmation, and the number makes the order
+                        auditable instead of looking arbitrary. */}
+                    <span className={`badge ${card.verdict}`}>{VERDICT_LABEL[card.verdict]}</span>
+                    {typeof card.relevance === 'number' && (
+                      <span className="relevance-score" title="与本句的措辞相关度，决定排序">
+                        {Math.round(card.relevance * 100)}%
+                      </span>
+                    )}
+                    <span className={`pill tier-${card.tier ?? card.sourceKind ?? 'general'}`}>
+                      {TIER_LABEL[String(card.tier ?? card.sourceKind ?? 'general')] ?? '通用库'}
+                    </span>
+                    {card.lowRelevance && <span className="pill weak-pill" title="引文与本句措辞重叠较弱，仅供参考">弱相关</span>}
+                    {sourceStrength(card) && (
+                      <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
+                    )}
+                    {card.selfReference && <span className="pill self-pill" title="证据来自本稿自身，不能独立佐证">本稿自引</span>}
+                    {card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus] && (
+                      <span className={`pill ${EPISTEMIC_LABEL[card.epistemicStatus].cls}`}>
+                        {EPISTEMIC_LABEL[card.epistemicStatus].label}
+                      </span>
+                    )}
+                    {card.sourceKind === 'web' && card.url && (
+                      <a className="card-link" href={card.url} target="_blank" rel="noreferrer">原文 ↗</a>
+                    )}
+                  </div>
+
+                  <p className="path" title={card.path}>{cardSource(card)}</p>
+
+                  {/* The heading locates the quote inside a long document; without it a
+                      card is just an unattributed fragment. */}
+                  {card.sourceHeading && (
+                    <p className="card-locator">§ {card.sourceHeading}</p>
+                  )}
+
+                  <blockquote>{card.quote}</blockquote>
+
+                  {/* Why this passage matters to the claim is the single most useful line
+                      on a card, so it sits directly under the quote. */}
+                  {card.stanceNote && <p className="stance">{card.stanceNote}</p>}
+
+                  {!card.quoteExact && <p className="note warn">原文已变化，引用可能不再精确</p>}
+
+                  {card.suggestion && (
+                    <div className="suggestion">
+                      <div className="suggestion-head">
+                        <span className="tag">
+                          {card.suggestionSource === 'model' ? '模型建议'
+                            : card.suggestionSource === 'rule' ? '规则建议' : '建议'}
+                        </span>
+                        <button className="ghost small" disabled={busy !== null} onClick={() => void adopt(card)}>
+                          一键采纳
+                        </button>
+                      </div>
+                      <p>{card.suggestion}</p>
+                    </div>
+                  )}
+                </article>
+              ))}
+
+              {!cards.length && hits.length > 0 && hits.map((hit, index) => (
+                <article key={`hit-${hit.passageId ?? index}`} className="card local">
+                  <div className="card-head">
+                    <span className="card-index">{index + 1}</span>
+                    <span className="pill">{TIER_LABEL[hit.tier ?? hit.source] ?? hit.source}</span>
+                    {hit.derived && <span className="note">派生副本</span>}
+                  </div>
+                  <p className="path" title={hit.path}>{hitSource(hit)}</p>
+                  <blockquote>{hit.text}</blockquote>
+                </article>
+              ))}
+
+              {cards.length > 0 && weak.length > 0 && (
+                <button className="ghost wide" onClick={() => setShowWeakCards((value) => !value)}>
+                  {showWeakCards ? `收起 ${weak.length} 条弱相关` : `显示 ${weak.length} 条弱相关（仅作对照）`}
+                </button>
+              )}
+
+              {!cards.length && !hits.length && (
+                <p className="note">选中文字后会自动检索本地证据，无需点击。</p>
+              )}
+            </>
+          );
+        })()}
       </section>
 
       {action === 'cowrite' && (
@@ -445,73 +889,12 @@ export default function App() {
         </section>
       )}
 
-      {result && (
-        <section className="panel">
-          <div className="row">
-            <h2>核验结果</h2>
-            <span className={`badge ${result.verdict ?? 'unclear'}`}>
-              {VERDICT_LABEL[result.verdict ?? 'unclear']}
-            </span>
-          </div>
-          {result.reason && <p className="reason">{result.reason}</p>}
-          <div className="actions">
-            <button disabled={busy !== null} onClick={() => void writeBackVerdict()}>高亮并写入批注</button>
-            <button className="ghost" disabled={busy !== null || marks.length === 0} onClick={() => void clear()}>清除标记</button>
-          </div>
-        </section>
-      )}
-
-      <section className="panel">
-        <div className="row">
-          <h2>证据卡片</h2>
-          <span className="source">{hits.length ? `本地候选 ${hits.length}` : '选中即检索'}</span>
-        </div>
-        {!result?.evidenceCards?.length && hits.length > 0 && (
-          <p className="note">下方为本地检索候选（未调用模型）。点「核验」获取判定与理由。</p>
-        )}
-        {result?.evidenceCards?.length ? (
-          result.evidenceCards.map((card) => (
-            <article key={`card-${card.id}`} className="card">
-              <div className="row">
-                <span className={`badge ${card.verdict}`}>{VERDICT_LABEL[card.verdict]}</span>
-                {sourceStrength(card) && <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>}
-              </div>
-              <p className="path" title={card.path}>{cardSource(card)}</p>
-              {card.stanceNote && <p className="note">{card.stanceNote}</p>}
-              {card.sourceKind === 'web' && card.url && (
-                <p><a href={card.url} target="_blank" rel="noreferrer">打开联网原文 ↗</a></p>
-              )}
-              <blockquote>{card.quote}</blockquote>
-              {!card.quoteExact && <p className="note warn">原文已变化，引用可能不再精确</p>}
-              {card.suggestion && (
-                <div className="suggestion">
-                  <span className="tag">{card.suggestionSource === 'model' ? '模型建议' : card.suggestionSource === 'rule' ? '规则建议' : '建议'}</span>
-                  <p>{card.suggestion}</p>
-                  <button disabled={busy !== null} onClick={() => void adopt(card)}>一键采纳</button>
-                </div>
-              )}
-            </article>
-          ))
-        ) : hits.length > 0 ? (
-          hits.map((hit, index) => (
-            <article key={`hit-${hit.passageId ?? index}`} className="card local">
-              <div className="row">
-                <span className="pill">{TIER_LABEL[hit.tier ?? hit.source] ?? hit.source}</span>
-                {hit.derived && <span className="note">派生副本</span>}
-              </div>
-              <p className="path" title={hit.path}>{hitSource(hit)}</p>
-              <blockquote>{hit.text}</blockquote>
-            </article>
-          ))
-        ) : (
-          <p className="note">选中文字后会自动检索本地证据，无需点击。</p>
-        )}
-      </section>
 
       {message && <p className="notice ok">{message}</p>}
       {error && <p className="notice err">{error}</p>}
       {ready === false && <p className="note">正在等待 Word 就绪…</p>}
-    </main>
+      </main>
+    </div>
   );
 }
 

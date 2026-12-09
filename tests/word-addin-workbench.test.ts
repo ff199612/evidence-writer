@@ -63,9 +63,43 @@ describe('Word add-in is the writing workbench', () => {
   });
 
   it('bundles Office.js locally instead of depending on the Microsoft CDN', () => {
-    expect(taskpane).toContain('src="/office.js"');
+    expect(taskpane).toContain('src="/word-addin/office.js"');
+    // The CDN sends no CORS headers, which turns any runtime error into an
+    // undiagnosable "Script error. @ :0" inside the pane.
     expect(taskpane).not.toContain('appsforoffice.microsoft.com/lib');
     expect(manifest).toContain('alcdn.msauth.net');
+  });
+
+  it('loads the runtime pieces Office.js needs, in order', () => {
+    // Self-hosting Office.js requires four co-located pieces. Missing any of them
+    // makes the handshake stall silently: Office.onReady never resolves and the
+    // pane renders only its static header.
+    const ajax = taskpane.indexOf('/word-addin/microsoftajax.js');
+    const office = taskpane.indexOf('/word-addin/office.js');
+    expect(ajax).toBeGreaterThan(-1);
+    expect(office).toBeGreaterThan(ajax);
+
+    // The language pack begins with Type.registerNamespace("Strings"), so the
+    // Ajax library must load first or that script throws and never registers.
+    const pack = read('word-addin/public/zh-cn/office_strings.js');
+    expect(pack).toContain('Type.registerNamespace');
+
+    // The runtime loads this telemetry module and dereferences DataCategories:
+    // an incomplete stub throws ProductServiceUsage and aborts initialisation.
+    const telemetry = read('word-addin/public/telemetry/oteljs_agave.js');
+    expect(telemetry).toContain('DataCategories');
+    expect(telemetry).toContain('ProductServiceUsage');
+    expect(telemetry).toContain('AgaveSink');
+  });
+
+  it('seeds Office.initialize before office.js so the handshake cannot deadlock', () => {
+    // office.js waits for `initialize != undefined`, then assigns it only after
+    // that wait succeeds. When the host injects no initialize the wait never
+    // completes, so the pane must provide it up front.
+    const seed = taskpane.indexOf('window.Office.initialize');
+    const office = taskpane.indexOf('/word-addin/office.js');
+    expect(seed).toBeGreaterThan(-1);
+    expect(office).toBeGreaterThan(seed);
   });
 
   it('emits a classic script so IE11-based task panes can load the bundle', () => {

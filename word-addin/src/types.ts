@@ -65,6 +65,11 @@ export interface VerifyResponse {
   claim?: string;
   verdict?: Verdict;
   reason?: string;
+  /** Conditions under which the verdict holds; surfaced so a "support" is not over-read. */
+  conditions?: string;
+  /** Trust marker computed server-side: fact vs. inference. */
+  epistemicStatus?: string;
+  confidence?: number;
   suggestion?: CardSuggestion;
   evidenceCards?: EvidenceCardView[];
   rejected?: unknown[];

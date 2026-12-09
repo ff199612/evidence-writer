@@ -141,3 +141,42 @@ export function setSuggestionStatus(cardId: number, status: 'accepted' | 'dismis
     body: JSON.stringify({ status }),
   });
 }
+
+export interface ProjectView {
+  id: number;
+  title: string;
+  libraryId: number;
+  libraryName: string;
+  documentCount: number;
+  passageCount: number;
+  sourcePath: string;
+}
+
+export interface ResolveProjectResponse {
+  ok: boolean;
+  project: ProjectView | null;
+  created: boolean;
+  error?: string;
+}
+
+/**
+ * Look up (or create) the project bound to the open document.
+ *
+ * `create: false` is a pure lookup: opening Word should never silently create
+ * empty projects. Only an explicit "纳入项目库" press passes `create: true`.
+ */
+export function resolveProject(
+  input: { sourcePath?: string; title?: string; create?: boolean },
+): Promise<ResolveProjectResponse> {
+  return request<ResolveProjectResponse>('/api/projects/resolve', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function detachProject(draftId: number): Promise<{ ok: boolean; project: ProjectView }> {
+  return request('/api/projects/detach', {
+    method: 'POST',
+    body: JSON.stringify({ draftId }),
+  });
+}
