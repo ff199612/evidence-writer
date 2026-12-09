@@ -38,6 +38,10 @@ const VERDICT_LABEL: Record<Verdict, string> = {
 
 const TIER_LABEL: Record<string, string> = {
   project: '项目库', general: '通用库', mcp: '外部MCP', sag: '外部MCP', web: '联网核查',
+  // The backend labels any local-library hit 'local' unless it knows the tier, and the
+  // tier is what the reader needs — 'local' on its own would be a fifth bucket that no
+  // filter matches.
+  local: '通用库',
 };
 
 /**
@@ -1140,9 +1144,17 @@ export default function App() {
           const ranked = [...cards].sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0));
           const strong = ranked.filter((card) => !card.lowRelevance);
           const weak = ranked.filter((card) => card.lowRelevance);
+          // Map a card onto one of the four filter buckets.
+          //
+          // The backend reports local library hits as sourceKind 'local', which is not
+          // one of the buckets, so every card of that kind failed the includes() test
+          // and the column rendered empty while the counts above said six existed.
+          // A local hit also carries its tier when it has one; fall back to 通用库.
           const cardTierKey = (card: EvidenceCardView): string => {
             const tier = card.tier ?? card.sourceKind ?? 'general';
-            return tier === 'sag' ? 'mcp' : tier;
+            if (tier === 'sag') return 'mcp';
+            if (tier === 'local') return card.tier === 'project' ? 'project' : 'general';
+            return tier;
           };
           const shown = showWeakCards ? ranked : strong;
           const bySource = shown.filter((card) => sourceFilter.includes(cardTierKey(card)));
@@ -1355,7 +1367,13 @@ export default function App() {
                   ));
                 };
                 return (
-                <article key={`card-${card.id}`} className={`card ${card.lowRelevance ? 'weak' : ''} ${open ? '' : 'card-collapsed'}`}>
+                <article
+                  key={`card-${card.id}`}
+                  // The verdict drives the left edge colour, as on the web panel. Without
+                  // it every card carried the same accent stripe and the column could not
+                  // be scanned for the one contradictory source among the agreements.
+                  className={`card v-${card.verdict} ${card.lowRelevance ? 'weak' : ''} ${open ? '' : 'card-collapsed'}`}
+                >
                   <div
                     className={`card-head${collapsible ? ' clickable' : ''}`}
                     role={collapsible ? 'button' : undefined}

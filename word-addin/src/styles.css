@@ -1097,3 +1097,12 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 .empty-filter .note {
   margin: 0 0 6px;
 }
+
+/* ---- Verdict-coloured card edges ---------------------------------------- */
+/* Mirrors the web panel: the left stripe is the verdict, so a contradiction stands
+   out while scrolling past agreements. The base .card rule painted every card the
+   same accent colour, which made the column look uniform at a glance. */
+.card.v-contradict { border-left-color: #c94f4f; }
+.card.v-support    { border-left-color: #2f8a6a; }
+.card.v-qualify    { border-left-color: #c08a2e; }
+.card.v-unclear    { border-left-color: #a8a29b; }

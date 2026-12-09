@@ -311,24 +311,31 @@ export async function getSelectionContext(chars = 3000): Promise<SelectionContex
     selection.load('text');
     let before = '';
     let after = '';
-    const selected = (selection.text || '').trim();
+    // `load` only queues the request; `selection.text` stays undefined until a sync
+    // completes. Reading it here — before any sync — threw "属性 text 不可用，请先调用
+    // load 方法，再调用 context.sync()", which aborted 人机双写 before it produced
+    // anything. Both proxies are loaded and both are awaited, so the reads below see
+    // real values.
+    let selected = '';
+    let whole = '';
     try {
       // 'Whole' is the selection's containing paragraph. Splitting it around the
       // selection gives read-only context without pulling in the entire document.
       const paragraph = selection.getRange('Whole');
       paragraph.load('text');
       await context.sync();
-      const whole = paragraph.text || '';
-      const at = whole.indexOf(selected) >= 0
-        ? whole.indexOf(selected)
-        : whole.indexOf((selection.text || '').trim());
-      if (at >= 0) {
-        before = whole.slice(Math.max(0, at - chars), at);
-        after = whole.slice(at + selected.length, at + selected.length + chars);
-      }
+      selected = (selection.text || '').trim();
+      whole = paragraph.text || '';
     } catch {
-      // Paragraph context is optional; co-writing still works without it.
-      await context.sync();
+      // Paragraph context is optional; co-writing still works without it, but the
+      // selection itself is not — retry that on its own so the pane has something.
+      await context.sync().catch(() => undefined);
+      selected = (selection.text || '').trim();
+    }
+    const at = selected ? whole.indexOf(selected) : -1;
+    if (at >= 0) {
+      before = whole.slice(Math.max(0, at - chars), at);
+      after = whole.slice(at + selected.length, at + selected.length + chars);
     }
     return { selection: selected, before, after };
   });
