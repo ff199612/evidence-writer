@@ -209,3 +209,23 @@ export interface DocumentVerifyResponse {
   problemParagraphs?: Array<{ index: number; text: string; verdict: Verdict; reason: string }>;
   conflicts?: unknown[];
 }
+
+/** A group of cards about the same claim that carry incompatible verdicts. */
+export interface ConflictGroup {
+  key: string;
+  claim: string;
+  verdicts: string[];
+  counts: Record<string, number>;
+  cards: Array<{
+    id: number;
+    verdict: string;
+    claim?: string;
+    quote?: string;
+    path?: string;
+  }>;
+  severity: 'high' | 'medium';
+  reason: string;
+}
+
+export type ConflictAction =
+  | 'accept_support' | 'accept_contradict' | 'accept_qualify' | 'keep_both' | 'dismiss';

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  askQuestion, checkHealth, cowrite, detachProject, generateDraft, getApiBase, getStatus,
+  askQuestion, checkHealth, cowrite, detachProject, generateDraft, getApiBase, getConflicts, resolveConflict, getStatus,
   getWebSearchStatus, polishText, resolveProject, searchTiered, setApiBase, setSuggestionStatus,
   verifyClaim, verifyDocument, continueText,
   type ProjectView, type VerifyOptions,
@@ -12,7 +12,8 @@ import {
   type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
-  AskMessage, DocumentVerifyResponse, EvidenceCardView, SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
+  AskMessage, ConflictAction, ConflictGroup, DocumentVerifyResponse, EvidenceCardView,
+  SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
 } from './types';
 import './styles.css';
 
@@ -221,6 +222,14 @@ export default function App() {
       return saved?.length ? saved : ['project', 'general', 'mcp', 'web'];
     } catch { return ['project', 'general', 'mcp', 'web']; }
   });
+  /**
+   * Conflicting verdict groups for the current draft.
+   *
+   * Loaded after a verification rather than on every selection change: a conflict is
+   * a property of the accumulated evidence set, not of the sentence under the cursor.
+   */
+  const [conflicts, setConflicts] = useState<ConflictGroup[]>([]);
+  const [showConflicts, setShowConflicts] = useState(false);
   /** Card ids whose full quote is expanded; long statute articles are clipped by default. */
   const [expandedQuotes, setExpandedQuotes] = useState<number[]>([]);
   /** Full-document verification result; rendered in the evidence-card column. */
@@ -410,6 +419,43 @@ export default function App() {
     });
   };
 
+  /**
+   * Reload conflict groups.
+   *
+   * Failure is swallowed on purpose: conflict detection is advisory, and a pane that
+   * refuses to show its cards because an optional check failed is worse than one
+   * that shows cards without the banner.
+   */
+  const refreshConflicts = useCallback(async (scoped?: number) => {
+    try {
+      const data = await getConflicts(scoped);
+      setConflicts(data.conflicts ?? []);
+    } catch {
+      setConflicts([]);
+    }
+  }, []);
+
+  /**
+   * Record a manual ruling on a conflict group.
+   *
+   * Only the two non-committal actions are offered in the pane. The web app can
+   * declare which verdict wins, but on a narrow screen that is one tap away from
+   * silently overwriting a judgement — "keep both" and "dismiss" record that the
+   * author looked without asserting which side is right.
+   */
+  const ruleConflict = async (group: ConflictGroup, action: ConflictAction) => {
+    const scoped = project?.id ?? draftId;
+    if (!scoped) { setError('该项目未绑定文档，无法裁定冲突'); return; }
+    setBusy('verify'); setError(''); setMessage('');
+    try {
+      const data = await resolveConflict({ draftId: scoped, key: group.key, action });
+      if (!data.ok) { setError(data.error || '裁定失败'); return; }
+      setMessage(action === 'keep_both' ? '已标记保留两说' : '已忽略该冲突');
+      await refreshConflicts(scoped);
+      if (conflicts.length <= 1) setShowConflicts(false);
+    } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
+  };
+
   const runVerify = async () => {
     if (!selection) { setError('请先在 Word 中选中要核验的句子'); return; }
     setBusy('verify');
@@ -420,6 +466,7 @@ export default function App() {
       const cacheTag = response.cache?.hit ? '命中核验缓存' : '核验完成';
       const webUsed = response.passagesConsidered?.some((item) => item.sourceKind === 'web') ?? false;
       setMessage(`${cacheTag}${webUsed ? ' · 已使用联网核查，需人工复核' : ''}`);
+      void refreshConflicts(project?.id ?? draftId ?? undefined);
     } catch (cause) {
       setError((cause as Error).message);
     } finally { setBusy(null); }
@@ -948,6 +995,12 @@ export default function App() {
           const visible = verdictFilter === 'all'
             ? bySource
             : bySource.filter((card) => card.verdict === verdictFilter);
+          // Card ids that appear in any conflict group, so the row itself can say so.
+          // The banner names the problem for the set; without this the author still has
+          // to cross-reference which of the rows are implicated.
+          const conflictedCardIds = new Set(
+            conflicts.flatMap((group) => group.cards.map((card) => card.id)),
+          );
           const verdictCounts = {
             support: ranked.filter((card) => card.verdict === 'support').length,
             contradict: ranked.filter((card) => card.verdict === 'contradict').length,
@@ -968,6 +1021,86 @@ export default function App() {
 
               {!cards.length && hits.length > 0 && (
                 <p className="note">下方为检索候选（未调用模型）。点「核验」获取判定与理由。</p>
+              )}
+
+              {/* Conflicts lead the column: they describe the evidence SET, not one card,
+                  so burying them beside individual rows would misrepresent the problem as
+                  a per-card detail. Collapsed to one line until opened, since the banner
+                  must not push the cards it is warning about off screen. */}
+              {conflicts.length > 0 && (
+                <div className={`conflict-block ${showConflicts ? 'open' : ''}`}>
+                  <button
+                    className="conflict-banner"
+                    aria-expanded={showConflicts}
+                    onClick={() => setShowConflicts((current) => !current)}
+                    title="同一论断出现不一致判定，需人工复核"
+                  >
+                    <span className="conflict-icon">!</span>
+                    <span className="conflict-text">
+                      检测到 {conflicts.length} 组判定冲突
+                      <small>
+                        {conflicts.filter((group) => group.severity === 'high').length > 0
+                          ? `含 ${conflicts.filter((group) => group.severity === 'high').length} 组高优先级 · 需人工复核`
+                          : '需人工复核'}
+                      </small>
+                    </span>
+                    <span className="conflict-caret">{showConflicts ? '▾' : '▸'}</span>
+                  </button>
+
+                  {showConflicts && (
+                    <div className="conflict-list">
+                      {conflicts.map((group) => (
+                        <article key={group.key} className={`conflict-item ${group.severity}`}>
+                          <div className="conflict-item-head">
+                            <span className={`severity ${group.severity}`}>
+                              {group.severity === 'high' ? '高' : '中'}
+                            </span>
+                            <span className="conflict-claim">{group.claim}</span>
+                          </div>
+                          <p className="conflict-reason">{group.reason}</p>
+                          <div className="conflict-verdicts">
+                            {group.verdicts.map((verdict) => (
+                              <span key={verdict} className={`badge ${verdict}`}>
+                                {VERDICT_LABEL[verdict as Verdict] ?? verdict} × {group.counts[verdict] ?? 0}
+                              </span>
+                            ))}
+                          </div>
+                          <div className="conflict-cards">
+                            {group.cards.slice(0, 3).map((card) => (
+                              <div key={`${group.key}-${card.id}`} className="conflict-card-row">
+                                <span className={`badge ${card.verdict}`}>
+                                  {VERDICT_LABEL[card.verdict as Verdict] ?? card.verdict}
+                                </span>
+                                <span className="conflict-quote">
+                                  {(card.quote ?? '').slice(0, 60)}{(card.quote?.length ?? 0) > 60 ? '…' : ''}
+                                </span>
+                              </div>
+                            ))}
+                            {group.cards.length > 3 && (
+                              <p className="note">另有 {group.cards.length - 3} 张相关卡片</p>
+                            )}
+                          </div>
+                          {(project?.id ?? draftId) ? (
+                            <div className="conflict-actions">
+                              <button
+                                className="ghost small"
+                                disabled={busy !== null || !group.verdicts.length}
+                                onClick={() => void ruleConflict(group, 'keep_both')}
+                              >保留两说</button>
+                              <button
+                                className="ghost small"
+                                disabled={busy !== null}
+                                onClick={() => void ruleConflict(group, 'dismiss')}
+                              >忽略</button>
+                            </div>
+                          ) : (
+                            <p className="note">该项目未绑定文档，暂不可裁定</p>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Verdict summary doubles as the filter. Counts first, because the
@@ -1039,6 +1172,12 @@ export default function App() {
                       {TIER_LABEL[String(card.tier ?? card.sourceKind ?? 'general')] ?? '通用库'}
                     </span>
                     {card.lowRelevance && <span className="pill weak-pill" title="引文与本句措辞重叠较弱，仅供参考">弱相关</span>}
+                    {conflictedCardIds.has(card.id) && (
+                      <span
+                        className="pill conflict-pill"
+                        title="同一论断在不同核验中得出不一致判定，需人工复核"
+                      >判定冲突</span>
+                    )}
                     {sourceStrength(card) && (
                       <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
                     )}

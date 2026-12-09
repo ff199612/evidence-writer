@@ -791,3 +791,136 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   background: #fdf5f4;
   font-weight: 600;
 }
+
+/* ---- Conflict banner ---------------------------------------------------- */
+/* An amber warning, not red: a conflict means two verdicts disagree, which needs a
+   human decision — it is not itself evidence that the passage is wrong. */
+.conflict-block { margin-bottom: 9px; }
+
+.conflict-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border: 1px solid #e8d5b0;
+  border-radius: 7px;
+  background: #fdf8ef;
+  color: #7a5410;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.conflict-banner:hover { background: #fbf2e2; border-color: #dcc294; }
+.conflict-block.open .conflict-banner {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.conflict-icon {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  line-height: 15px;
+  text-align: center;
+  border-radius: 50%;
+  background: #d9a441;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.conflict-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.conflict-text small {
+  display: block;
+  font-weight: 400;
+  font-size: 10.5px;
+  color: #9b8256;
+  margin-top: 1px;
+}
+.conflict-caret { flex: 0 0 auto; font-size: 9px; color: #a8905f; }
+
+.conflict-list {
+  border: 1px solid #e8d5b0;
+  border-top: none;
+  border-radius: 0 0 7px 7px;
+  background: #fffdfa;
+  padding: 8px;
+}
+
+.conflict-item {
+  padding: 7px 0;
+  border-bottom: 1px dashed #efe4d0;
+}
+.conflict-item:last-child { border-bottom: none; padding-bottom: 0; }
+
+.conflict-item-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.severity {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+.severity.high { background: #fcebeb; color: #a32d2d; }
+.severity.medium { background: #faeeda; color: #854f0b; }
+
+/* The claim is the group's identity; wrap it rather than truncate, because two
+   groups on similar topics are told apart by their wording. */
+.conflict-claim {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #4a4a4a;
+  overflow-wrap: anywhere;
+}
+
+.conflict-reason {
+  margin: 0 0 5px;
+  font-size: 10.5px;
+  color: #9a8a70;
+}
+
+.conflict-verdicts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+
+.conflict-cards { margin-bottom: 5px; }
+
+.conflict-card-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-bottom: 3px;
+}
+.conflict-card-row .badge { flex: 0 0 auto; font-size: 9.5px; padding: 1px 5px; }
+.conflict-quote {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 10.5px;
+  color: #6f6a63;
+  overflow-wrap: anywhere;
+}
+
+.conflict-actions { display: flex; gap: 6px; }
+
+/* Per-card marker: same amber family as the banner so the link is obvious. */
+.pill.conflict-pill {
+  background: #fdf8ef;
+  color: #854f0b;
+  border: 1px solid #e8d5b0;
+}

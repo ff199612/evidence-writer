@@ -1,5 +1,5 @@
 import type {
-  AskMessage, AskResponse, ContinueResponse, CowriteResponse, DocumentVerifyResponse, DraftResponse,
+  AskMessage, AskResponse, ConflictAction, ConflictGroup, ContinueResponse, CowriteResponse, DocumentVerifyResponse, DraftResponse,
   PolishResponse, StatusResponse, TieredResult, VerifyResponse, WebSearchStatus,
 } from './types';
 
@@ -81,6 +81,32 @@ export function verifyDocument(
   return request<DocumentVerifyResponse>('/api/verify-document', {
     method: 'POST',
     body: JSON.stringify({ text, ...options }),
+  });
+}
+
+/**
+ * Conflicts for a draft's evidence set.
+ *
+ * Read-only: a group means the same claim was judged support and contradict at
+ * different times, usually because the evidence was widened between runs. Resolving
+ * requires a draftId, so a document not yet bound to a project can surface conflicts
+ * but not rule on them.
+ */
+export function getConflicts(draftId?: number): Promise<{ conflicts: ConflictGroup[] }> {
+  return request<{ conflicts: ConflictGroup[] }>(
+    `/api/conflicts${draftId ? `?draftId=${draftId}` : ''}`,
+  );
+}
+
+export function resolveConflict(options: {
+  draftId: number;
+  key: string;
+  action: ConflictAction;
+  note?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  return request<{ ok: boolean; error?: string }>('/api/conflicts/resolve', {
+    method: 'POST',
+    body: JSON.stringify(options),
   });
 }
 
