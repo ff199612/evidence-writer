@@ -701,10 +701,24 @@ export interface ConflictGroup {
  * Group cards by normalized claim and surface groups whose verdicts disagree.
  * A support/contradict split is high severity; any other disagreement is medium.
  */
+/**
+ * Longest claim still eligible for conflict detection, in characters.
+ *
+ * A conflict means "the same sentence was judged differently twice", which is only
+ * meaningful for a sentence. Selecting a whole document (Ctrl+A, or a paragraph used
+ * as a test fixture) produced a claim spanning every line of the draft; truncating to
+ * 300 characters then grouped unrelated verifications under one key and reported 16
+ * conflicts, none of them real. Anything longer is skipped rather than truncated,
+ * because a truncated key matches different text that happens to share a prefix.
+ */
+export const CONFLICT_CLAIM_MAX = 200;
+
 export function detectConflicts(cards: ConflictInput[], resolvedKeys?: Set<string>): ConflictGroup[] {
   const groups = new Map<string, ConflictInput[]>();
   for (const card of cards) {
-    const key = normalizeText(card.claim).slice(0, 300);
+    const normalized = normalizeText(card.claim);
+    if (normalized.length > CONFLICT_CLAIM_MAX) continue;
+    const key = normalized.slice(0, 300);
     if (!key) continue;
     const group = groups.get(key) ?? [];
     group.push(card);

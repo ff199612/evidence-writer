@@ -1106,3 +1106,50 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 .card.v-support    { border-left-color: #2f8a6a; }
 .card.v-qualify    { border-left-color: #c08a2e; }
 .card.v-unclear    { border-left-color: #a8a29b; }
+
+/* ---- Card column -------------------------------------------------------- */
+/* The pane is ~400px wide, so cards need to read as a tight list rather than as
+   article previews. Padding is smaller than the web panel's on purpose. */
+.cards-panel {
+  padding: 10px 0 4px;
+}
+
+.card-qualifiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 0 5px;
+}
+
+/* Collapsed rows: one line, fixed height, so ten cards are scannable at once.
+   Without this the badge row wrapped to three lines in a narrow pane and a
+   "collapsed" card was as tall as an expanded one. */
+/* A collapsed card must occupy exactly one line. Wrapping was what made
+   "collapsed" rows three lines tall: the badges spilled onto a second row and the
+   caret, held back by margin-left:auto, landed alone on a third. */
+.card-collapsed .card-head {
+  margin-bottom: 0;
+  min-height: 18px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+/* Badges shrink rather than wrap; the caret keeps its place at the end. */
+.card-collapsed .card-head > *:not(.card-caret) {
+  flex: 0 0 auto;
+}
+.card-collapsed .badge,
+.card-collapsed .pill {
+  white-space: nowrap;
+}
+.card-head {
+  row-gap: 3px;
+}
+/* Pin the caret to the right edge of the row it shares. */
+.card-head .card-caret {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+.card-index {
+  flex: 0 0 auto;
+  min-width: 14px;
+}

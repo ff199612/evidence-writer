@@ -1156,7 +1156,15 @@ export default function App() {
             if (tier === 'local') return card.tier === 'project' ? 'project' : 'general';
             return tier;
           };
-          const shown = showWeakCards ? ranked : strong;
+          // Show weakest-only results rather than an empty column.
+          //
+          // A sentence with no strongly-matching evidence produced six cards, all flagged
+          // lowRelevance, and the default view (strong only) drew nothing while the
+          // summary above counted five 部分印证. "可用 0 条 · 弱相关 6 条" plus an empty
+          // list reads as a broken panel, not as "we found only loose matches", and the
+          // author has to discover the toggle to see anything at all.
+          const weakOnly = strong.length === 0 && weak.length > 0;
+          const shown = showWeakCards || weakOnly ? ranked : strong;
           const bySource = shown.filter((card) => sourceFilter.includes(cardTierKey(card)));
           const visible = verdictFilter === 'all'
             ? bySource
@@ -1166,6 +1174,14 @@ export default function App() {
           // to cross-reference which of the rows are implicated.
           const conflictedCardIds = new Set(
             conflicts.flatMap((group) => group.cards.map((card) => card.id)),
+          );
+          // A banner reading "16 组判定冲突" over a result that itself has none is
+          // alarming and misleading. The store-wide count covers every sentence ever
+          // verified, so it is narrowed here to the groups that involve the cards on
+          // screen; the full list is still reachable from the conflict panel.
+          const onScreenIds = new Set(cards.map((card) => card.id));
+          const visibleConflicts = conflicts.filter(
+            (group) => group.cards.some((card) => onScreenIds.has(card.id)),
           );
           const verdictCounts = {
             support: ranked.filter((card) => card.verdict === 'support').length,
@@ -1182,7 +1198,9 @@ export default function App() {
                 <h2>证据卡片</h2>
                 <span className="source">
                   {searching ? '' : cards.length
-                    ? `可用 ${strong.length} 条${weak.length ? ` · 弱相关 ${weak.length} 条` : ''}`
+                    ? (weakOnly
+                        ? `仅弱相关 ${weak.length} 条（逐字命中，措辞重叠较弱）`
+                        : `可用 ${strong.length} 条${weak.length ? ` · 弱相关 ${weak.length} 条` : ''}`)
                     : hits.length ? `${tierBreakdown(hits)} · 未核验` : '选中即检索'}
                 </span>
               </div>
@@ -1195,7 +1213,7 @@ export default function App() {
                   so burying them beside individual rows would misrepresent the problem as
                   a per-card detail. Collapsed to one line until opened, since the banner
                   must not push the cards it is warning about off screen. */}
-              {conflicts.length > 0 && (
+              {visibleConflicts.length > 0 && (
                 <div className={`conflict-block ${showConflicts ? 'open' : ''}`}>
                   <button
                     className="conflict-banner"
@@ -1205,10 +1223,10 @@ export default function App() {
                   >
                     <span className="conflict-icon">!</span>
                     <span className="conflict-text">
-                      检测到 {conflicts.length} 组判定冲突
+                      检测到 {visibleConflicts.length} 组判定冲突
                       <small>
-                        {conflicts.filter((group) => group.severity === 'high').length > 0
-                          ? `含 ${conflicts.filter((group) => group.severity === 'high').length} 组高优先级 · 需人工复核`
+                        {visibleConflicts.filter((group) => group.severity === 'high').length > 0
+                          ? `含 ${visibleConflicts.filter((group) => group.severity === 'high').length} 组高优先级 · 需人工复核`
                           : '需人工复核'}
                       </small>
                     </span>
@@ -1341,6 +1359,13 @@ export default function App() {
                   <p className="note">
                     共 {cards.length} 张卡片，但被当前筛选隐藏了。
                   </p>
+                  {/* Show which stage emptied the list. Without this the reader sees a
+                      blank column and a count, and cannot tell a source filter from a
+                      verdict filter — which differ in how they are cleared. */}
+                  <p className="note" style={{ fontSize: '10px', opacity: 0.75 }}>
+                    强相关 {strong.length} · 弱相关 {weak.length} · 来源筛选后 {bySource.length}
+                    · 判定筛选后 {visible.length}（判定={verdictFilter}，来源={sourceFilter.join('/')}）
+                  </p>
                   <button
                     className="ghost small"
                     onClick={() => {
@@ -1389,33 +1414,33 @@ export default function App() {
                     }}
                   >
                     <span className="card-index">{index + 1}</span>
-                    {/* Verdict sits beside relevance, not above it: a contradiction is
-                        as relevant as a confirmation, and the number makes the order
-                        auditable instead of looking arbitrary. */}
+                    {/* Collapsed rows carry three things only: the verdict, how well it
+                        matches, and which library it came from. The pane is ~400px wide;
+                        with the other five badges inline they wrapped to three rows, so a
+                        "collapsed" card was as tall as an open one and the column could
+                        not be scanned. Strength, self-reference and epistemic status move
+                        below — they qualify a card the reader has already decided to read. */}
                     <span className={`badge ${card.verdict}`}>{VERDICT_LABEL[card.verdict]}</span>
                     {typeof card.relevance === 'number' && (
                       <span className="relevance-score" title="与本句的措辞相关度，决定排序">
                         {Math.round(card.relevance * 100)}%
                       </span>
                     )}
-                    <span className={`pill tier-${card.tier ?? card.sourceKind ?? 'general'}`}>
-                      {TIER_LABEL[String(card.tier ?? card.sourceKind ?? 'general')] ?? '通用库'}
+                    {/* Same key the source filter uses, so the badge always names the
+                        bucket the card is filed under. Two independent expressions here
+                        meant a card could read 外部MCP while being filtered as 通用库. */}
+                    <span className={`pill tier-${cardTierKey(card)}`}>
+                      {TIER_LABEL[cardTierKey(card)] ?? '通用库'}
                     </span>
-                    {card.lowRelevance && <span className="pill weak-pill" title="引文与本句措辞重叠较弱，仅供参考">弱相关</span>}
+                    {/* These two are warnings, so they stay on the row even when
+                        collapsed: a contradiction between verifications, or a quote that
+                        only loosely matches, changes whether the card is worth opening. */}
+                    {card.lowRelevance && <span className="pill weak-pill" title="引文与本句措辞重叠较弱，仅供参考">弱</span>}
                     {conflictedCardIds.has(card.id) && (
                       <span
                         className="pill conflict-pill"
                         title="同一论断在不同核验中得出不一致判定，需人工复核"
-                      >判定冲突</span>
-                    )}
-                    {sourceStrength(card) && (
-                      <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
-                    )}
-                    {card.selfReference && <span className="pill self-pill" title="证据来自本稿自身，不能独立佐证">本稿自引</span>}
-                    {card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus] && (
-                      <span className={`pill ${EPISTEMIC_LABEL[card.epistemicStatus].cls}`}>
-                        {EPISTEMIC_LABEL[card.epistemicStatus].label}
-                      </span>
+                      >冲突</span>
                     )}
                     {card.sourceKind === 'web' && card.url && (
                       <a
@@ -1431,6 +1456,25 @@ export default function App() {
 
                   {open && (
                   <>
+                  {/* Qualifiers that describe how strong the evidence is, shown once the
+                      reader has committed to the card. They are secondary: they change
+                      the weight of a quote, not whether to open it. */}
+                  {(sourceStrength(card) || card.selfReference
+                    || (card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus])) && (
+                    <div className="card-qualifiers">
+                      {sourceStrength(card) && (
+                        <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
+                      )}
+                      {card.selfReference && (
+                        <span className="pill self-pill" title="证据来自本稿自身，不能独立佐证">本稿自引</span>
+                      )}
+                      {card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus] && (
+                        <span className={`pill ${EPISTEMIC_LABEL[card.epistemicStatus].cls}`}>
+                          {EPISTEMIC_LABEL[card.epistemicStatus].label}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <p className="path" title={card.path}>{cardSource(card)}</p>
 
                   {/* The heading locates the quote inside a long document; without it a
