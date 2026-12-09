@@ -294,13 +294,24 @@ export const askWithContextTool: ToolDefinition = {
       recordModelUsage(ctx, 'ask_with_context', result, parsed.draftId);
 
       const validation = validateCitations(data.evidence, pointers);
+      const answer = (data.answer ?? '').trim();
+      // Answer first, citations second.
+      //
+      // Discarding the prose whenever no citation validated meant a perfectly useful
+      // answer was replaced by "证据不足：模型给出的引用未通过回验。" — the author saw a
+      // dead end instead of the reasoning, and could not tell a wrong citation from a
+      // genuinely unsupported claim. The answer now stands, with the citation problem
+      // reported and no cards attached, so nothing unverifiable is presented as
+      // evidence.
       const warning = validation.accepted.length === 0
-        ? '模型未给出可回验引用，回答已降级为“证据不足”。'
+        ? (answer
+          ? '回答未附可回验引用，请自行核对结论。'
+          : '模型未给出回答，也未提供可回验引用。')
         : undefined;
       return {
         ok: true,
         question: parsed.question,
-        answer: warning ? '证据不足：模型给出的引用未通过回验。' : (data.answer ?? ''),
+        answer: answer || '证据不足：未能就这个问题给出有依据的回答。',
         evidenceCards: cardsFromCitations(validation.accepted, ctx, {
           claim: parsed.question,
           verdict: 'support',

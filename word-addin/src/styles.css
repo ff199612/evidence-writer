@@ -724,3 +724,70 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   text-underline-offset: 2px;
 }
 .quote-toggle:hover { color: var(--accent); }
+
+/* ---- Card filters: verdict summary doubles as the filter ----------------- */
+/* Four equal columns: the pane is ~380px, so a wrapping flex row would give ragged
+   widths and misalign the counts the author is scanning across. */
+.summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.summary-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 5px 2px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #faf9f8;
+  color: #8a8580;
+  cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+.summary-chip:hover { border-color: #d6d0c8; }
+.summary-chip.selected { border-color: currentColor; background: #fff; }
+
+.summary-chip .chip-count {
+  font-size: 15px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.summary-chip .chip-label { font-size: 9.5px; white-space: nowrap; }
+
+/* Chinese convention: a contradiction is the alarming one, support is calm. */
+.summary-chip.contradict { color: #a32d2d; }
+.summary-chip.support { color: #0f6e56; }
+.summary-chip.qualify { color: #854f0b; }
+.summary-chip.unclear { color: #5f5e5a; }
+
+.source-filter-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.source-filter-label { font-size: 9.5px; color: #a8a29a; margin-right: 1px; }
+
+.source-chip {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #faf9f8;
+  color: #9a938a;
+  font-size: 10.5px;
+  padding: 2px 8px;
+  cursor: pointer;
+  transition: border-color .12s, color .12s, background .12s;
+}
+.source-chip:hover { border-color: #d6d0c8; }
+.source-chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: #fdf5f4;
+  font-weight: 600;
+}

@@ -205,6 +205,22 @@ export default function App() {
     mode: WriteMode;
     warning?: string;
   } | null>(null);
+  /**
+   * Verdict and source filters for the card list.
+   *
+   * Without them a nine-card result is a single undifferentiated column: the author
+   * cannot isolate the contradiction they need to act on, nor check whether the
+   * 通用库 and 联网 tiers agree. Persisted so the choice survives a re-verify.
+   */
+  const [verdictFilter, setVerdictFilter] = useState<Verdict | 'all'>(
+    () => (localStorage.getItem('evidence-writer:verdict-filter') as Verdict | null) ?? 'all',
+  );
+  const [sourceFilter, setSourceFilter] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('evidence-writer:card-sources') ?? 'null') as string[] | null;
+      return saved?.length ? saved : ['project', 'general', 'mcp', 'web'];
+    } catch { return ['project', 'general', 'mcp', 'web']; }
+  });
   /** Card ids whose full quote is expanded; long statute articles are clipped by default. */
   const [expandedQuotes, setExpandedQuotes] = useState<number[]>([]);
   /** Full-document verification result; rendered in the evidence-card column. */
@@ -440,16 +456,39 @@ export default function App() {
   const runAsk = async (question: string) => {
     if (!question.trim()) return;
     setBusy('ask'); setError('');
-    setMessages((current) => [...current, { role: 'user', content: question }]);
+    // Echo the passage the question is about. The thread outlives the selection —
+    // the author moves the cursor while reading — so a bare question later reads as
+    // if it came from nowhere.
+    const shownQuestion = selection
+      ? `针对选段「${selection.slice(0, 120)}${selection.length > 120 ? '…' : ''}」：${question}`
+      : question;
+    setMessages((current) => [...current, { role: 'user', content: shownQuestion }]);
     try {
       const data = await askQuestion(question, {
         selectionText: selection || undefined,
         messages: messages.slice(-6),
         ...verifyOptions(),
       });
-      setMessages((current) => [...current, { role: 'assistant', content: data.answer || data.warning || '（无答案）' }]);
-      if (data.evidenceCards?.length) {
-        setResult({ ok: true, claim: selection, verdict: 'qualify', evidenceCards: data.evidenceCards });
+      // Report what backs the answer, and how many citations the guard threw out.
+      // A silently dropped citation looks the same as one that was never offered.
+      const count = data.evidenceCards?.length ?? 0;
+      const rejectedCount = Array.isArray((data as { rejected?: unknown[] }).rejected)
+        ? (data as { rejected: unknown[] }).rejected.length
+        : 0;
+      const suffix = count > 0
+        ? `\n\n（可回验证据 ${count} 条${rejectedCount ? `，剔除 ${rejectedCount} 条无法回验的引用` : ''}）`
+        : '';
+      const body = data.answer || data.warning || '（无答案）';
+      setMessages((current) => [...current, { role: 'assistant', content: `${body}${suffix}` }]);
+      if (count > 0) {
+        // Merge, newest first: each question contributes its own evidence and the
+        // cards from earlier questions stay inspectable.
+        setResult((current) => ({
+          ok: true,
+          claim: selection,
+          verdict: current?.verdict ?? 'qualify',
+          evidenceCards: [...(data.evidenceCards ?? []), ...(current?.evidenceCards ?? [])],
+        }));
       }
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
@@ -894,10 +933,27 @@ export default function App() {
           // earlier sort grouped by the weak/strong flag first, which also demoted a
           // strongly-related contradiction below an unrelated agreement.
           const cards = result?.evidenceCards ?? [];
+          // Relevance decides order; verdict and source only decide what is shown.
+          // Keeping those concerns apart means the number on screen always explains
+          // the position, whatever filters are active.
           const ranked = [...cards].sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0));
           const strong = ranked.filter((card) => !card.lowRelevance);
           const weak = ranked.filter((card) => card.lowRelevance);
-          const visible = showWeakCards ? ranked : strong;
+          const cardTierKey = (card: EvidenceCardView): string => {
+            const tier = card.tier ?? card.sourceKind ?? 'general';
+            return tier === 'sag' ? 'mcp' : tier;
+          };
+          const shown = showWeakCards ? ranked : strong;
+          const bySource = shown.filter((card) => sourceFilter.includes(cardTierKey(card)));
+          const visible = verdictFilter === 'all'
+            ? bySource
+            : bySource.filter((card) => card.verdict === verdictFilter);
+          const verdictCounts = {
+            support: ranked.filter((card) => card.verdict === 'support').length,
+            contradict: ranked.filter((card) => card.verdict === 'contradict').length,
+            qualify: ranked.filter((card) => card.verdict === 'qualify').length,
+            unclear: ranked.filter((card) => card.verdict === 'unclear').length,
+          };
 
           return (
             <>
@@ -912,6 +968,58 @@ export default function App() {
 
               {!cards.length && hits.length > 0 && (
                 <p className="note">下方为检索候选（未调用模型）。点「核验」获取判定与理由。</p>
+              )}
+
+              {/* Verdict summary doubles as the filter. Counts first, because the
+                  question is "how many contradictions are there", and clicking is the
+                  obvious next move once the number is visible. */}
+              {cards.length > 0 && (
+                <div className="summary-strip">
+                  {(['contradict', 'support', 'qualify', 'unclear'] as Verdict[]).map((verdict) => (
+                    <button
+                      key={verdict}
+                      className={`summary-chip ${verdict} ${verdictFilter === verdict ? 'selected' : ''}`}
+                      aria-pressed={verdictFilter === verdict}
+                      onClick={() => {
+                        const next = verdictFilter === verdict ? 'all' : verdict;
+                        setVerdictFilter(next);
+                        localStorage.setItem('evidence-writer:verdict-filter', next);
+                      }}
+                    >
+                      <span className="chip-count">{verdictCounts[verdict]}</span>
+                      <span className="chip-label">{VERDICT_LABEL[verdict]}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {cards.length > 0 && (
+                <div className="source-filter-strip">
+                  <span className="source-filter-label">来源</span>
+                  {([['project', '项目库'], ['general', '通用库'], ['mcp', 'MCP'], ['web', '联网']] as const).map(([tier, label]) => (
+                    <button
+                      key={tier}
+                      className={`source-chip ${sourceFilter.includes(tier) ? 'active' : ''}`}
+                      aria-pressed={sourceFilter.includes(tier)}
+                      onClick={() => {
+                        setSourceFilter((current) => {
+                          const next = current.includes(tier)
+                            ? current.filter((item) => item !== tier)
+                            : [...current, tier];
+                          // An empty selection would hide every card and look like a
+                          // failed verification; keep at least the one just toggled.
+                          const final = next.length > 0 ? next : [tier];
+                          localStorage.setItem('evidence-writer:card-sources', JSON.stringify(final));
+                          return final;
+                        });
+                      }}
+                    >{label}</button>
+                  ))}
+                </div>
+              )}
+
+              {cards.length > 0 && visible.length === 0 && (
+                <p className="note">当前筛选下没有卡片。调整「来源」或点击判定标签取消筛选。</p>
               )}
 
               {cards.length > 0 && visible.map((card, index) => (
