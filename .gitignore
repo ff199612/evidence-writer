@@ -37,3 +37,11 @@ Thumbs.db
 # Logs
 *.log
 npm-debug.log*
+
+# TLS keys for the local HTTPS listener (dev certs are per-machine, never shared)
+certs/*.key.pem
+certs/*.key
+
+# One-off probe output
+*-out.json
+vf.json

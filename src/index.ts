@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer as createHttpsServer } from 'node:https';
 import { join } from 'node:path';
 import { loadConfig } from './config.js';
 import { Store } from './db.js';
@@ -14,7 +15,30 @@ import { closeMcpClients } from './mcp-bridge.js';
 
 const command = process.argv[2] ?? 'serve';
 
+/**
+ * Keep one misbehaving dependency from taking the whole service down.
+ *
+ * A stdio MCP source is a child process the server does not own: it can exit
+ * mid-handshake, emit malformed JSON, or trigger an EPIPE on its pipes. Without
+ * these handlers any such error surfaced as an uncaught exception and killed the
+ * web server — the task pane then showed "connection failed" with no log entry,
+ * because the process was already gone.
+ *
+ * Logging and continuing is the correct trade-off here: the HTTP server holds no
+ * state that a single failed request can corrupt, and every tool call re-enters
+ * through its own error handling.
+ */
+function installProcessGuards(): void {
+  process.on('uncaughtException', (error) => {
+    console.error('[uncaughtException]', error instanceof Error ? error.stack ?? error.message : String(error));
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[unhandledRejection]', reason instanceof Error ? reason.stack ?? reason.message : String(reason));
+  });
+}
+
 async function main(): Promise<void> {
+  installProcessGuards();
   const config = loadConfig();
 
   switch (command) {
@@ -51,6 +75,21 @@ async function main(): Promise<void> {
         }
       });
 
+      // Word add-ins require HTTPS even on loopback for recent Office builds.
+      const httpsPort = Number(process.env.WEB_HTTPS_PORT ?? 0);
+      const tlsKey = process.env.WEB_TLS_KEY;
+      const tlsCert = process.env.WEB_TLS_CERT;
+      let httpsServer: ReturnType<typeof createHttpsServer> | undefined;
+      if (httpsPort && tlsKey && tlsCert) {
+        httpsServer = createHttpsServer(
+          { key: readFileSync(tlsKey), cert: readFileSync(tlsCert) },
+          app,
+        );
+        httpsServer.listen(httpsPort, '127.0.0.1', () => {
+          console.log(`Word add-in HTTPS: https://127.0.0.1:${httpsPort}/word-addin/taskpane.html`);
+        });
+      }
+
       // Graceful shutdown: stop accepting requests, close pooled MCP sessions and the
       // SQLite handle so WAL files are checkpointed instead of left behind.
       let closing = false;
@@ -61,6 +100,9 @@ async function main(): Promise<void> {
         const force = setTimeout(() => process.exit(1), 5000);
         force.unref();
         await new Promise<void>((done) => server.close(() => done()));
+        if (httpsServer) {
+          await new Promise<void>((done) => httpsServer!.close(() => done()));
+        }
         await closeMcpClients();
         store.close();
         clearTimeout(force);
