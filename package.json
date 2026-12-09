@@ -17,6 +17,7 @@
     "build:addin": "npm --prefix word-addin run build",
     "typecheck:addin": "npm --prefix word-addin run typecheck",
     "web": "tsx src/index.ts web",
+    "web:https": "node scripts/web-https.mjs",
     "test": "vitest run --root .",
     "test:watch": "vitest --root .",
     "smoke": "tsx scripts/smoke.ts",

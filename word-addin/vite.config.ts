@@ -13,7 +13,9 @@ export default defineConfig({
       transformIndexHtml: {
         order: 'post',
         handler(html) {
-          return html.replace(/<script type="module" crossorigin /g, '<script ');
+          // Keep `defer` so the IIFE still runs after the DOM is parsed. Stripping
+        // type="module" without it would execute the bundle before #root exists.
+        return html.replace(/<script type="module" crossorigin /g, '<script defer ');
         },
       },
     },

@@ -4,7 +4,59 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Evidence Writer</title>
-  <script src="/office.js"></script>
+  <!--
+    Office.js is served locally with its host script, language packs and telemetry
+    stub, so this pane works on an intranet with no outbound access.
+
+    Serving it locally means the telemetry module the runtime loads relative to
+    office.js (`telemetry/oteljs_agave.js`) must exist AND expose the enums the
+    runtime dereferences. A missing or partial module throws during host
+    initialisation and leaves Office.onReady pending forever — the pane then shows
+    only its static header.
+
+    Do not switch this to the Microsoft CDN for convenience: the CDN sends no CORS
+    headers, so a runtime error surfaces as "Script error. @ :0" and cannot be
+    diagnosed from inside the pane.
+  -->
+
+  <!--
+    Load order is load-bearing for a self-hosted Office.js:
+
+    1. microsoftajax.js defines the global `Type` / `Sys` namespace helpers.
+    2. office.js initialises the host bridge, then loads the language pack.
+    3. zh-cn/office_strings.js starts with `Type.registerNamespace("Strings")`.
+
+    Step 3 throws "Type is not defined" if the library from step 1 is absent, and
+    office.js gates the whole handshake on the language pack having loaded
+    (`waitForScripts([OfficeStringsId], ...)`). The failure is invisible: no script
+    error is raised to the page's error handler, Office.onReady simply never
+    resolves, and the pane renders its static header with nothing inside.
+  -->
+  <script src="/word-addin/microsoftajax.js"></script>
+  <!--
+    Break Office.js's initialisation deadlock.
+
+    office.js waits for this predicate before it finishes booting:
+
+        K = (Microsoft.Office.WebExtension.initialize !== undefined) || M   // M = false
+
+    and only assigns `initialize` *after* K is already true — so when the host
+    injects no `initialize`, K can never become true, Office.onReady never
+    resolves, and the pane stays blank below its static header. Verified in this
+    environment: window.Office exists, external.GetContext is callable, the
+    language pack loads, yet `initialize` stays undefined for 11+ seconds.
+
+    Defining the no-op before office.js runs lets K settle immediately. office.js
+    copies window.Office's own properties onto Microsoft.Office.WebExtension, and
+    keeps any `initialize` that is already present, so this value survives.
+  -->
+  <script>
+    window.Office = window.Office || {};
+    if (typeof window.Office.initialize !== 'function') {
+      window.Office.initialize = function () {};
+    }
+  </script>
+  <script src="/word-addin/office.js"></script>
 </head>
 <body>
   <div id="root"></div>

@@ -4,11 +4,13 @@
            xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
            xsi:type="TaskPaneApp">
   <Id>e3add7f4-eac4-48a0-972c-aab79aeafcc0</Id>
-  <Version>0.1.0.0</Version>
+  <Version>1.0.0.7</Version>
   <ProviderName>Evidence Writer</ProviderName>
   <DefaultLocale>zh-CN</DefaultLocale>
   <DisplayName DefaultValue="Evidence Writer"/>
   <Description DefaultValue="证据锚定写作助手：在 Word 中划词核验、改写、人机双写，实时查看证据卡片并写入批注"/>
+  <IconUrl DefaultValue="http://127.0.0.1:5173/word-addin/icon32.png"/>
+  <HighResolutionIconUrl DefaultValue="http://127.0.0.1:5173/word-addin/icon80.png"/>
   <SupportUrl DefaultValue="https://github.com/ff199612/evidence-writer"/>
   <AppDomains>
     <AppDomain>http://127.0.0.1</AppDomain>
@@ -18,7 +20,7 @@
     <Host Name="Document"/>
   </Hosts>
   <DefaultSettings>
-    <SourceLocation DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html"/>
+    <SourceLocation DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html?v=20261209a"/>
   </DefaultSettings>
   <Permissions>ReadWriteDocument</Permissions>
   <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
@@ -27,9 +29,13 @@
         <DesktopFormFactor>
           <ExtensionPoint xsi:type="PrimaryCommandSurface">
             <CustomTab id="EvidenceWriterTab">
-              <Label resid="TabLabel"/>
               <Group id="EvidenceWriterGroup">
                 <Label resid="GroupLabel"/>
+                <Icon>
+                  <bt:Image size="16" resid="Icon16"/>
+                  <bt:Image size="32" resid="Icon32"/>
+                  <bt:Image size="80" resid="Icon80"/>
+                </Icon>
                 <Control xsi:type="Button" id="EvidenceWriterOpen">
                   <Label resid="ButtonLabel"/>
                   <Supertip>
@@ -46,6 +52,7 @@
                   </Action>
                 </Control>
               </Group>
+              <Label resid="TabLabel"/>
             </CustomTab>
           </ExtensionPoint>
         </DesktopFormFactor>
@@ -58,7 +65,7 @@
         <bt:Image id="Icon80" DefaultValue="http://127.0.0.1:5173/word-addin/icon80.png"/>
       </bt:Images>
       <bt:Urls>
-        <bt:Url id="TaskPaneUrl" DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html"/>
+        <bt:Url id="TaskPaneUrl" DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html?v=20261209a"/>
       </bt:Urls>
       <bt:ShortStrings>
         <bt:String id="TabLabel" DefaultValue="Evidence Writer"/>
