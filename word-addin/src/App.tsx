@@ -17,6 +17,15 @@ import type {
 } from './types';
 import './styles.css';
 
+/**
+ * Preset co-write instructions.
+ *
+ * These are the four the web panel offers. They cover the common cases — tighten,
+ * substantiate, change register, clean up — so the author does not have to compose an
+ * instruction to get an ordinary edit.
+ */
+const COWRITE_PRESETS = ['压缩成一句', '补充证据支撑', '改成公文语体', '纠正错别字并统一术语'];
+
 /** Characters of a quote shown before offering an expand toggle. */
 const QUOTE_PREVIEW = 120;
 
@@ -204,6 +213,8 @@ export default function App() {
     text: string;
     original: string;
     mode: WriteMode;
+    /** Validated citations behind this edit; 0 means treat it as a research hypothesis. */
+    evidenceCount: number;
     warning?: string;
   } | null>(null);
   /**
@@ -230,6 +241,10 @@ export default function App() {
    */
   const [conflicts, setConflicts] = useState<ConflictGroup[]>([]);
   const [showConflicts, setShowConflicts] = useState(false);
+  /** Where a co-write result will land; chosen before generating, not after. */
+  const [writeMode, setWriteMode] = useState<WriteMode>('replace');
+  /** Text captured when the co-write panel opened, to detect edits made meanwhile. */
+  const [cowriteSnapshot, setCowriteSnapshot] = useState('');
   /** Card ids whose full quote is expanded; long statute articles are clipped by default. */
   const [expandedQuotes, setExpandedQuotes] = useState<number[]>([]);
   /** Full-document verification result; rendered in the evidence-card column. */
@@ -552,8 +567,16 @@ export default function App() {
     if (!instruction.trim()) { setError('请先填写改写指令'); return; }
     setBusy('cowrite'); setError(''); setMessage(''); setPendingEdit(null);
     try {
+      // Re-read the live document. The author may have kept editing while composing
+      // the instruction, and rewriting a stale selection silently discards their work.
       const ctx = await getSelectionContext();
       if (mode === 'replace' && !ctx.selection) { setError('替换模式需要先选中文字'); return; }
+      if (mode === 'replace' && cowriteSnapshot && ctx.selection !== cowriteSnapshot) {
+        // The original text moved or changed. Rewriting now would target something the
+        // author never saw, so stop and let them re-select rather than guess.
+        setError('选中的文字已变化，请重新选中后再改写');
+        return;
+      }
       const data = await cowrite({
         instruction: instruction.trim(),
         selection: ctx.selection,
@@ -571,6 +594,7 @@ export default function App() {
         text: data.text,
         original: ctx.selection,
         mode,
+        evidenceCount: data.evidenceCards?.length ?? 0,
         ...(data.warning ? { warning: data.warning } : {}),
       });
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
@@ -726,6 +750,19 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
+  /** Scroll a freshly opened panel into view; it sits below the selection block. */
+  const actionPanelRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!action) return;
+    // Let the panel mount first, then bring it into view. Without this, opening
+    // 人机双写 or 问AI on a tall selection changed nothing on screen — the panel
+    // rendered below the fold and the click looked ignored.
+    const handle = window.setTimeout(() => {
+      actionPanelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 60);
+    return () => window.clearTimeout(handle);
+  }, [action]);
+
   const runAction = (key: Action) => {
     setError(''); setMessage('');
     if (key === 'verify') { setAction(null); void runVerify(); return; }
@@ -734,7 +771,17 @@ export default function App() {
     if (key === 'draft') { setAction(null); void runDocumentVerify(); return; }
     setAction((current) => current === key ? null : key);
     if (key === 'ask') setMessages([]);
-    if (key === 'cowrite') setInstruction('');
+    if (key === 'cowrite') {
+      setInstruction('');
+      setPendingEdit(null);
+      // Snapshot the selection as the panel opens; runCowrite compares against it.
+      void getSelectionText().then((text) => {
+        setCowriteSnapshot(text);
+        // With nothing selected only "append" is valid; leave the others selected and
+        // the submit button looks active but the request is rejected on arrival.
+        setWriteMode(text ? 'replace' : 'append');
+      }).catch(() => setCowriteSnapshot(''));
+    }
   };
 
   return (
@@ -914,7 +961,10 @@ export default function App() {
               // Full-document verification works on the body, so it must not be gated
               // on a selection — requiring one left the button permanently greyed out
               // whenever the cursor sat outside a selection, which read as broken.
-              disabled={busy !== null || (item.key === 'draft' ? false : !selection)}
+              // 全文核验 acts on the body and 问AI is useful with nothing selected
+              // (the web app opens its ask panel the same way); everything else needs
+              // text under the cursor.
+              disabled={busy !== null || (item.key === 'draft' || item.key === 'ask' ? false : !selection)}
               onClick={() => runAction(item.key)}
             >{item.label}</button>
           ))}
@@ -1319,6 +1369,7 @@ export default function App() {
         })()}
       </section>
 
+      <div ref={actionPanelRef}>
       {action === 'cowrite' && (
         <section className="panel">
           <div className="row">
@@ -1328,45 +1379,64 @@ export default function App() {
 
           {!pendingEdit && (
             <>
+              {/* Show the target before the instruction, not after. The author needs to
+                  know what the AI will see before deciding what to ask for. */}
+              {selection ? (
+                <div className="cowrite-selection">
+                  <span className="pill">选区</span>
+                  <span>{selection.length > 150 ? `${selection.slice(0, 150)}…` : selection}</span>
+                </div>
+              ) : (
+                <div className="cowrite-selection muted">
+                  <span className="pill">未选中</span>
+                  <span>只能追加到文末</span>
+                </div>
+              )}
+
+              <div className="cowrite-chips">
+                {COWRITE_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    className={`chip ${instruction === preset ? 'active' : ''}`}
+                    onClick={() => setInstruction(preset)}
+                  >{preset}</button>
+                ))}
+              </div>
+
               <textarea
                 className="instruction-input"
-                placeholder="例如：压缩成一句 / 补一句证据支撑 / 改成公文语体"
+                placeholder="例如：把这段压缩成一句，并保留可回验的出处"
                 value={instruction}
                 onChange={(event) => setInstruction(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && instruction.trim()) {
+                    event.preventDefault();
                     void runCowrite('replace');
                   }
                 }}
               />
-              {/* Target first, generation second. Picking "替换选中区" after the text
-                  arrives meant reading the result without knowing where it would land. */}
-              <div className="target-row">
-                <span className="target-label">写入位置</span>
-                <div className="actions wrap">
-                  <button
-                    className="ghost small"
-                    disabled={busy !== null || !instruction.trim() || !selection}
-                    onClick={() => void runCowrite('replace')}
-                  >替换选中区</button>
-                  <button
-                    className="ghost small"
-                    disabled={busy !== null || !instruction.trim() || !selection}
-                    onClick={() => void runCowrite('insert_after')}
-                  >插到选中后</button>
-                  <button
-                    className="ghost small"
-                    disabled={busy !== null || !instruction.trim() || !selection}
-                    onClick={() => void runCowrite('insert_before')}
-                  >插到选中前</button>
-                  <button
-                    className="ghost small"
-                    disabled={busy !== null || !instruction.trim()}
-                    onClick={() => void runCowrite('append')}
-                  >追加文末</button>
-                </div>
+
+              {/* Target and submit on one line: choosing a position is the last step,
+                  and separating it from the button made it easy to miss. */}
+              <div className="cowrite-actions">
+                <select
+                  className="tool-select"
+                  value={writeMode}
+                  onChange={(event) => setWriteMode(event.target.value as WriteMode)}
+                >
+                  <option value="replace" disabled={!selection}>替换选中文字</option>
+                  <option value="insert_after" disabled={!selection}>插到选区之后</option>
+                  <option value="insert_before" disabled={!selection}>插到选区之前</option>
+                  <option value="append">追加到文末</option>
+                </select>
+                <button
+                  disabled={busy !== null || !instruction.trim()}
+                  onClick={() => void runCowrite(writeMode)}
+                >{busy === 'cowrite' ? 'AI 改写中…' : '让 AI 改'}</button>
               </div>
-              <p className="note">Ctrl+Enter 以「替换选中区」生成</p>
+
+              <p className="note">AI 只改选区，选区外一律不动 · Ctrl+Enter 直接生成</p>
+              <p className="note">AI 产出默认按「研究假设」处理，只有通过本地一手证据回验才标为可采信事实。</p>
             </>
           )}
 
@@ -1388,6 +1458,14 @@ export default function App() {
                   onChange={(event) => setPendingEdit({ ...pendingEdit, text: event.target.value })}
                 />
               </div>
+              {/* State what the text is, not just that it was generated. An edit with no
+                  verified citation is a hypothesis to check, and saying so is the point
+                  of this tool. */}
+              <p className={`pending-status ${pendingEdit.evidenceCount > 0 ? 'solid' : 'hypothesis'}`}>
+                {pendingEdit.evidenceCount > 0
+                  ? `可采信事实 · 已通过 ${pendingEdit.evidenceCount} 条本地证据回验`
+                  : '研究假设 · 未通过独立证据回验，须人工核实后方可采用'}
+              </p>
               {pendingEdit.warning && <p className="note warn">{pendingEdit.warning}</p>}
               <div className="actions wrap">
                 <button disabled={busy !== null || !pendingEdit.text.trim()} onClick={() => void acceptPendingEdit()}>
@@ -1465,7 +1543,7 @@ export default function App() {
           <p className="note">替换前会核对选区未变化；若你在 Word 中改动过文字，请重新生成。</p>
         </section>
       )}
-
+      </div>
 
       {message && <p className="notice ok">{message}</p>}
       {error && <p className="notice err">{error}</p>}

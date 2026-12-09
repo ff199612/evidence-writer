@@ -58,8 +58,12 @@ describe('Word add-in is the writing workbench', () => {
     expect(addinWord).toContain("type WriteMode = 'replace' | 'insert_after' | 'insert_before' | 'append'");
     expect(addinWord).toContain('replaceSelectionIfUnchanged');
     expect(addinWord).toContain('getSelectionContext');
-    expect(addinApp).toContain("runCowrite('insert_after')");
-    expect(addinApp).toContain("runCowrite('append')");
+    // Modes are chosen once, from a select, before generation — the web panel works
+    // the same way. Four buttons re-asked the landing position after the text arrived.
+    for (const mode of ['replace', 'insert_after', 'insert_before', 'append']) {
+      expect(addinApp).toContain(`value="${mode}"`);
+    }
+    expect(addinApp).toContain('void runCowrite(writeMode)');
   });
 
   it('shows objective strength and real file names, not the model confidence score', () => {
