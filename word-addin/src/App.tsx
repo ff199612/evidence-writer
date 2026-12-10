@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  askQuestion, checkHealth, cowrite, detachProject, generateDraft, getApiBase, getConflicts, resolveConflict, getStatus,
+  askQuestion, checkHealth, cowrite, detachProject, getApiBase, getConflicts, resolveConflict, getStatus,
   getWebSearchStatus, polishText, resolveProject, searchTiered, setApiBase, setSuggestionStatus,
-  verifyClaim, verifyDocument, continueText,
+  verifyClaim, continueText,
   type ProjectView, type VerifyOptions,
 } from './api';
 import {
-  applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost,
+  applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getHost,
   getSelectionContext,
   getSelectionText, markSelection, mountPlainDocument, onPlainSelectionChange,
   replaceSelectionIfUnchanged,
   type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
-  AskMessage, ConflictAction, ConflictGroup, DocumentVerifyResponse, EvidenceCardView,
+  AskMessage, ConflictAction, ConflictGroup, EvidenceCardView,
   SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
 } from './types';
 import './styles.css';
@@ -82,10 +82,9 @@ const ACTIONS: Array<{ key: Action; label: string; title: string }> = [
   { key: 'polish', label: '改写', title: '在不超出证据的前提下润色改写' },
   { key: 'continue', label: '续写', title: '基于证据续写当前段落' },
   { key: 'cowrite', label: '人机双写', title: '按指令改写，只动选中区域' },
-  { key: 'draft', label: '全文核验', title: '核验整篇文档，结果写入证据卡片' },
 ];
 
-type Action = 'verify' | 'polish' | 'continue' | 'ask' | 'cowrite' | 'draft';
+type Action = 'verify' | 'polish' | 'continue' | 'ask' | 'cowrite';
 
 /** Text preloaded into the browser sandbox document. */
 const PLAIN_SEED = [
@@ -399,8 +398,6 @@ export default function App() {
    */
   const [reasonOpen, setReasonOpen] = useState(false);
 
-  /** Full-document verification result; rendered in the evidence-card column. */
-  const [docResult, setDocResult] = useState<DocumentVerifyResponse | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [marks, setMarks] = useState<MarkupRecord[]>([]);
@@ -859,34 +856,6 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
-  /**
-   * Verify the whole document.
-   *
-   * Replaces the old "生成段落" action, which drafted NEW prose from the selected
-   * topic — the opposite of what this pane is for. A manuscript tool should check
-   * what the author already wrote; findings land in the evidence-card column so they
-   * sit beside the per-sentence results instead of in a separate write-back flow.
-   */
-  const runDocumentVerify = async () => {
-    setBusy('draft'); setError(''); setMessage(''); setDocResult(null);
-    try {
-      const text = await getDocumentText();
-      if (!text) { setError('文档为空，没有可核验的内容'); return; }
-      const scoped = project?.id ?? draftId;
-      const data = await verifyDocument(text, {
-        tiers: [...tiers, ...(webEnabled && !tiers.includes('web') ? ['web' as TierKey] : [])],
-        ...(scoped ? { draftId: scoped } : {}),
-      });
-      if (!data.ok) { setError(data.error || '全文核验失败'); return; }
-      setDocResult(data);
-      const d = data.distribution;
-      setMessage(
-        `全文核验完成：共 ${data.total ?? 0} 段，`
-        + `支持 ${d?.support ?? 0} · 部分印证 ${d?.qualify ?? 0} · 不支持 ${d?.contradict ?? 0} · 存疑 ${d?.unclear ?? 0}`,
-      );
-    } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
-  };
-
   const writeBackText = async (mode: WriteMode) => {
     const text = instruction.trim();
     if (!text) { setError('没有可回填的文字'); return; }
@@ -1030,9 +999,6 @@ export default function App() {
   const runAction = (key: Action) => {
     setError(''); setMessage('');
     if (key === 'verify') { setAction(null); void runVerify(); return; }
-    // Document verification has no instruction panel: it acts on the whole body and
-    // reports into the card column, so it must not toggle a panel either.
-    if (key === 'draft') { setAction(null); void runDocumentVerify(); return; }
     setAction((current) => current === key ? null : key);
     // 问AI and 人机双写 own the card column while they are open.
     //
@@ -1042,7 +1008,6 @@ export default function App() {
     // leaves the column empty until the new action produces its own evidence.
     if (key === 'ask' || key === 'cowrite') {
       setResult(null);
-      setDocResult(null);
     }
     if (key === 'ask') setMessages([]);
     if (key === 'cowrite') {
@@ -1238,16 +1203,11 @@ export default function App() {
               className={`action-chip ${action === item.key ? 'active' : ''}`}
               // Full-document verification works on the body, so it must not be gated
               // on a selection — requiring one left the button permanently greyed out
-              // whenever the cursor sat outside a selection, which read as broken.
-              // 全文核验 acts on the body and 问AI is useful with nothing selected
-              // (the web app opens its ask panel the same way); everything else needs
-              // text under the cursor.
-              // 问AI and 全文核验 never need text; the rest need a target, which is
-              // either a real selection or the paragraph under the caret.
+              // 问AI is useful with nothing selected (the web app opens its ask
+              // panel the same way); everything else needs text under the cursor,
+              // which is either a real selection or the paragraph the caret is in.
               // The ask exemption is written exactly as tests/cowrite-parity expects.
-              disabled={busy !== null || (item.key === 'draft'
-                ? false
-                : item.key === 'ask' ? false : !selection && !caretText)}
+              disabled={busy !== null || (item.key === 'ask' ? false : !selection && !caretText)}
               onClick={() => runAction(item.key)}
             >{item.label}</button>
           ))}
@@ -1938,48 +1898,6 @@ export default function App() {
                 <div className="loading-row"><Spinner label="正在检索证据…" /></div>
               )}
 
-              {/* Full-document findings lead the column: a paragraph-level problem
-                  outranks any single-sentence card, and the author needs the counts
-                  before deciding which paragraph to open.
-                  Markup and class names are transcribed from web/src/panels.tsx
-                  (BatchPanel) and web/src/styles.css (.batch-panel). The pane used to
-                  carry its own doc-summary/doc-chip/doc-problem set, so the same
-                  feature looked like a different product on each surface. */}
-              {docResult && (docResult.total ?? 0) > 0 && (
-                <section className="batch-panel">
-                  <div className="batch-head">
-                    <span className="eyebrow">FULL-TEXT VERIFICATION</span>
-                    <strong>全文核验 · {docResult.total} 段</strong>
-                    <button className="link" onClick={() => setDocResult(null)}>关闭</button>
-                  </div>
-                  <div className="batch-strip">
-                    {(['contradict', 'qualify', 'unclear', 'support'] as Verdict[]).map((verdict) => (
-                      <span key={verdict} className={`batch-chip ${verdict}`}>
-                        {VERDICT_META[verdict]?.icon ?? '?'} {docResult.distribution?.[verdict] ?? 0}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="batch-list">
-                    {(docResult.problemParagraphs?.length ?? 0) === 0 && (
-                      <p className="note" style={{ padding: '8px 14px' }}>未发现问题段落</p>
-                    )}
-                    {docResult.problemParagraphs!.map((item) => (
-                      <button
-                        key={`doc-${item.index}`}
-                        type="button"
-                        className="problem-row"
-                        onClick={() => setSelection(item.text)}
-                        title="点击选中该段原文"
-                      >
-                        <span className={`verdict-dot ${item.verdict}`} />
-                        <span className="problem-index">§{item.index}</span>
-                        <span className="problem-text">{item.text}</span>
-                        <span className="problem-reason">{VERDICT_LABEL[item.verdict]}</span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
 
               {!searching && !cards.length && !hits.length && (
                 <p className="note">选中文字后会自动检索本地证据，无需点击。</p>
