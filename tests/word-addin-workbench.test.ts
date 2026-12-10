@@ -18,21 +18,40 @@ const webApp = read('web/src/App.tsx');
 const topBar = read('web/src/TopBar.tsx');
 
 describe('Word add-in is the writing workbench', () => {
-  it('exposes the five per-sentence actions in a persistent action bar, in reading order', () => {
+  it('exposes the four per-sentence actions in a persistent action bar, in reading order', () => {
     // 全文核验 was removed: it verified the whole body at once and reported a
     // paragraph list, which is a different job from the per-sentence cards this
     // bar is about, and it duplicated what the 核验 action already does better.
-    const labels = ['核验', '问AI', '改写', '续写', '人机双写'];
+    //
+    // 改写 and 续写 were folded into 问AI: all three take a selection, send it to a
+    // model with evidence, and return text, so the intent is read from the
+    // instruction instead of making the author pick a mode first.
+    const labels = ['核验', '校对', '问AI', '人机双写'];
     for (const label of labels) expect(addinApp).toContain(`label: '${label}'`);
     expect(addinApp).not.toContain("label: '生成段落'");
     expect(addinApp).not.toContain("label: '全文核验'");
+    expect(addinApp).not.toContain("label: '改写'");
+    expect(addinApp).not.toContain("label: '续写'");
     expect(addinApp).toContain('action-bar');
 
-    // Order matters: verify and ask are the two actions used per sentence, so they
-    // lead. Assert the declaration order rather than just presence.
+    // Order matters: verify and proofread are the two checks, so they lead the bar.
+    // Assert the declaration order rather than just presence.
     const positions = labels.map((label) => addinApp.indexOf(`label: '${label}'`));
     expect(positions.every((position) => position > 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+
+  it('renders 全文校对 as a chip in the action bar, not a lesser control beneath it', () => {
+    // Same verb as 校对, different scope. It used to be a small ghost button in
+    // its own row, which read as a secondary setting rather than a peer action.
+    // Anchored on the button's own markup rather than a slice of the file: the bar
+    // contains nested divs, so slicing to the first </div> cuts it in half.
+    const at = addinApp.indexOf(">{busy === 'proofdoc' ? '全文校对中…' : '全文校对'}</button>");
+    expect(at).toBeGreaterThan(0);
+    const button = addinApp.slice(Math.max(0, at - 600), at);
+    expect(button).toContain('action-chip');
+    // It reads the body, so it must not carry the selection gate the others have.
+    expect(button).not.toContain('!selection && !caretText');
   });
 
   it('fires local model-free retrieval as soon as the selection settles', () => {

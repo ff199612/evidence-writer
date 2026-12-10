@@ -1875,3 +1875,71 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 .grade-badge.grade-regulator { color: #1f5a7a; background: #dfeaf2; }
 .grade-badge.grade-media     { color: #8a6a1f; background: #f6eedd; }
 .grade-badge.grade-other     { color: #88869a; background: #efeee9; }
+
+/* ---- Batch adoption bar ------------------------------------------------- */
+/* Sits between the kind tally and the cards. States the count rather than just
+   offering a button: the author should know how much of the document is about to
+   change before pressing anything. */
+.proof-batch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0 8px;
+  border-bottom: 1px solid #e5ded2;
+  flex-wrap: wrap;
+}
+.proof-batch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #55525e;
+  cursor: pointer;
+  user-select: none;
+}
+.proof-batch-toggle input { margin: 0; cursor: pointer; }
+.proof-batch-count {
+  font-size: 11px;
+  color: #8a8a8a;
+  font-variant-numeric: tabular-nums;
+}
+.proof-batch .proof-apply {
+  margin-left: auto;
+  padding: 4px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 5px;
+  border: 1px solid #b31f1f;
+  background: #b31f1f;
+  color: #fff;
+  cursor: pointer;
+}
+.proof-batch .proof-apply:hover:not(:disabled) { background: #9c1a1a; }
+.proof-batch .proof-apply:disabled {
+  background: #f2f0ec;
+  border-color: #ddd8d0;
+  color: #a8a4a0;
+  cursor: default;
+}
+
+.proof-tick {
+  flex: 0 0 auto;
+  margin: 0 2px 0 0;
+  cursor: pointer;
+}
+.proof-tick:disabled { cursor: default; }
+
+/* A ticked card gets a left accent so the selection is visible while scrolling
+   past — the checkbox itself is small and scrolls out of view. */
+.card.proof-ticked {
+  box-shadow: inset 3px 0 0 #b31f1f;
+}
+
+/* ---- Intent readout in 问AI -------------------------------------------- */
+/* Shown before sending. Reading the intent from the instruction is a guess, and a
+   guess the author cannot see is one they cannot correct — they would just get an
+   unexpected rewrite and wonder why. */
+.ask-intent {
+  font-size: 11px;
+  color: #8a8a8a;
+}

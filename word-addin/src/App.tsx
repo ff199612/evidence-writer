@@ -133,9 +133,12 @@ const ACTIONS: Array<{ key: Action; label: string; title: string }> = [
   // whether a source backs the sentence, proofread asks whether the sentence is
   // itself sound. Both produce cards, so they are adjacent rather than merged.
   { key: 'proof', label: '校对', title: '检查错别字、语法、标点、用词与数据一致性，直接给出修改' },
-  { key: 'ask', label: '问AI', title: '就选中内容带证据提问' },
-  { key: 'polish', label: '改写', title: '在不超出证据的前提下润色改写' },
-  { key: 'continue', label: '续写', title: '基于证据续写当前段落' },
+  // 改写 and 续写 are no longer chips of their own. They are the same request as a
+  // question with a different object — selection in, model out, text back — so
+  // 问AI reads the intent from what the author types ("改得更简洁" rewrites,
+  // "接着写" continues, anything else is answered). A bar of verbs made the author
+  // pick a mode before saying what they wanted.
+  { key: 'ask', label: '问AI', title: '提问、改写或续写——直接说出你想要什么' },
   { key: 'cowrite', label: '人机双写', title: '按指令改写，只动选中区域' },
 ];
 
@@ -287,6 +290,60 @@ function worstVerdict(verdicts: Array<Verdict | undefined>): Verdict {
  * wants to know which problem dominates this draft, and the enum order is an
  * implementation detail that happens to look sorted.
  */
+/**
+ * What the author is asking 问AI to do.
+ *
+ * 改写 and 续写 used to be their own action chips, but they are the same request
+ * as a question with a different object: all three take a selection, send it to a
+ * model with evidence, and come back with text. Keeping them as separate buttons
+ * made the bar a menu of verbs when the author was really just typing what they
+ * wanted. So the intent is read from the instruction itself.
+ *
+ * Rules, not a model call: this runs on every keystroke, and a network round-trip
+ * to decide which endpoint to hit would cost more than the endpoint itself. The
+ * vocabulary is small and the phrases are ones an office writer actually types.
+ */
+export type AskIntent = 'ask' | 'polish' | 'continue';
+
+/** 续写: the author wants MORE text after what exists. */
+const CONTINUE_HINTS = [
+  '续写', '接着写', '继续写', '往下写', '写下去', '接下来写', '补充一段',
+  '再写一段', '往后写', '顺延', '接续', '扩写一段',
+];
+
+/**
+ * 改写: the author wants the EXISTING text changed in place.
+ *
+ * Ordered after continue in the matcher because 扩写 contains 写 and several
+ * rewrite phrasings mention 写 too; the continue list claims those first.
+ */
+const POLISH_HINTS = [
+  '改写', '润色', '修改', '改成', '改为', '精简', '压缩', '缩短', '扩写',
+  '扩充', '展开', '调整', '重写', '优化', '更简洁', '更正式', '更书面',
+  '更口语', '换个说法', '换一种说法', '改得', '写得',
+];
+
+export function detectIntent(instruction: string): AskIntent {
+  const text = instruction.trim();
+  if (!text) return 'ask';
+  // Short imperative instructions are almost always an edit request; a sentence
+  // ending in ？ or containing 为什么/如何 is a question, whatever words it holds.
+  const isQuestion = /[?？]\s*$/.test(text) || /^(为什么|为何|怎么|如何|什么|哪些|是否|能否|请问|有没有)/.test(text);
+  const hasContinue = CONTINUE_HINTS.some((hint) => text.includes(hint));
+  const hasPolish = POLISH_HINTS.some((hint) => text.includes(hint));
+  // A question wins over a keyword: "为什么要这样改写" asks why, not for a rewrite.
+  if (isQuestion && !hasContinue) return 'ask';
+  if (hasContinue) return 'continue';
+  if (hasPolish) return 'polish';
+  return 'ask';
+}
+
+export const INTENT_LABEL: Record<AskIntent, string> = {
+  ask: '提问',
+  polish: '改写',
+  continue: '续写',
+};
+
 function countProofKinds(issues: ProofIssue[]): Array<[ProofKind, number]> {
   const counts = new Map<ProofKind, number>();
   for (const issue of issues) counts.set(issue.kind, (counts.get(issue.kind) ?? 0) + 1);
@@ -398,6 +455,14 @@ export default function App() {
   const [proofScope, setProofScope] = useState<'selection' | 'document'>('selection');
   /** Which issues the author has already accepted, keyed by kind+offset. */
   const [appliedIssues, setAppliedIssues] = useState<string[]>([]);
+  /**
+   * Issues ticked for batch adoption, keyed by kind+offset.
+   *
+   * Separate from `appliedIssues`: selected-but-not-yet-applied is a different
+   * state from already-replaced, and conflating them would untick a card the
+   * moment it was applied, losing the record of what this run changed.
+   */
+  const [selectedIssues, setSelectedIssues] = useState<string[]>([]);
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [hits, setHits] = useState<SearchHit[]>([]);
   /** Weakly related cards are collapsed by default: they are context, not evidence. */
@@ -817,7 +882,7 @@ export default function App() {
     if (!target) { setError('请先选中要校对的文字，或把光标放进某个段落'); return; }
     setBusy('proof');
     setError(''); setMessage('');
-    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]);
+    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]); setSelectedIssues([]);
     setProofScope('selection');
     try {
       const ctx = await getSelectionContext(600);
@@ -851,7 +916,7 @@ export default function App() {
   const runProofreadDocument = async () => {
     setBusy('proofdoc');
     setError(''); setMessage('');
-    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]);
+    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]); setSelectedIssues([]);
     setProofScope('document');
     try {
       const text = await getDocumentText();
@@ -895,6 +960,9 @@ export default function App() {
         return;
       }
       setAppliedIssues((current) => [...current, `${issue.kind}-${issue.offset}`]);
+      // Already applied, so it must leave the batch selection; otherwise the
+      // "已选 N" count keeps promising a fix that has already happened.
+      setSelectedIssues((current) => current.filter((k) => k !== `${issue.kind}-${issue.offset}`));
       setMessage(`已替换：${issue.original} → ${issue.suggestion}`);
       // The document moved, so the cached issues are now stale; re-read the
       // selection but keep the cards, which still describe what was reported.
@@ -927,11 +995,67 @@ export default function App() {
     } finally { setBusy(null); }
   };
 
-  const runPolish = async () => {
+  /**
+   * Apply every ticked proofreading fix.
+   *
+   * Runs back to front by offset. Each `replaceTextInDocument` locates its span
+   * by string match, and changing an earlier span can turn a later one from
+   * unique to ambiguous (or shift nothing at all, since the match is by text not
+   * position). Working from the end of the document backwards means an edit never
+   * moves the ground under a fix that has not run yet.
+   *
+   * Failures are kept ticked and reported together: a partial success that
+   * silently drops the rest is the worst outcome, because the author has no way
+   * to know the document is half-fixed.
+   */
+  const applySelectedIssues = async () => {
+    if (!proofIssues || !selectedIssues.length) return;
+    const key = (issue: ProofIssue) => `${issue.kind}-${issue.offset}`;
+    const chosen = proofIssues
+      .filter((issue) => selectedIssues.includes(key(issue)) && !appliedIssues.includes(key(issue)))
+      .sort((a, b) => b.offset - a.offset);
+    if (!chosen.length) { setMessage('所选条目均已采纳'); return; }
+
+    setBusy('proof'); setError(''); setMessage('');
+    const done: string[] = [];
+    const failed: ProofIssue[] = [];
+    try {
+      for (const issue of chosen) {
+        const replaced = await replaceTextInDocument(issue.original, issue.suggestion)
+          .catch(() => false);
+        if (replaced) done.push(key(issue));
+        else failed.push(issue);
+      }
+      if (done.length) setAppliedIssues((current) => [...current, ...done]);
+      // Keep the failures ticked so a retry is one click, not a re-selection.
+      setSelectedIssues(failed.map(key));
+      if (failed.length) {
+        setError(`${failed.length} 处未能替换（原文已变化或该处不唯一）：`
+          + failed.slice(0, 3).map((f) => f.original).join('、')
+          + (failed.length > 3 ? ' 等' : ''));
+      }
+      if (done.length) setMessage(`已采纳 ${done.length} 处修改`);
+      if (done.length) void refreshSelection();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setBusy(null); }
+  };
+
+  /**
+   * Rewrite the selection.
+   *
+   * `directive` comes from 问AI when the instruction reads as a rewrite. Without
+   * it the panel's own instruction box is used, which is the path the dedicated
+   * action took before it was folded in.
+   */
+  const runPolish = async (directive?: string) => {
     if (!selection) { setError('请先选中要改写的段落'); return; }
     setBusy('polish'); setError(''); setMessage('');
     try {
-      const data = await polishText(selection, { instruction: instruction || undefined, ...(draftId ? { draftId } : {}) });
+      const data = await polishText(selection, {
+        instruction: (directive ?? instruction) || undefined,
+        ...(draftId ? { draftId } : {}),
+      });
       const text = data.text || '';
       if (!text) { setError(data.error || data.warning || '改写结果为空'); return; }
       setResult({ ok: true, claim: selection, verdict: 'qualify', evidenceCards: data.evidenceCards ?? [] });
@@ -941,7 +1065,15 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
-  const runContinue = async () => {
+  /**
+   * Continue after the selection.
+   *
+   * `directive` is accepted for symmetry with runPolish — 问AI routes here when
+   * the instruction reads as "keep writing". The continuation service derives its
+   * direction from the surrounding text, so the directive is not sent; it is
+   * named in the signature so a future option (tone, length) has somewhere to go.
+   */
+  const runContinue = async (_directive?: string) => {
     if (!selection) { setError('请先选中续写位置附近的文字'); return; }
     setBusy('continue'); setError(''); setMessage('');
     try {
@@ -957,6 +1089,13 @@ export default function App() {
 
   const runAsk = async (question: string) => {
     if (!question.trim()) return;
+    // One entry point, three outcomes. The intent is read from the instruction,
+    // and the label is echoed into the thread so the author can see how it was
+    // understood — a misread is then obvious rather than mystifying.
+    const intent = detectIntent(question);
+    if (intent === 'polish') { await runPolish(question); return; }
+    if (intent === 'continue') { await runContinue(question); return; }
+
     setBusy('ask'); setError('');
     // Echo the passage the question is about. The thread outlives the selection —
     // the author moves the cursor while reading — so a bare question later reads as
@@ -1413,25 +1552,23 @@ export default function App() {
               type="button"
               title={item.title}
               className={`action-chip ${action === item.key ? 'active' : ''}`}
-              // Full-document verification works on the body, so it must not be gated
-              // on a selection — requiring one left the button permanently greyed out
-              // 问AI is useful with nothing selected (the web app opens its ask
-              // panel the same way); everything else needs text under the cursor,
-              // which is either a real selection or the paragraph the caret is in.
-              // The ask exemption is written exactly as tests/cowrite-parity expects.
+              // 问AI works with nothing selected; everything else needs text under
+              // the cursor, which is either a real selection or the paragraph the
+              // caret is in. The ask exemption is written exactly as
+              // tests/cowrite-parity expects.
               disabled={busy !== null || (item.key === 'ask' ? false : !selection && !caretText)}
               onClick={() => runAction(item.key)}
             >{item.label}</button>
           ))}
-        </div>
-        {/* Whole-document proofread lives below the per-selection chips, the way a
-            document-wide action should: it is the same verb applied at a different
-            scope, not another peer of 核验. It needs no selection — it reads the body. */}
-        <div className="sandbox-tools">
+          {/* 全文校对 is a peer of 校对, not a lesser action tucked underneath: same
+              verb, different scope. It shares the chip styling so the row reads as
+              one set of choices, and it needs no selection because it reads the
+              body — hence its own disabled rule rather than the shared one. */}
           <button
-            className="ghost"
-            disabled={busy !== null}
+            type="button"
+            className={`action-chip ${busy === 'proofdoc' ? 'active' : ''}`}
             title="校对整篇文档，问题以证据卡片呈现"
+            disabled={busy !== null}
             onClick={() => void runProofreadDocument()}
           >{busy === 'proofdoc' ? '全文校对中…' : '全文校对'}</button>
         </div>
@@ -1613,6 +1750,37 @@ export default function App() {
                       ))}
                     </div>
                   )}
+                  {/* Batch bar. Every fix below is individually adoptable; this is
+                      for the common case of clearing a whole proofread in one pass.
+                      It states the count rather than just offering a button, so the
+                      author knows how much of the document will change before
+                      pressing it. */}
+                  {proofIssues.length > 0 && (() => {
+                    const live = proofIssues.filter((i) => !appliedIssues.includes(`${i.kind}-${i.offset}`));
+                    const pending = live.filter((i) => selectedIssues.includes(`${i.kind}-${i.offset}`));
+                    const allTicked = live.length > 0 && pending.length === live.length;
+                    return (
+                      <div className="proof-batch">
+                        <label className="proof-batch-toggle">
+                          <input
+                            type="checkbox"
+                            checked={allTicked}
+                            disabled={busy !== null || live.length === 0}
+                            onChange={() => setSelectedIssues(allTicked ? [] : live.map((i) => `${i.kind}-${i.offset}`))}
+                          />
+                          <span>{allTicked ? '取消全选' : '全选'}</span>
+                        </label>
+                        <span className="proof-batch-count">
+                          已选 {pending.length} / {live.length} 处
+                        </span>
+                        <button
+                          className="proof-apply"
+                          disabled={busy !== null || pending.length === 0}
+                          onClick={() => void applySelectedIssues()}
+                        >一键采纳{pending.length > 0 ? `（${pending.length}）` : ''}</button>
+                      </div>
+                    );
+                  })()}
                   {proofIssues.length === 0 && (
                     <p className="note">未发现错别字、语法、标点、用词或数据不一致的问题。</p>
                   )}
@@ -1620,9 +1788,23 @@ export default function App() {
                     const meta = PROOF_KIND_META[issue.kind];
                     const key = `${issue.kind}-${issue.offset}`;
                     const applied = appliedIssues.includes(key);
+                    const ticked = selectedIssues.includes(key);
                     return (
-                      <article key={key} className={`card v-${meta.tone}${applied ? ' proof-applied' : ''}`}>
+                      <article key={key} className={`card v-${meta.tone}${applied ? ' proof-applied' : ''}${ticked ? ' proof-ticked' : ''}`}>
                         <div className="card-head">
+                          {/* The tick box leads the row: with a batch action above,
+                              the reader needs to see what is in scope without
+                              hunting for a control at the far right. */}
+                          <input
+                            type="checkbox"
+                            className="proof-tick"
+                            checked={ticked}
+                            disabled={busy !== null || applied}
+                            aria-label={`选择此修改：${issue.original} → ${issue.suggestion}`}
+                            onChange={() => setSelectedIssues((current) => (
+                              current.includes(key) ? current.filter((k) => k !== key) : [...current, key]
+                            ))}
+                          />
                           <span className={`badge ${meta.tone}`}>
                             <span className="badge-icon">{meta.icon}</span>
                             {meta.label}
@@ -2401,7 +2583,7 @@ export default function App() {
       {action === 'ask' && (
         <section className="panel">
           <div className="row">
-            <h2>就选中内容提问</h2>
+            <h2>问AI · 提问 / 改写 / 续写</h2>
             {messages.length > 0 && (
               <button className="link" onClick={() => setMessages([])}>清空对话</button>
             )}
@@ -2433,8 +2615,8 @@ export default function App() {
             {messages.length === 0 && (
               <p className="muted">
                 {selection
-                  ? '问题会连同当前勾选的证据一起发送，回答需挂可回验的引用。'
-                  : '先在文档中选中一段文字，提问会带上该段的背景与已检索到的证据。'}
+                  ? '直接说要什么即可：「这段话证据是否充分」是提问，「改得更简洁」是改写，「接着写」是续写。'
+                  : '先在文档中选中一段文字，再提问、要求改写，或让它接着写。'}
               </p>
             )}
             {messages.map((item, index) => (
@@ -2481,6 +2663,7 @@ export default function App() {
 
 function AskBox({ busy, onSubmit }: { busy: boolean; onSubmit: (question: string) => void }) {
   const [value, setValue] = useState('');
+  const intent = detectIntent(value);
   const submit = () => {
     if (busy || !value.trim()) return;
     onSubmit(value.trim());
@@ -2491,7 +2674,7 @@ function AskBox({ busy, onSubmit }: { busy: boolean; onSubmit: (question: string
       <textarea
         className="instruction-input"
         value={value}
-        placeholder="例如：这段关于合规风险的表述，证据是否充分？"
+        placeholder="「这段证据是否充分？」提问 · 「改得更简洁」改写 · 「接着写下去」续写"
         onChange={(event) => setValue(event.target.value)}
         onKeyDown={(event) => {
           // Ctrl/Cmd+Enter sends; plain Enter inserts a newline so a multi-part
@@ -2503,8 +2686,15 @@ function AskBox({ busy, onSubmit }: { busy: boolean; onSubmit: (question: string
         }}
       />
       <div className="ask-compose-foot">
-        <span className="note">Ctrl+Enter 发送</span>
-        <button disabled={busy || !value.trim()} onClick={submit}>提问</button>
+        {/* The intent is shown before sending, not after. Reading it from the
+            instruction is a guess, and a guess the author cannot see is a guess
+            they cannot correct — they would just get an unexpected rewrite. */}
+        <span className="ask-intent" title="根据你输入的内容自动判断">
+          {value.trim() ? `将执行：${INTENT_LABEL[intent]}` : 'Ctrl+Enter 发送'}
+        </span>
+        <button disabled={busy || !value.trim()} onClick={submit}>
+          {intent === 'ask' ? '提问' : INTENT_LABEL[intent]}
+        </button>
       </div>
     </div>
   );
