@@ -650,6 +650,14 @@ export function createWebApp(
     res.json(await call('verify_document', req.body ?? {}));
   }));
 
+  app.post('/api/proofread', wrap(async (req, res) => {
+    res.json(await call('proofread_text', req.body ?? {}));
+  }));
+
+  app.post('/api/proofread-document', wrap(async (req, res) => {
+    res.json(await call('proofread_document', req.body ?? {}));
+  }));
+
   app.get('/api/conflicts', wrap(async (req, res) => {
     const draftId = req.query.draftId ? Number(req.query.draftId) : undefined;
     res.json(await call('detect_conflicts', draftId ? { draftId } : {}));

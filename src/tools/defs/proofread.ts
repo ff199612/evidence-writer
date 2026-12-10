@@ -1,0 +1,234 @@
+// Proofreading tools: report defects in the writing and propose a replacement
+// for each. Separate from verification in both directions — a typo is not a
+// missing citation, and a well-sourced sentence can still be ungrammatical.
+//
+// The output is shaped as evidence cards so the pane has one rendering path.
+// That reuse is deliberate but partial: a proofread "card" has no passage, no
+// verdict and no strength, so it carries its defect kind in the verdict slot and
+// its corrected span in the suggestion slot. See proofreadCards() below.
+
+import { chatJson, checkModelConfig } from '../../model.js';
+import type { ToolDefinition } from '../context.js';
+import { proofreadDocumentSchema, proofreadSchema, type ProofreadKind } from '../schema.js';
+import { PROOFREAD_DOCUMENT_SYSTEM, PROOFREAD_SYSTEM, assertQuota, modelMeta, recordModelUsage } from '../prompting.js';
+
+/** Human labels for the card header. Kept here so client and server agree. */
+export const PROOFREAD_KIND_LABEL: Record<ProofreadKind, string> = {
+  typo: '错别字',
+  grammar: '语法',
+  punct: '标点',
+  wording: '用词',
+  number: '数字不一致',
+  quote: '引文不符',
+  consistency: '前后矛盾',
+};
+
+interface RawIssue {
+  kind?: string;
+  severity?: string;
+  original?: string;
+  suggestion?: string;
+  reason?: string;
+  explain?: string;
+}
+
+export interface ProofIssue {
+  kind: ProofreadKind;
+  severity: 'high' | 'medium' | 'low';
+  /** Verbatim offending span, as copied from the input. */
+  original: string;
+  /** Drop-in replacement for `original`. */
+  suggestion: string;
+  reason: string;
+  /** Character offset of `original` within the scanned text, or -1 if not found. */
+  offset: number;
+  /** Paragraph index for whole-document runs; 0 for a single selection. */
+  paragraph: number;
+}
+
+const KINDS = new Set(Object.keys(PROOFREAD_KIND_LABEL));
+
+/** Count occurrences so a repeated phrase is located at successive offsets. */
+function locate(text: string, needle: string, from: number): number {
+  if (!needle) return -1;
+  const found = text.indexOf(needle, from);
+  if (found >= 0) return found;
+  // The model occasionally normalises full-width punctuation or drops a space.
+  // A fuzzy retry keeps such issues locatable instead of silently dropping them.
+  const loose = (value: string) => value.replace(/[\s\u3000]+/g, '').replace(/[，,。.；;：:]/g, '');
+  const target = loose(needle);
+  if (!target) return -1;
+  for (let i = from; i < text.length; i += 1) {
+    const window = text.slice(i, i + target.length * 2 + 8);
+    if (loose(window).startsWith(target)) return i;
+  }
+  return -1;
+}
+
+/**
+ * Turn model output into issues anchored to the stored text.
+ *
+ * An issue whose `original` cannot be found is dropped and counted. Applying a
+ * replacement at the wrong offset would silently corrupt the manuscript, so an
+ * unlocatable suggestion is worse than no suggestion.
+ */
+export function normalizeIssues(raw: unknown, text: string, paragraph = 0): { issues: ProofIssue[]; dropped: number } {
+  const list = Array.isArray((raw as { issues?: unknown })?.issues)
+    ? ((raw as { issues: RawIssue[] }).issues)
+    : [];
+  const issues: ProofIssue[] = [];
+  let dropped = 0;
+  // Offsets of spans already claimed, so a phrase that occurs twice is assigned
+  // to two different places. A single monotonic cursor was wrong: the model
+  // returns its findings in whatever order it noticed them, and a later-in-text
+  // issue claimed first made every earlier one unfindable.
+  const claimed = new Set<number>();
+  for (const item of list) {
+    const kind = (item?.kind ?? '').trim() as ProofreadKind;
+    const original = typeof item?.original === 'string' ? item.original : '';
+    const suggestion = typeof item?.suggestion === 'string' ? item.suggestion : '';
+    if (!KINDS.has(kind) || !original.trim() || !suggestion.trim()) { dropped += 1; continue; }
+    // A "fix" identical to the original is not a fix.
+    if (original === suggestion) { dropped += 1; continue; }
+    let offset = locate(text, original, 0);
+    // Walk forward past an already-claimed occurrence until a free one turns up.
+    while (offset >= 0 && claimed.has(offset)) {
+      const next = locate(text, original, offset + 1);
+      if (next === offset) break;
+      offset = next;
+    }
+    if (offset < 0 || claimed.has(offset)) { dropped += 1; continue; }
+    claimed.add(offset);
+    const severity = item.severity === 'high' || item.severity === 'medium' || item.severity === 'low'
+      ? item.severity
+      : 'medium';
+    issues.push({
+      kind,
+      severity,
+      original,
+      suggestion,
+      reason: (item.reason || item.explain || '').trim(),
+      offset,
+      paragraph,
+    });
+  }
+  issues.sort((a, b) => a.offset - b.offset);
+  return { issues, dropped };
+}
+
+/**
+ * Split a document into paragraph-sized units, keeping each paragraph's own
+ * offset so a reported issue maps back to the document, not to the slice.
+ */
+export function splitParagraphs(text: string, max: number): Array<{ text: string; offset: number }> {
+  const out: Array<{ text: string; offset: number }> = [];
+  const re = /[^\n]+(?:\n(?!\n)[^\n]+)*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const value = m[0];
+    if (!value.trim()) continue;
+    out.push({ text: value, offset: m.index });
+    if (out.length >= max) break;
+  }
+  // A document without blank lines is one long paragraph; fall back to sentence
+  // groups so a single call does not have to hold the whole body.
+  if (out.length === 0) {
+    const sentences = text.split(/(?<=[。！？\n])/u).filter((s) => s.trim());
+    let acc = '';
+    let start = 0;
+    for (const sentence of sentences) {
+      if (!acc) start = text.indexOf(sentence, start);
+      acc += sentence;
+      if (acc.length >= 500) { out.push({ text: acc, offset: start }); acc = ''; }
+    }
+    if (acc.trim()) out.push({ text: acc, offset: start });
+  }
+  return out.slice(0, max);
+}
+
+export const proofreadTextTool: ToolDefinition = {
+  name: 'proofread_text',
+  description: 'Proofread a passage for defects in the writing itself — typos, grammar, punctuation, wording, and internal inconsistencies in numbers or quoted text. Returns each defect with the exact offending span and a drop-in replacement. Does not verify facts; use verify_claim for that.',
+  schema: proofreadSchema,
+  handler: async (args, ctx) => {
+    const parsed = proofreadSchema.parse(args);
+    const modelStatus = checkModelConfig(ctx.config);
+    if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+    assertQuota(ctx, 'proofread_text');
+
+    const userContent = [
+      `TEXT TO PROOFREAD:\n${parsed.text}`,
+      parsed.contextBefore ? `PRECEDING CONTEXT (read-only, do not proofread):\n${parsed.contextBefore}` : '',
+      parsed.contextAfter ? `FOLLOWING CONTEXT (read-only, do not proofread):\n${parsed.contextAfter}` : '',
+      parsed.kinds?.length ? `RESTRICT TO THESE KINDS ONLY: ${parsed.kinds.join(', ')}` : '',
+    ].filter(Boolean).join('\n\n');
+
+    const { data, result } = await chatJson<{ issues?: RawIssue[] }>(ctx.config, [
+      { role: 'system', content: PROOFREAD_SYSTEM },
+      { role: 'user', content: userContent },
+    ], { temperature: 0.1 });
+    recordModelUsage(ctx, 'proofread_text', result, parsed.draftId);
+
+    const { issues, dropped } = normalizeIssues(data, parsed.text);
+    const filtered = parsed.kinds?.length ? issues.filter((i) => parsed.kinds!.includes(i.kind)) : issues;
+    return {
+      ok: true,
+      issues: filtered,
+      dropped,
+      scanned: parsed.text.length,
+      model: modelMeta(result),
+    };
+  },
+};
+
+export const proofreadDocumentTool: ToolDefinition = {
+  name: 'proofread_document',
+  description: 'Proofread a whole document paragraph by paragraph, reporting defects with their exact span and a replacement. Each issue carries the paragraph index and a document offset. Does not verify facts.',
+  schema: proofreadDocumentSchema,
+  handler: async (args, ctx) => {
+    const parsed = proofreadDocumentSchema.parse(args);
+    const modelStatus = checkModelConfig(ctx.config);
+    if (!modelStatus.available) return { ok: false, error: modelStatus.message };
+
+    const paragraphs = splitParagraphs(parsed.text, parsed.maxParagraphs);
+    if (!paragraphs.length) return { ok: true, issues: [], paragraphs: 0, dropped: 0 };
+
+    const results = await Promise.all(paragraphs.map(async (para, index) => {
+      const before = index > 0 ? paragraphs[index - 1].text.slice(-300) : '';
+      const after = index + 1 < paragraphs.length ? paragraphs[index + 1].text.slice(0, 300) : '';
+      try {
+        assertQuota(ctx, 'proofread_text');
+        const { data, result } = await chatJson<{ issues?: RawIssue[] }>(ctx.config, [
+          { role: 'system', content: PROOFREAD_DOCUMENT_SYSTEM },
+          { role: 'user', content: [
+            `PARAGRAPH (index ${index + 1} of ${paragraphs.length}):\n${para.text}`,
+            before ? `PREVIOUS PARAGRAPH (context only):\n${before}` : '',
+            after ? `NEXT PARAGRAPH (context only):\n${after}` : '',
+            parsed.kinds?.length ? `RESTRICT TO THESE KINDS ONLY: ${parsed.kinds.join(', ')}` : '',
+          ].filter(Boolean).join('\n\n') },
+        ], { temperature: 0.1 });
+        recordModelUsage(ctx, 'proofread_text', result, parsed.draftId);
+        const { issues, dropped } = normalizeIssues(data, para.text, index + 1);
+        // Re-anchor to the document, not the slice.
+        return {
+          issues: issues.map((issue) => ({ ...issue, offset: issue.offset + para.offset })),
+          dropped,
+        };
+      } catch {
+        return { issues: [] as ProofIssue[], dropped: 0 };
+      }
+    }));
+
+    const issues = results
+      .flatMap((r) => r.issues)
+      .filter((issue) => !parsed.kinds?.length || parsed.kinds.includes(issue.kind))
+      .sort((a, b) => a.offset - b.offset);
+    return {
+      ok: true,
+      issues,
+      paragraphs: paragraphs.length,
+      dropped: results.reduce((sum, r) => sum + r.dropped, 0),
+      scanned: parsed.text.length,
+    };
+  },
+};

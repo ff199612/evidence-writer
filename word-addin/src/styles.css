@@ -1718,3 +1718,80 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 /* Caret fallback in the selection box: the text is real and usable, but it was
    not selected, so it is toned down and prefixed rather than shown as a quote. */
 .selection-caret-hint { color: #88869a; }
+
+/* ======================================================================== */
+/* Proofreading cards                                                        */
+/* ======================================================================== */
+/* A proofread card reuses .card and .card-head so the column looks like one
+   feature. Only three things are new: the kind tally, the original→replacement
+   diff, and the apply row. */
+
+.proof-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 0;
+  border-bottom: 1px solid #e5ded2;
+}
+.proof-chip {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
+}
+.proof-chip.contradict { color: #b3243f; background: #fbeaec; border-color: #efc7ce; }
+.proof-chip.qualify    { color: #c18622; background: #fdf5e6; border-color: #eddab0; }
+.proof-chip.unclear    { color: #88869a; background: #f5f4f2; border-color: #e5e0d8; }
+
+/* Severity pill: high/medium/low, quieter than the kind badge it sits beside. */
+.pill.severity-high   { color: #b3243f; background: #fbeaec; }
+.pill.severity-medium { color: #c18622; background: #fdf5e6; }
+.pill.severity-low    { color: #88869a; background: #f5f4f2; }
+
+/* The defect, stacked rather than side by side: at ~400px two inline halves wrap
+   mid-phrase and the difference disappears into the reflow. */
+.proof-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: #fbf9f4;
+  border: 1px solid #ece6dc;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.proof-diff del {
+  color: #b3243f;
+  background: #fbeaec;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  padding: 1px 3px;
+  border-radius: 3px;
+}
+.proof-diff ins {
+  color: #2f7d5f;
+  background: #eaf4ee;
+  text-decoration: none;
+  padding: 1px 3px;
+  border-radius: 3px;
+}
+
+.proof-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+/* An applied fix stays visible but recedes: the reader still needs to see what
+   changed, and hiding it would make the column reflow under their eyes. */
+.card.proof-applied { opacity: .55; }
+.card.proof-applied .proof-diff ins { font-weight: 600; }
+
+/* Keeps the caret column aligned when there is no caret (proofread cards do not
+   collapse), so card headers line up down the column. */
+.card-caret-spacer { margin-left: auto; }

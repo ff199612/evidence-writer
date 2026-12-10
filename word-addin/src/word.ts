@@ -485,6 +485,58 @@ export async function replaceSelectionIfUnchanged(
   await replaceSelection(text);
 }
 
+/**
+ * Replace one occurrence of `original` with `replacement` in the body.
+ *
+ * Proofreading points at a span inside a paragraph, not at the whole selection,
+ * so the selection API cannot be used: replacing the selection would delete the
+ * correct words around the typo. Word's `search` finds the span and the found
+ * range is overwritten in place.
+ *
+ * Returns false when the span is not found exactly once — an ambiguous or
+ * missing span must not be guessed at, since the wrong match silently edits the
+ * wrong sentence.
+ */
+export async function replaceTextInDocument(original: string, replacement: string): Promise<boolean> {
+  if (!original.trim()) return false;
+  if (host === 'plain') {
+    const doc = plainDoc();
+    const range = plainRange();
+    if (!doc || !range) return false;
+    const full = doc.textContent ?? '';
+    const at = full.indexOf(original);
+    // A second occurrence means the anchor is ambiguous; refuse rather than
+    // edit the first one and hope.
+    if (at < 0 || full.indexOf(original, at + 1) >= 0) return false;
+    // Walk to the text node holding the span, then rewrite just that node's text.
+    let consumed = 0;
+    const walker = document.createTreeWalker(doc, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode() as Text | null;
+    while (node) {
+      const len = node.data.length;
+      if (consumed + len > at) {
+        const start = at - consumed;
+        if (start + original.length > len) return false;   // span crosses nodes
+        node.data = node.data.slice(0, start) + replacement + node.data.slice(start + original.length);
+        return true;
+      }
+      consumed += len;
+      node = walker.nextNode() as Text | null;
+    }
+    return false;
+  }
+  return Word.run(async (context) => {
+    const body = context.document.body;
+    const found = body.search(original, { matchCase: true, matchWholeWord: false });
+    found.load('items/length');
+    await context.sync();
+    if (found.items.length !== 1) return false;
+    found.items[0].insertText(replacement, Word.InsertLocation.replace);
+    await context.sync();
+    return true;
+  });
+}
+
 function highlightColor(verdict: Verdict): string {
   if (verdict === 'support') return '#C6EFCE';
   if (verdict === 'contradict') return '#FFC7CE';

@@ -1,6 +1,6 @@
 import type {
   AskMessage, AskResponse, ConflictAction, ConflictGroup, ContinueResponse, CowriteResponse, DocumentVerifyResponse, DraftResponse,
-  PolishResponse, StatusResponse, TieredResult, VerifyResponse, WebSearchStatus,
+  PolishResponse, ProofKind, ProofreadResponse, StatusResponse, TieredResult, VerifyResponse, WebSearchStatus,
 } from './types';
 
 const DEFAULT_BASE = 'http://127.0.0.1:5173';
@@ -79,6 +79,34 @@ export function verifyDocument(
   options: { tiers?: string[]; draftId?: number; maxParagraphs?: number } = {},
 ): Promise<DocumentVerifyResponse> {
   return request<DocumentVerifyResponse>('/api/verify-document', {
+    method: 'POST',
+    body: JSON.stringify({ text, ...options }),
+  });
+}
+
+/**
+ * Proofread the selection.
+ *
+ * Not a verification: there is no retrieval and no citation. The result is a
+ * list of defects, each with the exact span and a replacement, which is why the
+ * caller can apply one without asking the model again.
+ */
+export function proofreadText(
+  text: string,
+  options: { contextBefore?: string; contextAfter?: string; kinds?: ProofKind[]; draftId?: number } = {},
+): Promise<ProofreadResponse> {
+  return request<ProofreadResponse>('/api/proofread', {
+    method: 'POST',
+    body: JSON.stringify({ text, ...options }),
+  });
+}
+
+/** Proofread every paragraph of the manuscript in one call. */
+export function proofreadDocument(
+  text: string,
+  options: { kinds?: ProofKind[]; maxParagraphs?: number; draftId?: number } = {},
+): Promise<ProofreadResponse> {
+  return request<ProofreadResponse>('/api/proofread-document', {
     method: 'POST',
     body: JSON.stringify({ text, ...options }),
   });

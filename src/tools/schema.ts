@@ -278,3 +278,41 @@ export interface EvidenceScopeInput {
   /** Enable LLM query rewriting + semantic vector recall (verify_claim only). */
   enhanceRetrieval?: boolean;
 }
+
+/**
+ * Proofreading: what is wrong with the writing, not whether it is true.
+ *
+ * Deliberately separate from verify_claim. Verification asks "does a source
+ * support this?", which needs retrieval and can come back empty; proofreading
+ * asks "is this sentence well formed and internally consistent?", which needs
+ * only the text. Merging them would make a typo look like a missing citation.
+ */
+export const PROOFREAD_KINDS = [
+  'typo',        // 错别字 / 形近字 / 多字漏字
+  'grammar',     // 语法、句子成分残缺或杂糅
+  'punct',       // 标点误用
+  'wording',     // 用词不当、搭配不当、语体不合
+  'number',      // 数字、单位、百分比、日期与上下文不一致
+  'quote',       // 引文与原文不符
+  'consistency', // 同文内前后表述矛盾
+] as const;
+
+export type ProofreadKind = typeof PROOFREAD_KINDS[number];
+
+export const proofreadSchema = z.object({
+  text: z.string().min(1).max(30_000)
+    .describe('Text to proofread (the selection, or one paragraph)'),
+  contextBefore: z.string().max(8_000).default('').describe('Read-only preceding text, for consistency checks'),
+  contextAfter: z.string().max(8_000).default('').describe('Read-only following text, for consistency checks'),
+  kinds: z.array(z.enum(PROOFREAD_KINDS)).max(7).optional()
+    .describe('Restrict which classes of problem to report; omit for all'),
+  draftId: z.number().int().positive().optional(),
+});
+
+/** Whole-document proofread: splits paragraphs and reports per-paragraph issues. */
+export const proofreadDocumentSchema = z.object({
+  text: z.string().min(1).max(200_000),
+  kinds: z.array(z.enum(PROOFREAD_KINDS)).max(7).optional(),
+  maxParagraphs: z.number().int().min(1).max(80).default(40),
+  draftId: z.number().int().positive().optional(),
+});

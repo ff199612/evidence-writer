@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   askQuestion, checkHealth, cowrite, detachProject, getApiBase, getConflicts, resolveConflict, getStatus,
-  getWebSearchStatus, polishText, resolveProject, searchTiered, setApiBase, setSuggestionStatus,
+  getWebSearchStatus, polishText, proofreadDocument, proofreadText, resolveProject, searchTiered, setApiBase,
+  setSuggestionStatus,
   verifyClaim, continueText,
   type ProjectView, type VerifyOptions,
 } from './api';
 import {
-  applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getHost,
+  applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost,
   getSelectionContext,
   getSelectionText, markSelection, mountPlainDocument, onPlainSelectionChange,
   replaceSelectionIfUnchanged,
+  replaceTextInDocument,
   type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
-  AskMessage, ConflictAction, ConflictGroup, EvidenceCardView,
+  AskMessage, ConflictAction, ConflictGroup, EvidenceCardView, ProofIssue, ProofKind,
   SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
 } from './types';
 import './styles.css';
@@ -59,6 +61,33 @@ const TIER_LABEL: Record<string, string> = {
 };
 
 /**
+ * Proofreading defect labels and glyphs.
+ *
+ * A proofread card borrows the evidence card's shell so the pane has one
+ * rendering path, but its header must not read "支持 / 存疑" — those are claims
+ * about sources, and a misplaced comma is neither supported nor doubted. The
+ * kind takes the badge slot, drawn from this map.
+ *
+ * `tone` picks the badge colour: high for defects that change meaning (a wrong
+ * number, a contradiction), medium for ones that merely look wrong, low for
+ * polish. Colour is reused from the verdict palette so the column stays legible
+ * without introducing a fourth hue system.
+ */
+const PROOF_KIND_META: Record<ProofKind, { label: string; icon: string; tone: 'contradict' | 'qualify' | 'unclear' }> = {
+  typo:        { label: '错别字', icon: '字', tone: 'qualify' },
+  grammar:     { label: '语法',   icon: '句', tone: 'contradict' },
+  punct:       { label: '标点',   icon: '、', tone: 'qualify' },
+  wording:     { label: '用词',   icon: '词', tone: 'unclear' },
+  number:      { label: '数字不一致', icon: '#', tone: 'contradict' },
+  quote:       { label: '引文不符',   icon: '“', tone: 'contradict' },
+  consistency: { label: '前后矛盾',   icon: '≠', tone: 'contradict' },
+};
+
+const PROOF_SEVERITY_LABEL: Record<'high' | 'medium' | 'low', string> = {
+  high: '高', medium: '中', low: '低',
+};
+
+/**
  * The API speaks in enums (`verified_fact`, `support`); the pane must speak in
  * Chinese. Without this map those tokens leaked straight into the UI.
  */
@@ -78,13 +107,17 @@ const STRENGTH_LABEL: Record<string, string> = {
 
 const ACTIONS: Array<{ key: Action; label: string; title: string }> = [
   { key: 'verify', label: '核验', title: '调用完整核验，给出判定与理由' },
+  // Proofread sits next to verify but is not a lesser version of it: verify asks
+  // whether a source backs the sentence, proofread asks whether the sentence is
+  // itself sound. Both produce cards, so they are adjacent rather than merged.
+  { key: 'proof', label: '校对', title: '检查错别字、语法、标点、用词与数据一致性，直接给出修改' },
   { key: 'ask', label: '问AI', title: '就选中内容带证据提问' },
   { key: 'polish', label: '改写', title: '在不超出证据的前提下润色改写' },
   { key: 'continue', label: '续写', title: '基于证据续写当前段落' },
   { key: 'cowrite', label: '人机双写', title: '按指令改写，只动选中区域' },
 ];
 
-type Action = 'verify' | 'polish' | 'continue' | 'ask' | 'cowrite';
+type Action = 'verify' | 'proof' | 'proofdoc' | 'polish' | 'continue' | 'ask' | 'cowrite';
 
 /** Text preloaded into the browser sandbox document. */
 const PLAIN_SEED = [
@@ -225,6 +258,19 @@ function worstVerdict(verdicts: Array<Verdict | undefined>): Verdict {
  *
  * A hard-coded "本地候选 N" made an all-local list and a mixed list look identical.
  */
+/**
+ * Defect counts per kind, most common first.
+ *
+ * Ordered by frequency rather than by the enum: with seven kinds the reader
+ * wants to know which problem dominates this draft, and the enum order is an
+ * implementation detail that happens to look sorted.
+ */
+function countProofKinds(issues: ProofIssue[]): Array<[ProofKind, number]> {
+  const counts = new Map<ProofKind, number>();
+  for (const issue of issues) counts.set(issue.kind, (counts.get(issue.kind) ?? 0) + 1);
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+}
+
 function tierBreakdown(hits: SearchHit[]): string {
   const counts = new Map<string, number>();
   for (const hit of hits) {
@@ -314,6 +360,20 @@ export default function App() {
   // rather than read during render: reading the DOM on every render would tie the
   // paint to the selection and make React the source of a value it cannot see.
   const [caretText, setCaretText] = useState('');
+  /**
+   * Proofreading results, kept apart from `result`.
+   *
+   * A proofread run has no verdict, no sources and no strength, so folding it
+   * into VerifyResponse would force every card renderer to answer "is this a
+   * fact or a comma?" The card column shows one or the other; running either
+   * clears the other, because mixing them in one column made a typo look like a
+   * failed fact check.
+   */
+  const [proofIssues, setProofIssues] = useState<ProofIssue[] | null>(null);
+  const [proofNote, setProofNote] = useState('');
+  const [proofScope, setProofScope] = useState<'selection' | 'document'>('selection');
+  /** Which issues the author has already accepted, keyed by kind+offset. */
+  const [appliedIssues, setAppliedIssues] = useState<string[]>([]);
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [hits, setHits] = useState<SearchHit[]>([]);
   /** Weakly related cards are collapsed by default: they are context, not evidence. */
@@ -677,6 +737,8 @@ export default function App() {
     if (!target) { setError('请先在 Word 中选中要核验的句子'); return; }
     setBusy('verify');
     setError(''); setMessage(''); setResult(null); setVerifyNote('');
+    // Verification and proofreading share one column; whichever ran last owns it.
+    setProofIssues(null); setProofNote('');
     try {
       // A whole paragraph is a poor verification unit: the model has to find one
       // passage supporting every clause at once, gives up, and every candidate is
@@ -713,6 +775,91 @@ export default function App() {
       }
       setReasonOpen(false);
       void refreshConflicts(project?.id ?? draftId ?? undefined);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setBusy(null); }
+  };
+
+  /**
+   * Proofread the selection (or the paragraph under the caret).
+   *
+   * Runs against the text only: no retrieval, no citation, so it is fast and
+   * never comes back empty for lack of a source. The neighbouring text is sent
+   * along read-only because half the defects worth catching are cross-sentence —
+   * a figure that drifted, a term that changed.
+   */
+  const runProofread = async () => {
+    const target = selection || caretParagraphText();
+    if (!target) { setError('请先选中要校对的文字，或把光标放进某个段落'); return; }
+    setBusy('proof');
+    setError(''); setMessage('');
+    setResult(null); setProofIssues(null); setProofNote(''); setAppliedIssues([]);
+    setProofScope('selection');
+    try {
+      const ctx = await getSelectionContext(600);
+      const response = await proofreadText(target, {
+        ...(ctx.before ? { contextBefore: ctx.before } : {}),
+        ...(ctx.after ? { contextAfter: ctx.after } : {}),
+        ...(draftId ? { draftId } : {}),
+      });
+      if (!response.ok) { setError(response.error || '校对失败'); return; }
+      const issues = response.issues ?? [];
+      setProofIssues(issues);
+      const note = issues.length
+        ? `校对完成：发现 ${issues.length} 处${response.dropped ? ` · ${response.dropped} 处无法定位已略过` : ''}`
+        : '校对完成：未发现问题';
+      setProofNote(note);
+      setMessage(note);
+      if (!issues.length) setProofScope('selection');
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setBusy(null); }
+  };
+
+  /** Proofread the whole body, one paragraph at a time, into the same card column. */
+  const runProofreadDocument = async () => {
+    setBusy('proofdoc');
+    setError(''); setMessage('');
+    setResult(null); setProofIssues(null); setProofNote(''); setAppliedIssues([]);
+    setProofScope('document');
+    try {
+      const text = await getDocumentText();
+      if (!text.trim()) { setError('文档为空，没有可校对的内容'); return; }
+      const response = await proofreadDocument(text, draftId ? { draftId } : {});
+      if (!response.ok) { setError(response.error || '全文校对失败'); return; }
+      const issues = response.issues ?? [];
+      setProofIssues(issues);
+      const note = issues.length
+        ? `全文校对：${response.paragraphs ?? 0} 段中发现问题 ${issues.length} 处${response.dropped ? ` · ${response.dropped} 处无法定位已略过` : ''}`
+        : `全文校对完成：${response.paragraphs ?? 0} 段均未发现问题`;
+      setProofNote(note);
+      setMessage(note);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setBusy(null); }
+  };
+
+  /**
+   * Apply one proofreading fix.
+   *
+   * Replaces the offending span only, by string match, so the surrounding
+   * sentence is untouched. A span that no longer matches exactly once is refused
+   * rather than guessed at — after an earlier fix, offsets shift, and editing the
+   * wrong match would corrupt the sentence silently.
+   */
+  const applyProofIssue = async (issue: ProofIssue) => {
+    setBusy('proof'); setError(''); setMessage('');
+    try {
+      const done = await replaceTextInDocument(issue.original, issue.suggestion);
+      if (!done) {
+        setError('原文已变化或该处不唯一，未替换。请重新校对。');
+        return;
+      }
+      setAppliedIssues((current) => [...current, `${issue.kind}-${issue.offset}`]);
+      setMessage(`已替换：${issue.original} → ${issue.suggestion}`);
+      // The document moved, so the cached issues are now stale; re-read the
+      // selection but keep the cards, which still describe what was reported.
+      void refreshSelection();
     } catch (cause) {
       setError((cause as Error).message);
     } finally { setBusy(null); }
@@ -999,6 +1146,9 @@ export default function App() {
   const runAction = (key: Action) => {
     setError(''); setMessage('');
     if (key === 'verify') { setAction(null); void runVerify(); return; }
+    // 校对 has no instruction panel either: it reads the text and reports. Opening
+    // a panel would leave the author with nothing to type into it.
+    if (key === 'proof') { setAction(null); void runProofread(); return; }
     setAction((current) => current === key ? null : key);
     // 问AI and 人机双写 own the card column while they are open.
     //
@@ -1212,6 +1362,17 @@ export default function App() {
             >{item.label}</button>
           ))}
         </div>
+        {/* Whole-document proofread lives below the per-selection chips, the way a
+            document-wide action should: it is the same verb applied at a different
+            scope, not another peer of 核验. It needs no selection — it reads the body. */}
+        <div className="sandbox-tools">
+          <button
+            className="ghost"
+            disabled={busy !== null}
+            title="校对整篇文档，问题以证据卡片呈现"
+            onClick={() => void runProofreadDocument()}
+          >{busy === 'proofdoc' ? '全文校对中…' : '全文校对'}</button>
+        </div>
         {hostKind === 'plain' && (
           <div className="sandbox-tools">
             <button
@@ -1363,13 +1524,91 @@ export default function App() {
                   agrees with the number of rows below it. */}
               <div className="panel-head evidence-head">
                 <div className="head-title">
-                  <span className="eyebrow">EVIDENCE CARDS</span>
-                  <h2>证据卡片 <span className="head-count">{ranked.length}</span></h2>
+                  <span className="eyebrow">{proofIssues ? 'PROOFREADING' : 'EVIDENCE CARDS'}</span>
+                  {/* The heading follows the mode: a column of 错别字 cards under
+                      "证据卡片" would read as failed fact checks. */}
+                  {proofIssues ? (
+                    <h2>校对卡片 <span className="head-count">{proofIssues.length}</span></h2>
+                  ) : (
+                    <h2>证据卡片 <span className="head-count">{ranked.length}</span></h2>
+                  )}
                 </div>
                 {searching && <Spinner label="" />}
               </div>
 
-              {!cards.length && hits.length > 0 && (
+              {/* Proofread mode: a defect tally replaces the verdict strip, because
+                  "支持 0 / 存疑 0" says nothing about a misplaced comma. */}
+              {proofIssues && (
+                <>
+                  {proofNote && <div className="verify-note">{proofNote}</div>}
+                  {proofIssues.length > 0 && (
+                    <div className="proof-strip">
+                      <span className="source-filter-label">类型</span>
+                      {countProofKinds(proofIssues).map(([kind, count]) => (
+                        <span key={kind} className={`proof-chip ${PROOF_KIND_META[kind].tone}`}>
+                          {PROOF_KIND_META[kind].label} {count}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {proofIssues.length === 0 && (
+                    <p className="note">未发现错别字、语法、标点、用词或数据不一致的问题。</p>
+                  )}
+                  {proofIssues.map((issue) => {
+                    const meta = PROOF_KIND_META[issue.kind];
+                    const key = `${issue.kind}-${issue.offset}`;
+                    const applied = appliedIssues.includes(key);
+                    return (
+                      <article key={key} className={`card v-${meta.tone}${applied ? ' proof-applied' : ''}`}>
+                        <div className="card-head">
+                          <span className={`badge ${meta.tone}`}>
+                            <span className="badge-icon">{meta.icon}</span>
+                            {meta.label}
+                          </span>
+                          <span className={`pill severity-${issue.severity}`}>
+                            {PROOF_SEVERITY_LABEL[issue.severity]}
+                          </span>
+                          {proofScope === 'document' && (
+                            <span className="pill">§{issue.paragraph}</span>
+                          )}
+                          <span className="card-caret-spacer" />
+                          {applied && <span className="review-pill accepted">已采纳</span>}
+                        </div>
+
+                        {/* The defect itself, as it appears in the manuscript, with the
+                            replacement directly beneath. Side by side was rejected: at
+                            ~400px both halves wrap and the diff becomes unreadable. */}
+                        <p className="proof-diff">
+                          <del>{issue.original}</del>
+                          <ins>{issue.suggestion}</ins>
+                        </p>
+
+                        {issue.reason && (
+                          <p className="stance-note">
+                            <span className="eyebrow">问题说明</span>
+                            {issue.reason}
+                          </p>
+                        )}
+
+                        <div className="proof-actions">
+                          <button
+                            className="ghost small"
+                            disabled={busy !== null || applied}
+                            onClick={() => void applyProofIssue(issue)}
+                          >{applied ? '已替换' : '替换原文'}</button>
+                          <button
+                            className="ghost small"
+                            disabled={busy !== null || applied}
+                            onClick={() => setAppliedIssues((current) => [...current, key])}
+                          >忽略</button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </>
+              )}
+
+              {!proofIssues && !cards.length && hits.length > 0 && (
                 <>
                   {/* Candidates have no verdicts yet, so the summary strip above
                       would be four zeroes. What the reader needs instead is which
@@ -1818,7 +2057,7 @@ export default function App() {
                 );
               })}
 
-              {!cards.length && hits.length > 0 && hits.map((hit, index) => {
+              {!proofIssues && !cards.length && hits.length > 0 && hits.map((hit, index) => {
                 // Candidates collapse on the same rule as verified cards. They were the
                 // worst offender: before any verification ran, every candidate rendered
                 // its full passage, so the column was several screens of text before the

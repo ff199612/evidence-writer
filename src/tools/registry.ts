@@ -7,6 +7,7 @@ import { createLibraryTool, listLibrariesTool, importTextTool, importPdfTool } f
 import { searchEvidenceTool, searchTieredTool, readPassageTool } from './defs/search.js';
 import { verifyClaimTool, verifyDocumentTool, detectConflictsTool, resolveConflictTool, reopenConflictTool, checkCitationsTool } from './defs/verify.js';
 import { draftWithEvidenceTool, suggestEvidenceTool, askWithContextTool, polishWithEvidenceTool, autocompleteTool, continueWritingTool, cowriteTool, listCowriteLogTool } from './defs/writing.js';
+import { proofreadTextTool, proofreadDocumentTool } from './defs/proofread.js';
 import { parseReferencesTool, getUsageTool, auditLibraryTool, exportVerificationBundleTool, importVerificationBundleTool } from './defs/meta.js';
 
 export { clauseScopedFts } from './retrieval.js';
@@ -41,6 +42,10 @@ export const tools: ToolDefinition[] = [
   importVerificationBundleTool,
   cowriteTool,
   listCowriteLogTool,
+  // Proofreading sits after verification in the manifest: it answers a different
+  // question (is the writing sound?) and should not be mistaken for a fact check.
+  proofreadTextTool,
+  proofreadDocumentTool,
 ];
 
 export function findTool(name: string): ToolDefinition | undefined {

@@ -241,3 +241,36 @@ export interface ConflictGroup {
 
 export type ConflictAction =
   | 'accept_support' | 'accept_contradict' | 'accept_qualify' | 'keep_both' | 'dismiss';
+
+/* ── Proofreading ─────────────────────────────────────────────────────────── */
+
+/** Defect classes, mirroring PROOFREAD_KINDS on the server. */
+export type ProofKind =
+  | 'typo' | 'grammar' | 'punct' | 'wording' | 'number' | 'quote' | 'consistency';
+
+/**
+ * One defect with its replacement.
+ *
+ * `original` is copied verbatim from the manuscript and `offset` locates it, so
+ * applying `suggestion` in place is safe. An issue whose span could not be found
+ * is never sent: replacing the wrong characters would corrupt the draft.
+ */
+export interface ProofIssue {
+  kind: ProofKind;
+  severity: 'high' | 'medium' | 'low';
+  original: string;
+  suggestion: string;
+  reason: string;
+  offset: number;
+  paragraph: number;
+}
+
+export interface ProofreadResponse {
+  ok: boolean;
+  error?: string;
+  issues?: ProofIssue[];
+  /** Issues the model produced that could not be anchored to the text. */
+  dropped?: number;
+  paragraphs?: number;
+  scanned?: number;
+}
