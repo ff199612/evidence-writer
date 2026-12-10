@@ -1769,7 +1769,11 @@ export default function App() {
                     </div>
                   )}
 
-                  {card.suggestion && (
+                  {/* The suggestion may live on the card or, for a response served
+                      from cache, only at the top level. Reading one place meant a
+                      cached verification rendered every card without its 改写建议
+                      block even though the advice existed. */}
+                  {(card.suggestion || result?.suggestion?.text) && (
                     <div className="suggestion">
                       <div className="suggestion-head">
                         {/* web: a fixed "改写建议" eyebrow. The pane had split this
@@ -1785,7 +1789,7 @@ export default function App() {
                         {card.suggestionStatus === 'accepted' && <span className="review-pill accepted">已采纳</span>}
                         {card.suggestionStatus === 'dismissed' && <span className="review-pill muted">已忽略</span>}
                       </div>
-                      <p>{card.suggestion}</p>
+                      <p>{card.suggestion || result?.suggestion?.text}</p>
                       <div className="suggestion-actions">
                         <button className="ghost small" disabled={busy !== null} onClick={() => void adopt(card)}>
                           采纳到正文
