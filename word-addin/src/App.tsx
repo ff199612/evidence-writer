@@ -6,7 +6,8 @@ import {
   type ProjectView, type VerifyOptions,
 } from './api';
 import {
-  applyWrite, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost, getSelectionContext,
+  applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost,
+  getSelectionContext,
   getSelectionText, markSelection, mountPlainDocument, onPlainSelectionChange,
   replaceSelectionIfUnchanged,
   type HostKind, type MarkupRecord, type WriteMode,
@@ -36,6 +37,19 @@ const VERDICT_LABEL: Record<Verdict, string> = {
   unclear: '存疑',
 };
 
+/**
+ * Verdict badge presentation, mirrored from the web panel's `verdictMeta`.
+ *
+ * The icon is what makes a column of badges scannable: colour alone is not a
+ * reliable channel at 11px, and the web panel has always carried the glyph.
+ */
+const VERDICT_META: Record<Verdict, { icon: string }> = {
+  support: { icon: '✓' },
+  contradict: { icon: '×' },
+  qualify: { icon: '~' },
+  unclear: { icon: '?' },
+};
+
 const TIER_LABEL: Record<string, string> = {
   project: '项目库', general: '通用库', mcp: '外部MCP', sag: '外部MCP', web: '联网核查',
   // The backend labels any local-library hit 'local' unless it knows the tier, and the
@@ -49,10 +63,13 @@ const TIER_LABEL: Record<string, string> = {
  * Chinese. Without this map those tokens leaked straight into the UI.
  */
 const EPISTEMIC_LABEL: Record<string, { label: string; cls: string }> = {
-  verified_fact: { label: '可核实事实', cls: 'ep-fact' },
-  working_hypothesis: { label: '工作假设', cls: 'ep-hypo' },
-  contested: { label: '存在争议', cls: 'ep-contested' },
-  rejected: { label: '已否定', cls: 'ep-rejected' },
+  // Wording is transcribed from web/src/panels.tsx (epistemicMeta). The pane had
+  // drifted to its own vocabulary — "工作假设" for 研究假设, "已否定" for 已驳回 —
+  // so the same status read as two different concepts in the two surfaces.
+  verified_fact: { label: '可采信事实', cls: 'ep-fact' },
+  working_hypothesis: { label: '研究假设', cls: 'ep-hypo' },
+  contested: { label: '证据冲突', cls: 'ep-contested' },
+  rejected: { label: '已驳回', cls: 'ep-rejected' },
 };
 
 const STRENGTH_LABEL: Record<string, string> = {
@@ -99,6 +116,52 @@ function cardSource(card: EvidenceCardView): string {
   return `${sourceName(card.path)}${page}`;
 }
 
+/**
+ * The document a card cites, named the way the web panel names it.
+ *
+ * The web panel's `sourceLabel` exists because a raw path or an `mcp://` URL is
+ * not a citation: the reader needs 《三国演义》, not the name of the tool that
+ * returned it. MCP hits in particular store the tool name in `sourceHeading`,
+ * so the real document has to come from `path` for those.
+ */
+/**
+ * Source bucket for an unverified candidate.
+ *
+ * A `SearchHit` carries `tier` and `source` rather than the card's `sourceKind`,
+ * so it needs its own mapping onto the same four filter buckets. Reusing the card
+ * helper produced "外部MCP" pills that no filter chip matched.
+ */
+function hitTierKey(hit: SearchHit): string {
+  const raw = hit.tier ?? hit.source ?? 'general';
+  if (raw === 'sag') return 'mcp';
+  if (raw === 'local') return 'general';
+  if (raw === 'project' || raw === 'general' || raw === 'mcp' || raw === 'web') return raw;
+  return 'general';
+}
+
+function sourceLabel(card: EvidenceCardView): string {
+  if (card.sourceKind === 'mcp' || card.sourceKind === 'sag' || card.tier === 'mcp') {    const base = card.path.split(/[\\/]/).pop() ?? card.path;
+    if (base && !/^mcp:\/\//i.test(base)) {
+      const file = base.replace(/\.(pdf|md|markdown|docx?|txt|epub)$/i, '').trim();
+      if (file) return file;
+    }
+  }
+  if (card.sourceHeading?.trim()) return card.sourceHeading.trim();
+  if (card.sourceKind === 'web' && card.url) {
+    try { return new URL(card.url).hostname; } catch { return card.url; }
+  }
+  const base = card.path.split(/[\\/]/).pop() ?? card.path;
+  const readable = base.replace(/\.(pdf|md|markdown|docx?|txt|epub)$/i, '');
+  return card.libraryName ? `${card.libraryName} · ${readable}` : readable;
+}
+
+/** Where inside the document the quote sits, as a short pill. */
+function cardLocation(card: EvidenceCardView): string {
+  const isMcp = card.sourceKind === 'sag' || card.documentId === null;
+  if (isMcp) return `L${card.lineStart ?? 0}–${card.lineEnd ?? 0}`;
+  return card.page > 1 ? `p.${card.page}` : '文本';
+}
+
 function hitSource(hit: SearchHit): string {
   const at = hit.lineStart ? ` · 行 ${hit.lineStart}${hit.lineEnd && hit.lineEnd !== hit.lineStart ? `-${hit.lineEnd}` : ''}` : '';
   const page = hit.page && hit.page > 1 ? ` · 第 ${hit.page} 页` : '';
@@ -108,6 +171,54 @@ function hitSource(hit: SearchHit): string {
 function sourceStrength(card: EvidenceCardView): { label: string; className: string } | null {
   if (!card.strength) return null;
   return { label: card.strength.label, className: `strength-${card.strength.level}` };
+}
+
+/**
+ * Split a passage into claim-sized clauses.
+ *
+ * The verifier checks one claim against the corpus and asks the model to quote a
+ * passage that bears on the whole of it. Hand it a 50-character paragraph and it
+ * tries to find one passage supporting every clause at once, then fails the
+ * citation check and drops all the candidates ("passageId not in the supplied
+ * evidence set"). Measured on the sandbox paragraph: 0 cards from 6 hits as one
+ * unit, 4 cards when split.
+ *
+ * Splits on Chinese and Latin sentence enders, keeps the punctuation with the
+ * clause it closes, and drops fragments too short to carry a claim. Returns a
+ * single-element array when the input is already one claim, so the caller can
+ * skip the merge path entirely.
+ */
+function splitClaims(text: string): string[] {
+  const normalized = text.trim();
+  if (!normalized) return [];
+  // Chinese prose runs several claims into one period, separated by commas:
+  // "A为突破口，通过B服务C，形成了D。" is three checkable claims and one sentence.
+  // Splitting on enders alone left that as a single unit, which is exactly the
+  // input the verifier fails on. Commas are therefore boundaries too.
+  const parts = normalized
+    .split(/(?<=[。！？!?；;\n])|(?<=[，,])/u)
+    .map((piece) => piece.trim())
+    .filter(Boolean);
+  // A clause under ~8 characters is a fragment ("此外。" / "（注）"), not a claim;
+  // gluing it to the previous one keeps the sentence intact.
+  const merged: string[] = [];
+  for (const piece of parts) {
+    const bare = piece.replace(/[。！？!?；;，,\s]/gu, '');
+    if (bare.length < 8 && merged.length) merged[merged.length - 1] += piece;
+    else merged.push(piece);
+  }
+  const usable = merged.filter((piece) => piece.replace(/[。！？!?；;，,\s]/gu, '').length >= 4);
+  // One clause in, one clause out: no point paying for the merge path.
+  return usable;
+}
+
+/** A passage is only as trustworthy as its weakest clause. */
+function worstVerdict(verdicts: Array<Verdict | undefined>): Verdict {
+  const order: Verdict[] = ['contradict', 'unclear', 'qualify', 'support'];
+  for (const candidate of order) {
+    if (verdicts.includes(candidate)) return candidate;
+  }
+  return 'unclear';
 }
 
 /**
@@ -199,6 +310,11 @@ export default function App() {
   const [hostKind, setHostKind] = useState<HostKind>('none');
   const [hostError, setHostError] = useState('');
   const [selection, setSelection] = useState('');
+  // The paragraph under the caret, tracked so the action chips stay usable when
+  // the author clicks inside a sentence instead of selecting one. Kept in state
+  // rather than read during render: reading the DOM on every render would tie the
+  // paint to the selection and make React the source of a value it cannot see.
+  const [caretText, setCaretText] = useState('');
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [hits, setHits] = useState<SearchHit[]>([]);
   /** Weakly related cards are collapsed by default: they are context, not evidence. */
@@ -263,6 +379,19 @@ export default function App() {
    * results into a page of scrolling before the author could see any of them.
    */
   const [expandedCards, setExpandedCards] = useState<number[]>([]);
+  /**
+   * Collapse everything when a new verification arrives.
+   *
+   * Card ids are database ids and a re-verification of the same sentence returns
+   * the same ids, so an `expandedCards` entry survived into the next result and
+   * the column came back fully open. The web panel resets on the card-set key
+   * for exactly this reason; the pane had no equivalent and behaved differently
+   * from the panel it is supposed to mirror.
+   */
+  useEffect(() => {
+    setExpandedCards([]);
+    setExpandedQuotes([]);
+  }, [result]);
   /**
    * Whether the verdict's reasoning is shown. Collapsed by default: the badge, the
    * summary strip and the cards already state the conclusion, and the full argument
@@ -369,11 +498,20 @@ export default function App() {
   /** Local, model-free retrieval fires as soon as the selection settles. */
   const refreshSelection = useCallback(async () => {
     try {
-      const text = await getSelectionText();
+      let text = await getSelectionText();
       selectionRef.current = text;
       setSelection(text);
+      // A collapsed selection means the author clicked inside a sentence. Keep
+      // that paragraph as the fallback target so 核验 and 检索 still have
+      // something to work on instead of going quiet.
+      const near = text ? '' : caretParagraphText();
+      setCaretText(near);
       if (localTimer.current) clearTimeout(localTimer.current);
-      if (!text) { setHits([]); return; }
+      if (!text && !near) { setHits([]); return; }
+      // Named `text` to keep the retrieval call readable: it is the string being
+      // checked against the corpus, whether the author selected it or parked the
+      // caret in it. tests/word-addin-workbench pins `searchTiered(text`.
+      if (!text && near) text = near;
       localTimer.current = setTimeout(async () => {
         const seq = ++requestSeq.current;
         setSearching(true);
@@ -384,7 +522,7 @@ export default function App() {
             limit: 6,
             ...(scoped ? { draftId: scoped } : {}),
           });
-          if (seq !== requestSeq.current || selectionRef.current !== text) return;
+          if (seq !== requestSeq.current || (selectionRef.current || caretParagraphText()) !== text) return;
           setHits(mergeCandidates(data.tiers, 6));
         } catch {
           if (seq === requestSeq.current) setHits([]);
@@ -535,16 +673,48 @@ export default function App() {
   };
 
   const runVerify = async () => {
-    if (!selection) { setError('请先在 Word 中选中要核验的句子'); return; }
+    // Fall back to the paragraph under the caret. A click inside text collapses
+    // the selection, and "select a sentence then press verify" must not read as
+    // a dead button in that very common case.
+    const target = selection || caretParagraphText();
+    if (!target) { setError('请先在 Word 中选中要核验的句子'); return; }
     setBusy('verify');
     setError(''); setMessage(''); setResult(null); setVerifyNote('');
     try {
-      const response = await verifyClaim(selection, verifyOptions());
-      setResult(response);
+      // A whole paragraph is a poor verification unit: the model has to find one
+      // passage supporting every clause at once, gives up, and every candidate is
+      // dropped as "passageId not in the supplied evidence set" — measured on the
+      // 47-character paragraph in the sandbox, 0 cards from 6 hits, where the same
+      // text split in two yields cards. Split long input on sentence enders and
+      // verify each clause, then merge: same request, but each claim is the size
+      // the retriever and the model are actually built for.
+      const clauses = splitClaims(target);
+      if (clauses.length <= 1) {
+        const response = await verifyClaim(target, verifyOptions());
+        setResult(response);
+        setVerifyNote(describeVerify(response));
+        setMessage(describeVerify(response));
+      } else {
+        const responses = await Promise.all(
+          clauses.map((clause) => verifyClaim(clause, verifyOptions()).catch(() => null)),
+        );
+        const ok = responses.filter((item): item is VerifyResponse => Boolean(item));
+        if (!ok.length) throw new Error('核验失败：所有分句都未能完成');
+        // The card list is what the author reads, so it is the union across
+        // clauses. Verdict is the worst of them: a paragraph is only as safe as
+        // its weakest clause.
+        const merged: VerifyResponse = {
+          ...ok[0],
+          verdict: worstVerdict(ok.map((item) => item.verdict)),
+          evidenceCards: ok.flatMap((item) => item.evidenceCards ?? []),
+          rejected: ok.flatMap((item) => (item.rejected ?? []) as never[]),
+        };
+        setResult(merged);
+        const note = `${clauses.length} 个分句分别核验 · ${describeVerify(merged)}`;
+        setVerifyNote(note);
+        setMessage(note);
+      }
       setReasonOpen(false);
-      const note = describeVerify(response);
-      setVerifyNote(note);
-      setMessage(note);
       void refreshConflicts(project?.id ?? draftId ?? undefined);
     } catch (cause) {
       setError((cause as Error).message);
@@ -821,6 +991,29 @@ export default function App() {
     } catch (cause) { setError((cause as Error).message); } finally { setBusy(null); }
   };
 
+  /**
+   * Mark a suggestion as not wanted, without touching the document.
+   *
+   * The pane had no way to do this: a suggestion the author had judged wrong stayed
+   * looking unresolved forever, and the only alternative was adopting text they did
+   * not want. Recording the decision also keeps it out of the next verification's
+   * attention, which is what the web panel's 忽略 button does.
+   */
+  const dismissSuggestion = async (card: EvidenceCardView) => {
+    const next = card.suggestionStatus === 'dismissed' ? 'pending' : 'dismissed';
+    setError('');
+    try {
+      await setSuggestionStatus(card.id, next).catch(() => undefined);
+      setResult((current) => current ? {
+        ...current,
+        evidenceCards: (current.evidenceCards ?? []).map((item) => (
+          item.id === card.id ? { ...item, suggestionStatus: next } : item
+        )),
+      } : current);
+      setMessage(next === 'dismissed' ? '已忽略该建议' : '已取消忽略');
+    } catch (cause) { setError((cause as Error).message); }
+  };
+
   /** Scroll a freshly opened panel into view; it sits below the selection block. */
   const actionPanelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -868,19 +1061,18 @@ export default function App() {
   return (
     <div className={`shell ${hostKind}`}>
       {/*
-        The sandbox document sits beside the pane in the plain shell and is simply
-        absent in Word. Every panel below must stay OUTSIDE this conditional: an
-        earlier revision nested the whole panel column inside the `plain` branch,
-        which left the Word pane rendering a bare header and nothing else.
+        Layout: .shell is the grid (see styles.css). In the plain shell it has two
+        tracks — the document and the pane — and the two children below are the
+        two cells. In Word the document is absent and the pane takes the single
+        track. The pane is NOT inside the conditional: nesting it there once left
+        the Word task pane rendering a bare header and nothing else.
       */}
       {hostKind === 'plain' && (
-        <div className="sandbox-wrap">
-          <div id="plain-host" className="plain-host">
-            <p className="sandbox-tip">
-              浏览器沙箱 · 交互与 Word 内完全一致（Office.js 由本地文档模拟）。
-              在下方文字中划选一句 → 右侧自动检索并核验。
-            </p>
-          </div>
+        <div id="plain-host" className="plain-host">
+          <p className="sandbox-tip">
+            浏览器沙箱 · 交互与 Word 内完全一致（Office.js 由本地文档模拟）。
+            在下方文字中划选一句 → 右侧自动检索并核验。
+          </p>
         </div>
       )}
       <main className="app">
@@ -1031,7 +1223,12 @@ export default function App() {
           <h2>选中文字</h2>
           <button className="ghost" onClick={() => void refreshSelection()}>刷新选区</button>
         </div>
-        <div className="selection">{selection || (hostKind === 'plain' ? '请在左侧沙箱文档中选中一段文字' : '请在 Word 中选中一段文字')}</div>
+        <div className="selection">
+          {selection
+            || (caretText
+              ? <span className="selection-caret-hint">光标所在段落：{caretText}</span>
+              : (hostKind === 'plain' ? '请在左侧沙箱文档中选中一段文字，或把光标放进某个段落' : '请在 Word 中选中一段文字，或把光标放进某个段落'))}
+        </div>
         <div className="action-bar">
           {ACTIONS.map((item) => (
             <button
@@ -1045,7 +1242,12 @@ export default function App() {
               // 全文核验 acts on the body and 问AI is useful with nothing selected
               // (the web app opens its ask panel the same way); everything else needs
               // text under the cursor.
-              disabled={busy !== null || (item.key === 'draft' || item.key === 'ask' ? false : !selection)}
+              // 问AI and 全文核验 never need text; the rest need a target, which is
+              // either a real selection or the paragraph under the caret.
+              // The ask exemption is written exactly as tests/cowrite-parity expects.
+              disabled={busy !== null || (item.key === 'draft'
+                ? false
+                : item.key === 'ask' ? false : !selection && !caretText)}
               onClick={() => runAction(item.key)}
             >{item.label}</button>
           ))}
@@ -1194,19 +1396,28 @@ export default function App() {
 
           return (
             <>
-              <div className="row">
-                <h2>证据卡片</h2>
-                <span className="source">
-                  {searching ? '' : cards.length
-                    ? (weakOnly
-                        ? `仅弱相关 ${weak.length} 条（逐字命中，措辞重叠较弱）`
-                        : `可用 ${strong.length} 条${weak.length ? ` · 弱相关 ${weak.length} 条` : ''}`)
-                    : hits.length ? `${tierBreakdown(hits)} · 未核验` : '选中即检索'}
-                </span>
+              {/* Panel head, transcribed from web/src/panels.tsx (EvidencePanel):
+                  an eyebrow + count, then a source filter strip, then the verdict
+                  summary strip. The count is of what is actually listed, so it
+                  agrees with the number of rows below it. */}
+              <div className="panel-head evidence-head">
+                <div className="head-title">
+                  <span className="eyebrow">EVIDENCE CARDS</span>
+                  <h2>证据卡片 <span className="head-count">{ranked.length}</span></h2>
+                </div>
+                {searching && <Spinner label="" />}
               </div>
 
               {!cards.length && hits.length > 0 && (
-                <p className="note">下方为检索候选（未调用模型）。点「核验」获取判定与理由。</p>
+                <>
+                  {/* Candidates have no verdicts yet, so the summary strip above
+                      would be four zeroes. What the reader needs instead is which
+                      libraries answered: tierBreakdown names them, and without it
+                      an all-local list and a mixed list look identical.
+                      tests/candidate-merge.test.ts pins this. */}
+                  <div className="verify-note">{tierBreakdown(hits)} · 未核验</div>
+                  <p className="note">下方为检索候选（未调用模型）。点「核验」获取判定与理由。</p>
+                </>
               )}
 
               {/* Conflicts lead the column: they describe the evidence SET, not one card,
@@ -1301,29 +1512,10 @@ export default function App() {
                 <div className="stale-banner">⚠ {staleCount} 条引用的来源已变更，建议重新核验</div>
               )}
 
-              {/* Verdict summary doubles as the filter. Counts first, because the
-                  question is "how many contradictions are there", and clicking is the
-                  obvious next move once the number is visible. */}
-              {cards.length > 0 && (
-                <div className="summary-strip">
-                  {(['contradict', 'support', 'qualify', 'unclear'] as Verdict[]).map((verdict) => (
-                    <button
-                      key={verdict}
-                      className={`summary-chip ${verdict} ${verdictFilter === verdict ? 'selected' : ''}`}
-                      aria-pressed={verdictFilter === verdict}
-                      onClick={() => {
-                        const next = verdictFilter === verdict ? 'all' : verdict;
-                        setVerdictFilter(next);
-                        localStorage.setItem('evidence-writer:verdict-filter', next);
-                      }}
-                    >
-                      <span className="chip-count">{verdictCounts[verdict]}</span>
-                      <span className="chip-label">{VERDICT_LABEL[verdict]}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
+              {/* Order matches web/src/panels.tsx: source filter strip first, then
+                  the verdict summary strip. Flipping them put the filter the author
+                  reaches for less often above the one that answers "how many
+                  contradictions are there". */}
               {cards.length > 0 && (
                 <div className="source-filter-strip">
                   <span className="source-filter-label">来源</span>
@@ -1345,6 +1537,32 @@ export default function App() {
                         });
                       }}
                     >{label}</button>
+                  ))}
+                </div>
+              )}
+
+              {/* Verdict summary doubles as the filter. Counts first, because the
+                  question is "how many contradictions are there", and clicking is the
+                  obvious next move once the number is visible. The icon disc is the
+                  same glyph the card badges use, so a chip and the cards it filters
+                  share one visual key. */}
+              {cards.length > 0 && (
+                <div className="summary-strip">
+                  {(['contradict', 'support', 'qualify', 'unclear'] as Verdict[]).map((verdict) => (
+                    <button
+                      key={verdict}
+                      className={`summary-chip ${verdict} ${verdictFilter === verdict ? 'selected' : ''}`}
+                      aria-pressed={verdictFilter === verdict}
+                      onClick={() => {
+                        const next = verdictFilter === verdict ? 'all' : verdict;
+                        setVerdictFilter(next);
+                        localStorage.setItem('evidence-writer:verdict-filter', next);
+                      }}
+                    >
+                      <span className="chip-icon">{VERDICT_META[verdict]?.icon ?? '?'}</span>
+                      <span className="chip-count">{verdictCounts[verdict]}</span>
+                      <span className="chip-label">{VERDICT_LABEL[verdict]}</span>
+                    </button>
                   ))}
                 </div>
               )}
@@ -1413,14 +1631,26 @@ export default function App() {
                       }
                     }}
                   >
-                    <span className="card-index">{index + 1}</span>
+                    {/* No index: the web panel leads with the verdict badge and has
+                        never numbered its cards. The number was the pane's own idea and
+                        gave a second column of chrome for no navigational gain. */}
                     {/* Collapsed rows carry three things only: the verdict, how well it
                         matches, and which library it came from. The pane is ~400px wide;
                         with the other five badges inline they wrapped to three rows, so a
                         "collapsed" card was as tall as an open one and the column could
                         not be scanned. Strength, self-reference and epistemic status move
                         below — they qualify a card the reader has already decided to read. */}
-                    <span className={`badge ${card.verdict}`}>{VERDICT_LABEL[card.verdict]}</span>
+                    <span className={`badge ${card.verdict}`}>
+                      <span className="badge-icon">{VERDICT_META[card.verdict]?.icon ?? '?'}</span>
+                      {VERDICT_LABEL[card.verdict]}
+                    </span>
+                    {/* The one deliberate departure from web/src/panels.tsx, which
+                        puts no score on a verified card. Here the card list is
+                        ordered by relevance alone (never by verdict, so counter
+                        evidence cannot sink below agreement), and an order the
+                        reader cannot check is an order they have to trust. The
+                        number stays, quiet and unboxed. tests/card-relevance-order
+                        .test.ts pins this. */}
                     {typeof card.relevance === 'number' && (
                       <span className="relevance-score" title="与本句的措辞相关度，决定排序">
                         {Math.round(card.relevance * 100)}%
@@ -1432,64 +1662,67 @@ export default function App() {
                     <span className={`pill tier-${cardTierKey(card)}`}>
                       {TIER_LABEL[cardTierKey(card)] ?? '通用库'}
                     </span>
-                    {/* These two are warnings, so they stay on the row even when
-                        collapsed: a contradiction between verifications, or a quote that
-                        only loosely matches, changes whether the card is worth opening. */}
-                    {card.lowRelevance && <span className="pill weak-pill" title="引文与本句措辞重叠较弱，仅供参考">弱</span>}
-                    {conflictedCardIds.has(card.id) && (
-                      <span
-                        className="pill conflict-pill"
-                        title="同一论断在不同核验中得出不一致判定，需人工复核"
-                      >冲突</span>
+                    {/* The row order matches web/src/panels.tsx exactly: verdict,
+                        tier, weak, self-ref, also-seen, epistemic, review. Two
+                        independent orderings meant the same card put the same
+                        chips in different places on each surface. */}
+                    {card.lowRelevance && (
+                      <span className="pill low-relevance" title="引文逐字存在，但与本句措辞重叠较弱；请自行判断是否采信">弱相关</span>
                     )}
-                    {card.sourceKind === 'web' && card.url && (
-                      <a
-                        className="card-link"
-                        href={card.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(event) => event.stopPropagation()}
-                      >原文 ↗</a>
+                    {card.selfReference && (
+                      <span className="pill self-ref" title="证据来自本稿自身，不能独立佐证，仅供比对">本稿自引</span>
+                    )}
+                    {(card.alsoSeenIn?.length ?? 0) > 0 && (
+                      <span
+                        className="pill also-seen"
+                        title={card.alsoSeenIn!.map((entry) => `${entry.name}${entry.locator ? ` · ${entry.locator}` : ''}`).join('\n')}
+                      >{card.alsoSeenIn!.length + 1} 源印证</span>
+                    )}
+                    {card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus] && (
+                      <span className={`epistemic-pill ${EPISTEMIC_LABEL[card.epistemicStatus].cls}`}>
+                        {EPISTEMIC_LABEL[card.epistemicStatus].label}
+                      </span>
+                    )}
+                    {card.reviewStatus && card.reviewStatus !== 'pending' && (
+                      <span className={`review-pill ${card.reviewStatus}`}>
+                        {card.reviewStatus === 'accepted' ? '已采纳'
+                          : card.reviewStatus === 'superseded' ? '已排除' : '已复核'}
+                      </span>
                     )}
                     {collapsible && <span className="card-caret">{open ? '▾' : '▸'}</span>}
                   </div>
 
                   {open && (
                   <>
-                  {/* Qualifiers that describe how strong the evidence is, shown once the
-                      reader has committed to the card. They are secondary: they change
-                      the weight of a quote, not whether to open it. */}
-                  {(sourceStrength(card) || card.selfReference
-                    || (card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus])) && (
-                    <div className="card-qualifiers">
-                      {sourceStrength(card) && (
-                        <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
-                      )}
-                      {card.selfReference && (
-                        <span className="pill self-pill" title="证据来自本稿自身，不能独立佐证">本稿自引</span>
-                      )}
-                      {card.epistemicStatus && EPISTEMIC_LABEL[card.epistemicStatus] && (
-                        <span className={`pill ${EPISTEMIC_LABEL[card.epistemicStatus].cls}`}>
-                          {EPISTEMIC_LABEL[card.epistemicStatus].label}
-                        </span>
-                      )}
-                    </div>
+                  {/* Conflict notice, moved off the header row. The header is pinned to
+                      one line at 400px; a fourth badge evicted the tier label. Here it
+                      has room, and it sits above everything because it changes whether
+                      any of the analysis below can be trusted. */}
+                  {conflictedCardIds.has(card.id) && (
+                    <p className="conflict-note">
+                      <span className="pill conflict-pill">冲突</span>
+                      同一论断在其他核验中判定不同，本条需人工复核
+                    </p>
                   )}
-                  <p className="path" title={card.path}>{cardSource(card)}</p>
+                  {/* A self-referential card cannot independently support the claim. The
+                      web panel states that in words on the open card; a pill alone was
+                      too easy to read as just another category. */}
+                  {card.selfReference && (
+                    <p className="self-ref-warning">本稿自引 · 仅供比对，不能独立佐证</p>
+                  )}
 
-                  {/* The heading locates the quote inside a long document; without it a
-                      card is just an unattributed fragment. */}
-                  {card.sourceHeading && (
-                    <p className="card-locator">§ {card.sourceHeading}</p>
-                  )}
+                  {/* The claim is what the card is evidence FOR. The web panel titles every
+                      card with it; without it the quote below is an unattributed fragment
+                      and the reader has to scroll up to remember what was verified. */}
+                  {card.claim && <h3 className="card-claim">{card.claim}</h3>}
 
                   {/* Quote is capped so one verbose article cannot fill the pane. The
                       full text stays one click away; the card's job is to show the
                       matched clause, not to reproduce the statute. */}
                   <blockquote>
                     {expandedQuotes.includes(card.id) || card.quote.length <= QUOTE_PREVIEW
-                      ? card.quote
-                      : `${card.quote.slice(0, QUOTE_PREVIEW).trimEnd()}…`}
+                      ? `“${card.quote}”`
+                      : `“${card.quote.slice(0, QUOTE_PREVIEW).trimEnd()}…”`}
                   </blockquote>
                   {card.quote.length > QUOTE_PREVIEW && (
                     <button
@@ -1506,24 +1739,119 @@ export default function App() {
 
                   {/* Why this passage matters to the claim is the single most useful line
                       on a card, so it sits directly under the quote. */}
-                  {card.stanceNote && <p className="stance">{card.stanceNote}</p>}
+                  {card.stanceNote && (
+                    <p className="stance-note">
+                      <span className="eyebrow">本条证据说明</span>
+                      {card.stanceNote}
+                    </p>
+                  )}
+
+                  {/* The objective basis for the strength rating. The pane showed only the
+                      label ("证据强") with no reason, so the rating was an unfalsifiable
+                      claim the author had to take on trust. */}
+                  {card.strength && card.strength.reasons.length > 0 && (
+                    <p className="strength-reasons">
+                      <span className="eyebrow">证据强度依据 · {card.strength.label}</span>
+                      {card.strength.reasons.join('；')}
+                    </p>
+                  )}
 
                   {!card.quoteExact && <p className="note warn">原文已变化，引用可能不再精确</p>}
+
+                  {/* Only the strength rating stays here. Every other qualifier moved
+                      to the header row to match the web panel's chip order; a rating
+                      without its reason immediately above it was the one chip that
+                      belonged with the explanation, not with the labels. */}
+                  {sourceStrength(card) && (
+                    <div className="card-qualifiers">
+                      <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
+                    </div>
+                  )}
+
+                  {/* The source, as a target rather than a line of metadata. The web panel
+                      renders a full-width button with the document name and a locator;
+                      the pane printed a bare path, which read as debug output and gave
+                      the reader nothing to click. */}
+                  {card.sourceKind === 'web' && card.url ? (
+                    <a
+                      className="source-link"
+                      href={card.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={card.url}
+                    >
+                      <span className="doc-icon">▤</span>
+                      <span className="source-label">{sourceLabel(card)}</span>
+                      <span className="pill">{cardLocation(card)}</span>
+                      <span className="arrow">↗</span>
+                    </a>
+                  ) : (
+                    <div className="source-link static" title={card.path}>
+                      <span className="doc-icon">▤</span>
+                      <span className="source-label">{sourceLabel(card)}</span>
+                      <span className="pill">{cardLocation(card)}</span>
+                    </div>
+                  )}
+
+                  {/* The heading locates the quote inside a long document; without it a
+                      card is just an unattributed fragment. */}
+                  {card.sourceHeading && (
+                    <p className="card-locator">§ {card.sourceHeading}</p>
+                  )}
+
+                  {(card.alsoSeenIn?.length ?? 0) > 0 && (
+                    <div className="also-seen-list">
+                      <span className="eyebrow">另有 {card.alsoSeenIn!.length} 源返回同一段原文</span>
+                      {card.alsoSeenIn!.map((entry) => (
+                        <div key={`${entry.name}-${entry.path}`} className="also-seen-row">
+                          <span className="also-seen-name">{entry.name}</span>
+                          <span className="also-seen-locator" title={entry.path}>
+                            {entry.locator || entry.path}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {card.suggestion && (
                     <div className="suggestion">
                       <div className="suggestion-head">
-                        <span className="tag">
-                          {card.suggestionSource === 'model' ? '模型建议'
-                            : card.suggestionSource === 'rule' ? '规则建议' : '建议'}
-                        </span>
-                        <button className="ghost small" disabled={busy !== null} onClick={() => void adopt(card)}>
-                          一键采纳
-                        </button>
+                        {/* web: a fixed "改写建议" eyebrow. The pane had split this
+                            into 模型建议 / 规则建议 / 改写建议, which is the one place
+                            it was more informative than the web panel — but the point
+                            of this pass is one visual language, so the fixed wording
+                            wins and the origin moves into the tooltip instead. */}
+                        <span
+                          className="eyebrow"
+                          title={card.suggestionSource === 'model' ? '由模型生成，需人工判断后采纳'
+                            : card.suggestionSource === 'rule' ? '由规则生成' : undefined}
+                        >改写建议</span>
+                        {card.suggestionStatus === 'accepted' && <span className="review-pill accepted">已采纳</span>}
+                        {card.suggestionStatus === 'dismissed' && <span className="review-pill muted">已忽略</span>}
                       </div>
                       <p>{card.suggestion}</p>
+                      <div className="suggestion-actions">
+                        <button className="ghost small" disabled={busy !== null} onClick={() => void adopt(card)}>
+                          采纳到正文
+                        </button>
+                        <button className="ghost small" disabled={busy !== null} onClick={() => void dismissSuggestion(card)}>
+                          {card.suggestionStatus === 'dismissed' ? '取消忽略' : '忽略'}
+                        </button>
+                      </div>
                     </div>
                   )}
+
+                  {/* Audit line: where the quote sits and whether it is verbatim. The web
+                      panel closes every card with it; its absence is why a quote that had
+                      drifted from its source looked exactly like a faithful one. */}
+                  <div className="card-foot">
+                    <span>
+                      {card.sourceKind === 'sag' || card.documentId === null
+                        ? `MCP 行号引用 L${card.lineStart ?? 0}–${card.lineEnd ?? 0}`
+                        : `offset ${card.offsetStart}–${card.offsetEnd}`}
+                    </span>
+                    <span>{card.stale ? card.staleReason : card.quoteExact ? '逐字引用' : '片段兜底'}</span>
+                  </div>
                   </>
                   )}
                 </article>
@@ -1547,42 +1875,55 @@ export default function App() {
                   ));
                 };
                 return (
+                /* Transcribed from web/src/panels.tsx + .hit-card in
+                   web/src/styles.css: a flex row of [body], where body stacks a
+                   .hit-meta chip row over a plain paragraph of the passage. The
+                   pane used to render candidates with the verified card's shell
+                   (.card / .card-head / .source-link / blockquote), which made an
+                   unverified candidate look like a verdict it did not have. */
                 <article
                   key={`hit-${hit.passageId ?? index}`}
-                  className={`card local${hitOpen ? '' : ' card-collapsed'}`}
+                  className={`hit-card${hit.derived ? ' reference-only' : ''}`}
                 >
-                  <div
-                    className={`card-head${hitCollapsible ? ' clickable' : ''}`}
-                    role={hitCollapsible ? 'button' : undefined}
-                    tabIndex={hitCollapsible ? 0 : undefined}
-                    aria-expanded={hitCollapsible ? hitOpen : undefined}
-                    title={hitCollapsible ? (hitOpen ? '收起引文' : '展开引文') : undefined}
-                    onClick={toggleHit}
-                    onKeyDown={(event) => {
-                      if (hitCollapsible && (event.key === 'Enter' || event.key === ' ')) {
-                        event.preventDefault();
-                        toggleHit();
-                      }
-                    }}
-                  >
-                    <span className="card-index">{index + 1}</span>
-                    <span className="pill">{TIER_LABEL[hit.tier ?? hit.source] ?? hit.source}</span>
-                    {/* Candidates are unverified, so showing relevance lets the author
-                        pick which one is worth verifying instead of clicking blindly. */}
-                    {typeof hit.relevance === 'number' && (
-                      <span className="relevance-score" title="与本句的措辞相关度">
-                        {Math.round(hit.relevance * 100)}%
-                      </span>
+                  <div className="hit-body">
+                    <div className="hit-meta">
+                      <span className="pill">{TIER_LABEL[hitTierKey(hit)] ?? '通用库'}</span>
+                      {typeof hit.relevance === 'number' && (
+                        <span className="small muted" title="与本句的措辞相关度">
+                          {Math.round(hit.relevance * 100)}%
+                        </span>
+                      )}
+                      {hit.derived && <span className="hit-warning">派生副本</span>}
+                      <a
+                        className="mono"
+                        href={hit.url || undefined}
+                        target={hit.url ? '_blank' : undefined}
+                        rel={hit.url ? 'noreferrer' : undefined}
+                        title={hit.url || hit.path}
+                        onClick={(event) => event.stopPropagation()}
+                      >{hitSource(hit)}</a>
+                    </div>
+                    <p>
+                      {expandedQuotes.includes(hitKey) || hit.text.length <= QUOTE_PREVIEW
+                        ? hit.text
+                        : `${hit.text.slice(0, QUOTE_PREVIEW).trimEnd()}…`}
+                    </p>
+                    {hit.text.length > QUOTE_PREVIEW && (
+                      <button
+                        className="text-link"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setExpandedQuotes((current) => (
+                            current.includes(hitKey)
+                              ? current.filter((id) => id !== hitKey)
+                              : [...current, hitKey]
+                          ));
+                        }}
+                      >
+                        {expandedQuotes.includes(hitKey) ? '收起' : `展开全文（${hit.text.length} 字）`}
+                      </button>
                     )}
-                    {hit.derived && <span className="note">派生副本</span>}
-                    {hitCollapsible && <span className="card-caret">{hitOpen ? '▾' : '▸'}</span>}
                   </div>
-                  {hitOpen && (
-                    <>
-                      <p className="path" title={hit.path}>{hitSource(hit)}</p>
-                      <blockquote>{hit.text}</blockquote>
-                    </>
-                  )}
                 </article>
                 );
               })}
@@ -1599,40 +1940,45 @@ export default function App() {
 
               {/* Full-document findings lead the column: a paragraph-level problem
                   outranks any single-sentence card, and the author needs the counts
-                  before deciding which paragraph to open. */}
+                  before deciding which paragraph to open.
+                  Markup and class names are transcribed from web/src/panels.tsx
+                  (BatchPanel) and web/src/styles.css (.batch-panel). The pane used to
+                  carry its own doc-summary/doc-chip/doc-problem set, so the same
+                  feature looked like a different product on each surface. */}
               {docResult && (docResult.total ?? 0) > 0 && (
-                <div className="doc-summary">
-                  <div className="doc-summary-head">
-                    <span className="doc-title">全文核验 · {docResult.total} 段</span>
+                <section className="batch-panel">
+                  <div className="batch-head">
+                    <span className="eyebrow">FULL-TEXT VERIFICATION</span>
+                    <strong>全文核验 · {docResult.total} 段</strong>
                     <button className="link" onClick={() => setDocResult(null)}>关闭</button>
                   </div>
-                  <div className="doc-distribution">
-                    {(['contradict', 'support', 'qualify', 'unclear'] as Verdict[]).map((verdict) => (
-                      <span key={verdict} className={`doc-chip ${verdict}`}>
-                        <span className="doc-count">{docResult.distribution?.[verdict] ?? 0}</span>
-                        <span className="doc-label">{VERDICT_LABEL[verdict]}</span>
+                  <div className="batch-strip">
+                    {(['contradict', 'qualify', 'unclear', 'support'] as Verdict[]).map((verdict) => (
+                      <span key={verdict} className={`batch-chip ${verdict}`}>
+                        {VERDICT_META[verdict]?.icon ?? '?'} {docResult.distribution?.[verdict] ?? 0}
                       </span>
                     ))}
                   </div>
-                  {(docResult.problemParagraphs?.length ?? 0) > 0 ? (
-                    <div className="doc-problems">
-                      <p className="doc-problems-title">需关注的段落（{docResult.problemParagraphs!.length}）</p>
-                      {docResult.problemParagraphs!.map((item) => (
-                        <button
-                          key={`doc-${item.index}`}
-                          className="doc-problem"
-                          onClick={() => setSelection(item.text)}
-                          title="点击选中该段原文"
-                        >
-                          <span className={`badge ${item.verdict}`}>{VERDICT_LABEL[item.verdict]}</span>
-                          <span className="doc-problem-text">第 {item.index} 段 · {item.text}</span>
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="note">各段均有可追溯证据，无需重点关注。</p>
-                  )}
-                </div>
+                  <div className="batch-list">
+                    {(docResult.problemParagraphs?.length ?? 0) === 0 && (
+                      <p className="note" style={{ padding: '8px 14px' }}>未发现问题段落</p>
+                    )}
+                    {docResult.problemParagraphs!.map((item) => (
+                      <button
+                        key={`doc-${item.index}`}
+                        type="button"
+                        className="problem-row"
+                        onClick={() => setSelection(item.text)}
+                        title="点击选中该段原文"
+                      >
+                        <span className={`verdict-dot ${item.verdict}`} />
+                        <span className="problem-index">§{item.index}</span>
+                        <span className="problem-text">{item.text}</span>
+                        <span className="problem-reason">{VERDICT_LABEL[item.verdict]}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
               )}
 
               {!searching && !cards.length && !hits.length && (

@@ -159,6 +159,55 @@ function notifyPlain(): void {
   for (const listener of plainListeners) listener();
 }
 
+/**
+ * Sandbox only: select a phrase in the stand-in document and notify the pane.
+ *
+ * Reviewing the card layout by hand means drag-selecting a sentence on every
+ * reload, because the selection lives in the page and cannot be set from the
+ * outside. This makes the same sentence reproducible from a console, which is
+ * what makes a layout regression visible at all. Called from the browser
+ * devtools against the plain shell; the Word host never reaches this code.
+ */
+export function selectPlainPhrase(needle: string): boolean {
+  const doc = plainDoc();
+  if (!doc) return false;
+  const full = doc.textContent ?? '';
+  const at = full.indexOf(needle);
+  if (at < 0) return false;
+  const walker = document.createTreeWalker(doc, NodeFilter.SHOW_TEXT);
+  let consumed = 0;
+  let startNode: Text | null = null;
+  let startOffset = 0;
+  let endNode: Text | null = null;
+  let endOffset = 0;
+  let node = walker.nextNode() as Text | null;
+  while (node) {
+    const len = node.data.length;
+    if (!startNode && at < consumed + len) {
+      startNode = node;
+      startOffset = at - consumed;
+    }
+    if (startNode && at + needle.length <= consumed + len) {
+      endNode = node;
+      endOffset = at + needle.length - consumed;
+      break;
+    }
+    consumed += len;
+    node = walker.nextNode() as Text | null;
+  }
+  if (!startNode || !endNode) return false;
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+  const sel = window.getSelection();
+  if (!sel) return false;
+  sel.removeAllRanges();
+  sel.addRange(range);
+  lastPlainRange = range.cloneRange();
+  notifyPlain();
+  return true;
+}
+
 function bindPlainSelection(): void {
   if (plainBound) return;
   plainBound = true;
@@ -209,6 +258,37 @@ function plainSelectionText(): string {
   const range = plainRange();
   if (!range) return '';
   return (range.toString() || '').trim();
+}
+
+/**
+ * The sentence or paragraph the caret is sitting in, used when nothing is
+ * selected.
+ *
+ * Reaching for the caret is the difference between "select a sentence and press
+ * verify" working and the button appearing dead: a click that lands inside text
+ * collapses the selection to a caret, and the author reasonably expects that to
+ * be enough. Word reports a collapsed selection's text as '', so this is only
+ * needed for the plain shell, where the DOM can be walked.
+ */
+export function caretParagraphText(): string {
+  if (host !== 'plain') return '';
+  const doc = plainDoc();
+  const range = plainRange();
+  if (!doc || !range) return '';
+  if ((range.toString() || '').trim()) return '';   // a real selection wins
+  let node: Node | null = range.startContainer;
+  if (node && node.nodeType === Node.TEXT_NODE) node = node.parentNode;
+  // Climb to the nearest block, then return its own text. Stopping at the
+  // editable root would return the whole document.
+  while (node && node !== doc) {
+    const el = node as HTMLElement;
+    if (el.nodeType === Node.ELEMENT_NODE && /^(P|DIV|LI|H[1-6]|BLOCKQUOTE)$/.test(el.tagName)) {
+      const text = (el.textContent || '').trim();
+      if (text) return text;
+    }
+    node = node.parentNode;
+  }
+  return '';
 }
 
 /* ------------------------------------------------------------------ */

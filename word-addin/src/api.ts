@@ -177,7 +177,7 @@ export function testWebSearch(query: string): Promise<{ hits: Array<{ title: str
   });
 }
 
-export function setSuggestionStatus(cardId: number, status: 'accepted' | 'dismissed'): Promise<unknown> {
+export function setSuggestionStatus(cardId: number, status: 'accepted' | 'dismissed' | 'pending'): Promise<unknown> {
   return request(`/api/cards/${cardId}/suggestion`, {
     method: 'POST',
     body: JSON.stringify({ status }),

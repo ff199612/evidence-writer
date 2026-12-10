@@ -25,7 +25,7 @@ body { margin: 0; }
 }
 
 /* The sandbox shows the pane beside a document, so it keeps a fixed column. */
-.shell.plain .app, .sandbox-wrap .app { max-width: none; }
+.shell.plain .app { max-width: none; }
 
 /* Connection state lives inline in the settings row, so the dot must sit on the
    text baseline rather than introducing its own line box. */
@@ -144,29 +144,11 @@ button.ghost:hover:not(:disabled), button.link:hover { background: #fbeeee; }
 .note.warn { color: #a32d2d; }
 .reason { line-height: 1.6; margin: 6px 0; }
 
-.badge {
-  display: inline-block;
-  padding: 2px 7px;
-  border-radius: 10px;
-  font-size: 11px;
-  white-space: nowrap;
-}
-.badge.support { background: #e1f5ee; color: #0f6e56; }
-.badge.contradict { background: #fcebeb; color: #a32d2d; }
-.badge.qualify { background: #faeeda; color: #854f0b; }
-.badge.unclear { background: #f1efe8; color: #5f5e5a; }
+/* Verdict badge and card shell are defined once at the bottom of this file,
+   transcribed from the web panel. Duplicates here overrode their border colour
+   and radius, which is why the card kept reverting to the older look. */
 
 .actions { display: flex; gap: 8px; margin-top: 10px; }
-
-.card {
-  border: 1px solid #e5e5e5;
-  border-left: 3px solid var(--accent);
-  border-radius: 8px;
-  padding: 10px 11px;
-  margin-bottom: 10px;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
-}
 
 /* Source lines name a file and sometimes a heading; they read as metadata, so
    they stay quiet and never wrap into the quote below them. */
@@ -179,25 +161,13 @@ button.ghost:hover:not(:disabled), button.link:hover { background: #fbeeee; }
   line-height: 1.45;
 }
 
-blockquote {
-  margin: 6px 0 4px;
-  padding: 8px 10px;
-  border-left: 3px solid #efd9d9;
-  background: #fbf8f8;
-  border-radius: 0 4px 4px 0;
-  line-height: 1.7;
-  word-break: break-word;
-  /* Regulation text is dense; a slightly larger body keeps long quotes legible. */
-  font-size: 12.5px;
-  color: #2f2f2f;
-}
+/* The matched passage, and the suggestion box, are defined once at the bottom
+   of this file from the web panel's own rules. */
 
 /* Cards in a list are individually collapsible targets; keep their header row
    from collapsing when the quote is long. */
 .card .row { align-items: center; gap: 6px; }
 
-.suggestion { margin-top: 8px; }
-.suggestion p { margin: 4px 0 7px; line-height: 1.55; }
 .tag {
   display: inline-block;
   font-size: 11px;
@@ -227,11 +197,10 @@ blockquote {
   font-size: 12px;
 }
 
-.card.local { border-left-color: #888; }
-.pill {
-  display: inline-block; padding: 2px 7px; border-radius: 10px;
-  font-size: 11px; background: #f1efe8; color: #5f5e5a;
-}
+/* Chip and card colours are defined once, at the bottom of this file, transcribed
+   from the web panel. Earlier duplicates here silently overrode the border
+   colours and the pill radius, which is why successive attempts at matching the
+   web card kept drifting back to the old look. */
 
 .action-bar { display: flex; flex-wrap: wrap; gap: 5px; }
 .action-chip {
@@ -280,12 +249,28 @@ blockquote {
 .selection-panel { padding-bottom: 8px; }
 
 /* ---- Shell layout: plain sandbox puts a document beside the pane ---- */
+/* The plain shell is a two-track grid: the document, then the pane. It used to
+   be flex, with a .sandbox-wrap holding only the document and the pane as a
+   third sibling — the wrap's second track sat empty while three flex items
+   fought over the width, collapsing the document to ~190px and wrapping every
+   word. A grid with explicit tracks cannot drift like that. */
 .shell { display: flex; min-height: 100vh; align-items: flex-start; }
 .shell.word .app, .shell.none .app { flex: 1 1 auto; }
-.shell.plain { background: #f5f5f5; gap: 16px; padding: 16px; }
+.shell.plain {
+  display: grid;
+  /* The pane column is capped at the pane's own max-width (--pane-max). It was
+     written minmax(480px, 560px), which sets a *minimum* of 480 but no ceiling —
+     any child wider than 560 pushed the track past the viewport edge and the
+     right side of every row was clipped. A fixed 560 track plus minmax(0,1fr)
+     for the document keeps both columns inside the window. */
+  grid-template-columns: minmax(0, 1fr) 560px;
+  gap: 16px;
+  padding: 16px;
+  background: #f5f5f5;
+  align-items: start;
+}
 
 .plain-host {
-  flex: 1 1 auto;
   min-width: 0;
   max-width: 760px;
   padding: 28px 36px;
@@ -309,46 +294,31 @@ blockquote {
 
 .plain-doc-editor:focus { outline: 1px dashed #d8b4b4; outline-offset: 6px; }
 
+/* The pane is the second grid cell of .shell.plain. It scrolls with the page
+   rather than inside a 100vh box: a nested scroll container hid every card below
+   the fold and could not be driven by the page scroll at all. */
 .shell.plain .app {
-  /* The sandbox places this pane with grid columns, not flex sizing, so no
-     width is imposed here: the 480px track decides. */
   min-width: 0;
-  background: #fff;
-  border: 1px solid #e0e0e0;
-  border-radius: 4px;
-  position: sticky;
-  top: 16px;
-  max-height: calc(100vh - 32px);
-  overflow-y: auto;
-}
-
-/* Sandbox needs room: the pane floats to the right of a real document. */
-.shell.plain { align-items: flex-start; }
-.sandbox-wrap {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 480px;
-  gap: 16px;
-  align-items: start;
-}
-.sandbox-wrap .plain-host { max-width: none; min-width: 0; }
-.sandbox-wrap .app {
-  background: #fff;
-  border: 1px solid #e0e0e0;
-  border-radius: 4px;
-  position: sticky;
-  top: 16px;
-  max-height: calc(100vh - 32px);
-  overflow-y: auto;
-  /* Grid child: take the 480px track and nothing more. */
   width: auto;
   max-width: none;
+  background: #fff;
+  border: 1px solid #e0e0e0;
+  border-radius: 4px;
+  position: static;
+  max-height: none;
+  overflow-y: visible;
 }
 
 @media (max-width: 1280px) {
-  .sandbox-wrap { grid-template-columns: minmax(0, 1fr); }
-  .sandbox-wrap .app { position: static; max-height: none; max-width: none; }
+  /* Single column: the document stacks above the pane. Give the pane the full
+     width here — it is the thing being read, and pinning it to --pane-max (560)
+     left a wide empty gutter while squeezing every card header into wrapping. */
+  .shell.plain { grid-template-columns: minmax(0, 1fr); }
+  .shell.plain .plain-host { max-width: none; }
+  .shell.plain .app {
+    max-width: none;
+    width: 100%;
+  }
 }
 
 /* Long regulation clauses contain no break opportunities, so an unbreakable run
@@ -399,6 +369,10 @@ blockquote {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+/* The index stays neutral on every card. Tinting it by verdict made the number
+   compete with the verdict badge sitting next to it, and the target layout keeps
+   it as a quiet positional marker: in a column of similar cards the number is
+   what the reader references ("第 2 条"), not a second status signal. */
 
 .card-link {
   margin-left: auto;
@@ -466,13 +440,11 @@ button.small.ghost { border: 1px solid #e0c4c4; border-radius: 5px; }
   background: #fcfcfb;
   opacity: .92;
 }
-.pill.weak-pill { background: #f0eeea; color: #7a736a; }
-.pill.self-pill { background: #f1efe8; color: #6b6459; }
-
-.pill.tier-project { background: #e8f1fa; color: #2a5b85; }
-.pill.tier-general { background: #f1efe8; color: #5f5e5a; }
-.pill.tier-mcp { background: #efe9f8; color: #5b3f85; }
-.pill.tier-web { background: #e1f5ee; color: #0f6e56; }
+.pill.weak-pill { background: #f0eeea; color: #7a736a; border-color: #e6e2da; }
+.pill.self-pill { background: #f1efe8; color: #6b6459; border-color: #e6e2da; }
+/* tier-* colours are defined once, next to the .pill base rule above. Repeating
+   them here without border-color silently stripped the capsule edge on every
+   card whose source was a library — which was all of them. */
 
 /* Section locator inside the source document. */
 .card-locator {
@@ -1002,15 +974,17 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 /* ---- Verification trace strip ------------------------------------------- */
 /* Mirrors the web panel: a quiet line stating what retrieval actually did. It is
    deliberately low-contrast — a loud banner here would compete with the evidence. */
+/* web: a paper-2 strip with a bottom rule, no left bar. The left bar made this
+   look like an annotation on the cards below, but it describes the search that
+   produced them, not any one card. */
 .verify-note {
-  margin: 0 0 7px;
-  padding: 5px 8px;
-  border-left: 2px solid #d9d3cb;
-  background: #fbfaf9;
-  border-radius: 0 4px 4px 0;
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: #6f6a63;
+  margin: 0;
+  padding: 5px 2px;
+  border-bottom: 1px solid #e5ded2;
+  background: #fffdf9;
+  font-size: 10px;
+  line-height: 1.5;
+  color: #88869a;
   overflow-wrap: anywhere;
 }
 
@@ -1059,8 +1033,7 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   padding-bottom: 7px;
 }
 
-/* ---- Collapsed verdict reasoning ---------------------------------------- */
-/* The verdict badge states the conclusion; the argument behind it is one click away.
+/* ---- Collapsed verdict reasoning ---------------------------------------- *//* The verdict badge states the conclusion; the argument behind it is one click away.
    The preview line is the first clause of the reasoning, so the author can tell
    whether this is the result worth reading without opening it. */
 .reason-toggle {
@@ -1098,58 +1071,748 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   margin: 0 0 6px;
 }
 
-/* ---- Verdict-coloured card edges ---------------------------------------- */
-/* Mirrors the web panel: the left stripe is the verdict, so a contradiction stands
-   out while scrolling past agreements. The base .card rule painted every card the
-   same accent colour, which made the column look uniform at a glance. */
-.card.v-contradict { border-left-color: #c94f4f; }
-.card.v-support    { border-left-color: #2f8a6a; }
-.card.v-qualify    { border-left-color: #c08a2e; }
-.card.v-unclear    { border-left-color: #a8a29b; }
+/* ======================================================================== */
+/* Card presentation — mirrors web/src/styles.css                          */
+/* ======================================================================== */
+/* Everything below is transcribed from the web panel's evidence card rather
+   than designed here. The add-in and the web app show the same cards, so any
+   value that differs is a bug: the author learns one visual language and then
+   sees a second one in Word. Where the panel is narrower than the browser the
+   adjustment is noted on the rule itself, and never changes the layout order,
+   the colour roles, or the shape language (small-radius pills, bordered verdict
+   badge, ruled annotation blocks). */
 
 /* ---- Card column -------------------------------------------------------- */
-/* The pane is ~400px wide, so cards need to read as a tight list rather than as
-   article previews. Padding is smaller than the web panel's on purpose. */
 .cards-panel {
-  padding: 10px 0 4px;
+  padding: 8px 0 4px;
 }
 
+/* ---- Chip primitives ---------------------------------------------------- */
+/* web: .pill — 10px/700, 4px radius, no border. Deliberately NOT a capsule:
+   the rounded-rectangle shape is what distinguishes a category chip from the
+   pill-shaped verdict badge sitting next to it. */
+.pill {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  background: #eae3f5;
+  color: #7b68a8;
+  border: 0;
+  white-space: nowrap;
+}
+.pill.tier-project { background: #e8f2ec; color: #2f7d5f; }
+.pill.tier-general { background: #eae3f5; color: #7b68a8; }
+.pill.tier-mcp     { background: #fbf1dd; color: #c18622; }
+.pill.tier-sag     { background: #eae3f5; color: #7b68a8; }
+.pill.tier-web     { background: #e7f0f7; color: #2a6386; }
+.pill.weak-pill,
+.pill.low-relevance {
+  color: #88869a;
+  background: #fbf9f4;
+  border: 1px dashed #e5ded2;
+}
+.pill.self-pill,
+.pill.self-ref {
+  color: #7b68a8;
+  background: #eae3f5;
+}
+.pill.also-seen {
+  background: #fbf1dd;
+  color: #c18622;
+}
+
+/* web: .verdict-badge — pill-shaped, 10px/700, 1px border in the verdict hue,
+   with a solid circular icon disc. This is the one bordered chip on a card;
+   the border is what makes it read as a status rather than a tag. */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  padding: 4px 9px;
+  border-radius: 20px;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.badge .badge-icon {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.badge.support    { color: #2f7d5f; background: #e8f2ec; border-color: #c4ddcf; }
+.badge.support    .badge-icon { background: #2f7d5f; }
+.badge.contradict { color: #b3243f; background: #fbeaec; border-color: #efc7ce; }
+.badge.contradict .badge-icon { background: #b3243f; }
+.badge.qualify    { color: #c18622; background: #fbf1dd; border-color: #eddab0; }
+.badge.qualify    .badge-icon { background: #c18622; }
+.badge.unclear    { color: #88869a; background: #f5f2ec; border-color: #e5ded2; }
+.badge.unclear    .badge-icon { background: #88869a; }
+/* Unverified candidate: the absence of a verdict, so the quietest badge. */
+.badge.pending    { color: #88869a; background: #f5f2ec; border-color: #e5ded2; }
+.badge.pending    .badge-icon { background: #b5aea6; }
+
+.epistemic-pill {
+  padding: 2px 6px;
+  border-radius: 10px;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: #fbf1dd;
+  color: #c18622;
+}
+.epistemic-pill.ep-fact      { background: #e8f2ec; color: #2f7d5f; }
+.epistemic-pill.ep-hypo      { background: #fbf1dd; color: #c18622; }
+.epistemic-pill.ep-contested { background: #fbeaec; color: #b3243f; }
+.epistemic-pill.ep-rejected  { background: #eeeef0; color: #88869a; }
+
+.review-pill {
+  font-size: 9px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #eee;
+  color: #88869a;
+  white-space: nowrap;
+}
+.review-pill.accepted   { background: #e5f4ea; color: #256c3f; }
+.review-pill.superseded { background: #f6e8eb; color: #9d2d43; }
+.review-pill.muted      { background: #f1f1ef; color: #88869a; }
+
+/* ---- Eyebrow label ------------------------------------------------------ */
+.eyebrow {
+  display: block;
+  font-size: 10px;
+  letter-spacing: 1.6px;
+  font-weight: 700;
+  color: #88869a;
+  text-transform: uppercase;
+}
+
+/* ---- Card shell --------------------------------------------------------- */
+/* web: .evidence-card — paper-3 fill, 9px radius, 1px line, and a 3px verdict
+   stripe on the left edge. The stripe is part of the web design, so it stays:
+   scanning a column, it is how a contradiction is spotted without reading any
+   badge text. */
+.card {
+  border: 1px solid #e5ded2;
+  border-left: 3px solid transparent;
+  border-radius: 9px;
+  background: #fbf9f4;
+  padding: 12px 13px;
+  margin-bottom: 10px;
+  box-shadow: 0 2px 10px rgba(42, 36, 60, .03);
+}
+.card.v-contradict { border-left-color: #b3243f; }
+.card.v-support    { border-left-color: #2f7d5f; }
+.card.v-qualify    { border-left-color: #c18622; }
+.card.v-unclear    { border-left-color: #88869a; }
+/* Collapsed rows shrink their padding so ten cards fit an eyeball's reach. */
+.card.card-collapsed { padding: 8px 11px; margin-bottom: 6px; }
+.card.weak { opacity: .82; }
+.card.weak .badge { opacity: .85; }
+
+/* ---- Card header -------------------------------------------------------- */
+/* web: .card-top — a wrapping flex row. The web panel is ~700px wide; the pane
+   is not, so the row is pinned to one line here and the tier chip ellipses.
+   Shape, order and sizes stay identical. */
+.card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  margin-bottom: 8px;
+  min-height: 18px;
+  overflow: hidden;
+}
+.card.card-collapsed .card-head { margin-bottom: 0; }
+.card-head.clickable { cursor: pointer; }
+.card-head.clickable:hover { opacity: .85; }
+.card-head > * { flex: 0 0 auto; }
+/* Nothing on the row may break internally: Chinese breaks between any two
+   characters, so a squeezed chip stacked "外部 MCP" vertically. */
+.card-head .badge,
+.card-head .pill,
+.card-head .relevance-score,
+.card-head .review-pill,
+.card-head .epistemic-pill,
+.card-head .card-index { white-space: nowrap; }
+/* The tier chip is the only elastic slot. */
+.card-head > .pill[class*="tier-"] {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-head .card-caret { margin-left: auto; }
+
+/* Positional marker, not content: the author says "第 2 条". web shows the
+   number only in the collapsed list; the pane keeps it in both states because
+   it is the only handle on a card once the caret moves to the far edge. */
+.card-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: #f0ece4;
+  color: #88869a;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-caret {
+  margin-left: auto;
+  padding-left: 4px;
+  color: #88869a;
+  font-size: 11px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+/* Relevance is the sort key, not a status: a quiet figure, not a chip. */
+.relevance-score {
+  font-size: 10px;
+  color: #88869a;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Expanded body ------------------------------------------------------ */
+/* The claim is the card's title — web: .evidence-card h3 — and the largest
+   text on the card. Assertion and evidence must never look alike. */
+.card-claim {
+  margin: 0 0 8px;
+  font-family: Georgia, "Songti SC", "Noto Serif SC", serif;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.55;
+  color: #232244;
+  overflow-wrap: anywhere;
+}
+
+/* web: .evidence-card blockquote — paper fill, no rule, no border. */
+.card blockquote {
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 6px;
+  background: #f5f2ec;
+  color: #4d4b67;
+  font-family: Georgia, "Songti SC", "Noto Serif SC", serif;
+  font-size: 13px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+.quote-toggle {
+  margin: -6px 0 10px;
+  font-size: 10px;
+}
+
+/* web: .stance-note — a left rule, not a filled block. The rule reads as an
+   annotation hanging off the quote above it. */
+.stance-note {
+  margin: 0 0 10px;
+  padding: 7px 11px;
+  border-left: 2px solid #e5ded2;
+  background: transparent;
+  border-radius: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: #4d4b67;
+}
+.stance-note .eyebrow { margin-bottom: 2px; font-size: 9px; letter-spacing: .06em; }
+
+/* web: .strength-reasons — filled block, because this is a footnote to the
+   verdict rather than an annotation of the quote. */
+.strength-reasons {
+  margin: 0 0 9px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #f5f2ec;
+  color: #4d4b67;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.strength-reasons .eyebrow { margin-bottom: 2px; font-size: 9px; letter-spacing: .06em; }
+
+/* Qualifier chips ride directly under the strength basis and above the source. */
 .card-qualifiers {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
-  margin: 0 0 5px;
+  margin: 0 0 8px;
+}
+.strength {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-weight: 700;
+}
+.strength-strong   { background: #e8f2ec; color: #2f7d5f; }
+.strength-moderate { background: #fbf1dd; color: #c18622; }
+.strength-weak     { background: #f5f2ec; color: #88869a; }
+.strength-invalid  { background: #fbeaec; color: #b3243f; }
+
+.self-ref-warning {
+  margin: 0 0 8px;
+  color: #88869a;
+  font-size: 10.5px;
+  line-height: 1.4;
 }
 
-/* Collapsed rows: one line, fixed height, so ten cards are scannable at once.
-   Without this the badge row wrapped to three lines in a narrow pane and a
-   "collapsed" card was as tall as an expanded one. */
-/* A collapsed card must occupy exactly one line. Wrapping was what made
-   "collapsed" rows three lines tall: the badges spilled onto a second row and the
-   caret, held back by margin-left:auto, landed alone on a third. */
-.card-collapsed .card-head {
-  margin-bottom: 0;
-  min-height: 18px;
-  flex-wrap: nowrap;
+/* web: .source-link — a bordered button on paper-2, purple accent. It is the
+   one raised surface in the card, which is why the eye finds it. */
+.source-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 7px 9px;
+  border: 1px solid #e5ded2;
+  border-radius: 6px;
+  background: #fffdf9;
+  color: #7b68a8;
+  font-size: 11px;
+  font-family: inherit;
+  text-align: left;
+  text-decoration: none;
+}
+.source-link:hover { border-color: #7b68a8; }
+.source-link.static { cursor: default; }
+.source-link.static:hover { border-color: #e5ded2; }
+.source-link .doc-icon { flex: 0 0 auto; font-size: 11px; }
+.source-link .source-label {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #4d4b67;
 }
-/* Badges shrink rather than wrap; the caret keeps its place at the end. */
-.card-collapsed .card-head > *:not(.card-caret) {
-  flex: 0 0 auto;
+.source-link .pill { flex: 0 0 auto; }
+.source-link .arrow { flex: 0 0 auto; font-size: 13px; }
+
+/* web: .also-seen-list — amber rule on the left. Corroboration is a caution as
+   much as a credit, so it is marked like the other warnings. */
+.also-seen-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 6px 0 8px;
+  padding: 6px 8px;
+  border-left: 2px solid #c18622;
+  background: #f5f2ec;
+  border-radius: 0;
 }
-.card-collapsed .badge,
-.card-collapsed .pill {
+.also-seen-row { display: flex; gap: 8px; font-size: 11px; line-height: 1.5; }
+.also-seen-name { flex: 0 0 auto; font-weight: 600; color: #232244; }
+.also-seen-locator {
+  flex: 1;
+  min-width: 0;
+  color: #88869a;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.card-head {
-  row-gap: 3px;
+
+/* web: .card-suggestion — paper-3 with a dashed border, so a proposal never
+   reads as part of the evidence. */
+.suggestion {
+  margin: 10px 0 0;
+  padding: 10px 11px;
+  border: 1px dashed #e5ded2;
+  border-top: 1px dashed #e5ded2;
+  border-radius: 8px;
+  background: #fbf9f4;
 }
-/* Pin the caret to the right edge of the row it shares. */
-.card-head .card-caret {
-  margin-left: auto;
+.suggestion-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+  margin-bottom: 6px;
+}
+.suggestion p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #232244;
+}
+.suggestion-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.card blockquote + .suggestion { margin-top: 10px; }
+
+/* web: .card-foot — the audit line. */
+.card-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 0;
+  border-top: 0;
+  font-size: 9px;
+  color: #88869a;
+  font-variant-numeric: tabular-nums;
+}
+.card-foot span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Section locator under the source button, when the source names a heading. */
+.card-locator {
+  margin: -4px 0 8px;
+  font-size: 10px;
+  color: #88869a;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Conflict notice ---------------------------------------------------- */
+/* Not in the web card: the web panel puts conflicts in a banner above the list.
+   The pane has no room for a second banner, so the notice sits at the top of the
+   open card, in the same red family the banner uses. */
+.conflict-note {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 6px 9px;
+  border-left: 2px solid #b3243f;
+  background: #fbeaec;
+  border-radius: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #8f2035;
+}
+.pill.conflict-pill {
+  flex: 0 0 auto;
+  background: #fbeaec;
+  color: #b3243f;
+  font-weight: 700;
+}
+
+/* Filtered-to-empty must explain itself rather than look like a failed search. */
+.empty-filter {
+  padding: 8px 9px;
+  border: 1px dashed #e5ded2;
+  border-radius: 6px;
+  background: #fbf9f4;
+}
+.empty-filter .note { margin: 0 0 6px; }
+
+/* The reasoning behind a verdict: closed by default, one line when shut. */
+.reason-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  margin: 6px 0 0;
+  padding: 5px 7px;
+  border: 1px solid #e5ded2;
+  background: #fbf9f4;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.55;
+  text-align: left;
+  color: #7a7568;
+  cursor: pointer;
+}
+.reason-toggle:hover { background: #f5f2ec; }
+.reason-toggle:focus-visible { outline: 2px solid #c94f4f; outline-offset: 1px; }
+.reason-preview { flex: 1; overflow-wrap: anywhere; }
+
+/* A narrow pane (Word docked to a half screen) must not spend width on padding. */
+@media (max-width: 380px) {
+  .card { padding: 9px 10px; }
+  .card.blockquote { padding: 8px 9px; }
+}
+
+/* ======================================================================== */
+/* Full-text verification panel — transcribed from web/src/styles.css       */
+/* ======================================================================== */
+/* The pane previously had its own doc-summary / doc-chip / doc-problem set,
+   which is why the same feature looked like a different product in Word. These
+   rules copy .batch-panel and friends verbatim; only the outer margins change
+   (the web panel sits inside a page, the pane is already flush). */
+.batch-panel {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0 0 10px;
+  border: 1px solid #e5ded2;
+  border-radius: 9px;
+  background: #fffdf9;
+}
+.batch-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px 4px;
+}
+.batch-head strong {
+  font-family: Georgia, "Songti SC", "Noto Serif SC", serif;
+  font-size: 13px;
+  color: #232244;
+}
+.batch-head .link { margin-left: auto; }
+.batch-strip { display: flex; gap: 6px; padding: 6px 14px 10px; flex-wrap: wrap; }
+.batch-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 12px;
+  background: #f5f2ec;
+  border: 1px solid #e5ded2;
+  color: #88869a;
+}
+.batch-chip.support    { color: #2f7d5f; border-color: #bcd8c9; }
+.batch-chip.contradict { color: #b3243f; border-color: #efc7ce; }
+.batch-chip.qualify    { color: #c18622; border-color: #eddab0; }
+.batch-chip.unclear    { color: #88869a; }
+.batch-list { border-top: 1px solid #e5ded2; }
+.problem-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid #e5ded2;
+  background: transparent;
+  padding: 7px 14px;
+  text-align: left;
+  color: #4d4b67;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.problem-row:last-child { border-bottom: 0; }
+.problem-row:hover { background: #fbf9f4; }
+.verdict-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #88869a;
+  flex: 0 0 7px;
+}
+.verdict-dot.support    { background: #2f7d5f; }
+.verdict-dot.contradict { background: #b3243f; }
+.verdict-dot.qualify    { background: #c18622; }
+.problem-index {
+  font-family: Georgia, "Songti SC", serif;
+  font-weight: 700;
+  color: #7b68a8;
   flex: 0 0 auto;
 }
-.card-index {
-  flex: 0 0 auto;
-  min-width: 14px;
+.problem-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+/* The web panel caps the reason column at 180px; the pane is narrower, so it
+   caps at 96px and lets the paragraph text keep the rest. */
+.problem-reason {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #88869a;
+  font-size: 10px;
+  flex: 0 0 auto;
+}
+
+/* Belt and braces: whatever a child's intrinsic width is, the pane must not
+   paint outside its grid track. min-width:0 lets it shrink; the clip stops a
+   stray nowrap run from dragging the whole column past the window edge. */
+.shell.plain .app {
+  min-width: 0;
+  max-width: 100%;
+  contain: paint;
+}
+
+/* ======================================================================== */
+/* Retrieval candidates — transcribed from web/src/styles.css (.hit-card)    */
+/* ======================================================================== */
+/* An unverified candidate is not a card with a verdict; it is a passage the
+   author may choose to verify. The web panel renders it as a compact row of
+   [chip row][passage text], with no verdict badge, no source button and no
+   quote block. The pane had reused the verified card's shell, which made a
+   candidate look like it carried a judgement it did not have. */
+.hit-card {
+  display: flex;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #e5ded2;
+  border-radius: 8px;
+  background: #fbf9f4;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+.hit-card:hover { border-color: #7b68a8; }
+.hit-card.reference-only {
+  cursor: default;
+  border-left: 2px solid #c18622;
+}
+.hit-card.reference-only:hover {
+  border-color: #e5ded2;
+  border-left-color: #c18622;
+}
+.hit-body { flex: 1; min-width: 0; }
+.hit-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.hit-body p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #4d4b67;
+  word-break: break-word;
+}
+.hit-meta .mono { max-width: 140px; }
+.hit-warning {
+  display: block;
+  margin-top: 5px;
+  color: #c18622;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Filenames and URLs are machine strings: monospace, quiet, one line. */
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+  color: #88869a;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.small { font-size: 10px; }
+.muted { color: #88869a; font-size: 12px; }
+
+/* Expand/collapse for a long passage. */
+.text-link {
+  border: 0;
+  background: none;
+  color: #7b68a8;
+  font-size: 11px;
+  padding: 9px 0 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* ======================================================================== */
+/* Evidence panel head — transcribed from web/src/styles.css                */
+/* ======================================================================== */
+/* None of these classes existed in the pane: the head was a single .row with an
+   <h2> and a run-on status string, so there was no eyebrow, no count, and
+   nothing clickable. Copied verbatim, with the horizontal padding reduced from
+   14px to 2px because the pane sits inside its own bordered container. */
+.panel-head {
+  padding: 10px 0 8px;
+  border-bottom: 1px solid #e5ded2;
+}
+.panel-head h2 {
+  margin: 4px 0 0;
+  font-family: Georgia, "Songti SC", "Noto Serif SC", serif;
+  font-size: 19px;
+  font-weight: 600;
+  color: #232244;
+}
+.evidence-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0 8px;
+}
+.evidence-head h2 { font-size: 16px; margin: 1px 0 0; }
+.evidence-head .eyebrow { font-size: 9px; letter-spacing: 1.2px; }
+.evidence-head .head-count { margin-left: 4px; }
+.head-title { min-width: 0; }
+
+/* The icon disc is the same glyph the card badge carries, so a chip and the
+   cards it filters share one visual key. */
+.summary-chip .chip-icon { font-size: 11px; font-weight: 700; }
+.summary-chip.support    { color: #2f7d5f; }
+.summary-chip.contradict { color: #b3243f; }
+.summary-chip.qualify    { color: #c18622; }
+.summary-chip.unclear    { color: #88869a; }
+.summary-chip.selected   { border-color: currentColor; }
+.summary-strip {
+  padding: 8px 0;
+  border-bottom: 1px solid #e5ded2;
+}
+.source-filter-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 0;
+  border-bottom: 1px solid #e5ded2;
+}
+.source-filter-label {
+  font-size: 9px;
+  letter-spacing: 1px;
+  color: #88869a;
+  margin-right: 2px;
+}
+.source-chip {
+  border: 1px solid #e5ded2;
+  border-radius: 11px;
+  background: #fbf9f4;
+  color: #88869a;
+  font-size: 10px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.source-chip.active {
+  border-color: #b3243f;
+  color: #b3243f;
+  background: #fbeaec;
+  font-weight: 600;
+}
+.source-chip:hover { border-color: #b3243f; }
+
+/* A chip is a column: icon+count on one baseline, label beneath. */
+.summary-chip .chip-count {
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 15px;
+  line-height: 1;
+}
+.summary-chip .chip-label {
+  flex: 1 0 100%;
+  text-align: center;
+  font-size: 8px;
+  letter-spacing: .2px;
+  white-space: nowrap;
+}
+
+/* Caret fallback in the selection box: the text is real and usable, but it was
+   not selected, so it is toned down and prefixed rather than shown as a quote. */
+.selection-caret-hint { color: #88869a; }
