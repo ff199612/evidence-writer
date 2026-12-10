@@ -1243,9 +1243,10 @@ export default function App() {
             {(() => {
               // Objective strength comes from verifiable signals (exact quote,
               // independent source), unlike the model's own confidence score.
-              const strength = result.evidenceCards?.length
-                ? sourceStrength(result.evidenceCards[0])
-                : null;
+              // The leading card carries the rating: a verification that returned
+              // cards is only as strong as the best of them.
+              const card = result.evidenceCards?.[0];
+              const strength = card ? sourceStrength(card) : null;
               return strength ? <span className={`strength ${strength.className}`}>{strength.label}</span> : null;
             })()}
           </div>
@@ -1718,15 +1719,10 @@ export default function App() {
 
                   {!card.quoteExact && <p className="note warn">原文已变化，引用可能不再精确</p>}
 
-                  {/* Only the strength rating stays here. Every other qualifier moved
-                      to the header row to match the web panel's chip order; a rating
-                      without its reason immediately above it was the one chip that
-                      belonged with the explanation, not with the labels. */}
-                  {sourceStrength(card) && (
-                    <div className="card-qualifiers">
-                      <span className={`strength ${sourceStrength(card)!.className}`}>{sourceStrength(card)!.label}</span>
-                    </div>
-                  )}
+                  {/* The strength rating is not repeated here as a chip. It already
+                      appears as "证据强度依据 · 弱" immediately above, and a second
+                      bare 弱 below it read as a separate verdict the reader had to
+                      reconcile. web/src/panels.tsx shows it once, in that line. */}
 
                   {/* The source, as a target rather than a line of metadata. The web panel
                       renders a full-width button with the document name and a locator;

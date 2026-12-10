@@ -484,9 +484,11 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   font-size: 11px;
   color: #8a8a8a;
   font-variant-numeric: tabular-nums;
-  padding: 1px 5px;
-  border-radius: 8px;
-  background: #f5f4f2;
+  /* No chip: a tinted rounded box read as a badge of equal weight to the verdict
+     and the tier, but this number is a sort key, not a category. The web panel
+     omits it entirely; where it is shown it should not compete with the labels. */
+  padding: 0;
+  background: none;
 }
 
 /* ---- Loading indicator ------------------------------------------------- */
@@ -1228,7 +1230,8 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 5px;
+  /* 6px, matching web's chip rhythm; 5px made verdict and tier read as one blob. */
+  gap: 6px;
   margin-bottom: 8px;
   min-height: 18px;
   overflow: hidden;
@@ -1346,14 +1349,8 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 }
 .strength-reasons .eyebrow { margin-bottom: 2px; font-size: 9px; letter-spacing: .06em; }
 
-/* Qualifier chips ride directly under the strength basis and above the source. */
-.card-qualifiers {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  margin: 0 0 8px;
-}
+/* Strength chip, used by the verdict strip. The card body no longer repeats the
+   rating — see the comment at the card's strength block. */
 .strength {
   font-size: 10px;
   padding: 2px 6px;
