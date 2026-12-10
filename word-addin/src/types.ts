@@ -269,8 +269,45 @@ export interface ProofreadResponse {
   ok: boolean;
   error?: string;
   issues?: ProofIssue[];
+  /**
+   * Formulation findings, kept separate from `issues` on purpose.
+   *
+   * An issue is a defect the proofreader is confident about, fixable in place.
+   * A finding is a span whose wording only a source can settle, and it comes
+   * with the source. Merging the two would let "未检索到权威来源" read as a defect,
+   * which it is not.
+   */
+  formulations?: FormulationFinding[];
+  formulationsChecked?: number;
+  /** Set when web verification was off, so the UI can say so instead of implying "all clear". */
+  formulationNote?: string;
   /** Issues the model produced that could not be anchored to the text. */
   dropped?: number;
   paragraphs?: number;
   scanned?: number;
+}
+
+/* ── Formulation check ────────────────────────────────────────────────────── */
+
+export type FormulationKind = 'document_title' | 'meeting' | 'quotation' | 'term';
+
+export type SourceGrade = 'official' | 'regulator' | 'media' | 'other';
+
+/**
+ * A span whose wording is settled by authoritative sources rather than by
+ * grammar: a 文件名称, a 会议名称, a 领导人论断, or a professional term that may not
+ * be standard usage.
+ *
+ * `contradicted` is true only when an official or regulator source uses a
+ * different wording. Everything else is "worth a human look" — the check could
+ * not settle it, which is not the same as saying it is wrong.
+ */
+export interface FormulationFinding {
+  kind: FormulationKind;
+  text: string;
+  offset: number;
+  corrected?: string;
+  contradicted: boolean;
+  reason: string;
+  sources: Array<{ title: string; url: string; grade: SourceGrade; gradeLabel?: string }>;
 }

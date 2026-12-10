@@ -11,6 +11,7 @@ import { chatJson, checkModelConfig } from '../../model.js';
 import type { ToolDefinition } from '../context.js';
 import { proofreadDocumentSchema, proofreadSchema, type ProofreadKind } from '../schema.js';
 import { PROOFREAD_DOCUMENT_SYSTEM, PROOFREAD_SYSTEM, assertQuota, modelMeta, recordModelUsage } from '../prompting.js';
+import { checkFormulations } from '../formulation.js';
 
 /** Human labels for the card header. Kept here so client and server agree. */
 export const PROOFREAD_KIND_LABEL: Record<ProofreadKind, string> = {
@@ -72,6 +73,33 @@ function locate(text: string, needle: string, from: number): number {
  * replacement at the wrong offset would silently corrupt the manuscript, so an
  * unlocatable suggestion is worse than no suggestion.
  */
+/**
+ * Re-file misfiled kinds.
+ *
+ * The model labels a defect by what it sees rather than by cause, so a
+ * straight-vs-curly quote mark came back as `quote` ("引文不符") when it is a
+ * punctuation problem: nothing was being compared against a source. The badge
+ * then told the author that a quotation disagreed with its original, which is a
+ * much graver claim than a wrong quote mark, and a false one.
+ *
+ * Detection is from the diff itself: when the only thing that changes between
+ * original and suggestion is quote-mark characters, the defect is punct no matter
+ * what the model called it.
+ */
+const QUOTE_CHARS = /[「」『』“”‘’"'《》〈〉]/g;
+
+export function refileKinds(issues: ProofIssue[]): ProofIssue[] {
+  return issues.map((issue) => {
+    if (issue.kind !== 'quote') return issue;
+    const bare = (value: string) => value.replace(QUOTE_CHARS, '');
+    // Same text once the marks are removed => the marks were the whole problem.
+    if (bare(issue.original) === bare(issue.suggestion)) {
+      return { ...issue, kind: 'punct' };
+    }
+    return issue;
+  });
+}
+
 export function normalizeIssues(raw: unknown, text: string, paragraph = 0): { issues: ProofIssue[]; dropped: number } {
   const list = Array.isArray((raw as { issues?: unknown })?.issues)
     ? ((raw as { issues: RawIssue[] }).issues)
@@ -163,17 +191,40 @@ export const proofreadTextTool: ToolDefinition = {
       parsed.kinds?.length ? `RESTRICT TO THESE KINDS ONLY: ${parsed.kinds.join(', ')}` : '',
     ].filter(Boolean).join('\n\n');
 
-    const { data, result } = await chatJson<{ issues?: RawIssue[] }>(ctx.config, [
+    const { data, result } = await chatJson<{ issues?: RawIssue[]; suspectTerms?: Array<{ term?: string; suggest?: string }> }>(ctx.config, [
       { role: 'system', content: PROOFREAD_SYSTEM },
       { role: 'user', content: userContent },
     ], { temperature: 0.1 });
     recordModelUsage(ctx, 'proofread_text', result, parsed.draftId);
 
-    const { issues, dropped } = normalizeIssues(data, parsed.text);
+    const normalized = normalizeIssues(data, parsed.text);
+    // Re-file before the kind filter, so an issue the model called `quote` but
+    // which is really punct still survives a punct-only run.
+    const issues = refileKinds(normalized.issues);
+    const dropped = normalized.dropped;
     const filtered = parsed.kinds?.length ? issues.filter((i) => parsed.kinds!.includes(i.kind)) : issues;
+
+    // Formulation check runs alongside, on the same text, and is not a kind of
+    // proofreading defect: it answers "does an authoritative source write it
+    // this way?" rather than "is this sentence well formed?". Results come back
+    // separately so the client can render them with their sources.
+    const suspects = (data.suspectTerms ?? [])
+      .map((item) => ({
+        term: typeof item?.term === 'string' ? item.term : '',
+        ...(typeof item?.suggest === 'string' ? { suggest: item.suggest } : {}),
+      }))
+      .filter((item) => item.term.trim().length >= 2);
+    const formulation = await checkFormulations(parsed.text, ctx, {
+      ...(parsed.includeWeb !== undefined ? { includeWeb: parsed.includeWeb } : {}),
+      suspectTerms: suspects,
+    });
+
     return {
       ok: true,
       issues: filtered,
+      formulations: formulation.findings,
+      formulationsChecked: formulation.checked,
+      ...(formulation.skipped ? { formulationNote: formulation.skipped } : {}),
       dropped,
       scanned: parsed.text.length,
       model: modelMeta(result),
@@ -198,7 +249,7 @@ export const proofreadDocumentTool: ToolDefinition = {
       const after = index + 1 < paragraphs.length ? paragraphs[index + 1].text.slice(0, 300) : '';
       try {
         assertQuota(ctx, 'proofread_text');
-        const { data, result } = await chatJson<{ issues?: RawIssue[] }>(ctx.config, [
+        const { data, result } = await chatJson<{ issues?: RawIssue[]; suspectTerms?: Array<{ term?: string; suggest?: string }> }>(ctx.config, [
           { role: 'system', content: PROOFREAD_DOCUMENT_SYSTEM },
           { role: 'user', content: [
             `PARAGRAPH (index ${index + 1} of ${paragraphs.length}):\n${para.text}`,
@@ -208,14 +259,23 @@ export const proofreadDocumentTool: ToolDefinition = {
           ].filter(Boolean).join('\n\n') },
         ], { temperature: 0.1 });
         recordModelUsage(ctx, 'proofread_text', result, parsed.draftId);
-        const { issues, dropped } = normalizeIssues(data, para.text, index + 1);
+        const normalized = normalizeIssues(data, para.text, index + 1);
+        const issues = refileKinds(normalized.issues);
+        const dropped = normalized.dropped;
+        const suspects = (data.suspectTerms ?? [])
+          .map((item) => ({
+            term: typeof item?.term === 'string' ? item.term : '',
+            ...(typeof item?.suggest === 'string' ? { suggest: item.suggest } : {}),
+          }))
+          .filter((item) => item.term.trim().length >= 2);
         // Re-anchor to the document, not the slice.
         return {
           issues: issues.map((issue) => ({ ...issue, offset: issue.offset + para.offset })),
           dropped,
+          suspects,
         };
       } catch {
-        return { issues: [] as ProofIssue[], dropped: 0 };
+        return { issues: [] as ProofIssue[], dropped: 0, suspects: [] as Array<{ term: string; suggest?: string }> };
       }
     }));
 
@@ -223,9 +283,32 @@ export const proofreadDocumentTool: ToolDefinition = {
       .flatMap((r) => r.issues)
       .filter((issue) => !parsed.kinds?.length || parsed.kinds.includes(issue.kind))
       .sort((a, b) => a.offset - b.offset);
+
+    // Formulation check runs once over the whole body, not per paragraph: a
+    // document title or a leader's assertion can wrap a line break, and a
+    // per-paragraph pass would cut it in half. Suspect terms were collected per
+    // paragraph; they are checked here, against the full text.
+    //
+    // Dedupe by term text, keeping the first proposed alternative: two paragraphs
+    // can flag the same coinage, and checking it twice would double the searches
+    // for one answer.
+    const suspectMap = new Map<string, { term: string; suggest?: string }>();
+    for (const item of results.flatMap((r) => r.suspects)) {
+      const key = item.term.trim();
+      if (!key || suspectMap.has(key)) continue;
+      suspectMap.set(key, item);
+    }
+    const formulation = await checkFormulations(parsed.text, ctx, {
+      ...(parsed.includeWeb !== undefined ? { includeWeb: parsed.includeWeb } : {}),
+      suspectTerms: [...suspectMap.values()],
+    });
+
     return {
       ok: true,
       issues,
+      formulations: formulation.findings,
+      formulationsChecked: formulation.checked,
+      ...(formulation.skipped ? { formulationNote: formulation.skipped } : {}),
       paragraphs: paragraphs.length,
       dropped: results.reduce((sum, r) => sum + r.dropped, 0),
       scanned: parsed.text.length,

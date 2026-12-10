@@ -1795,3 +1795,83 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
 /* Keeps the caret column aligned when there is no caret (proofread cards do not
    collapse), so card headers line up down the column. */
 .card-caret-spacer { margin-left: auto; }
+
+/* ======================================================================== */
+/* Formulation cards                                                        */
+/* ======================================================================== */
+/* These sit apart from the proofreading cards on purpose. A proofreading card
+   says "this is wrong, here is the fix"; a formulation card says "only a source
+   can settle this, here is what the sources say". Rendering them in one list
+   would blur a warning into a defect. */
+
+.formulation-divider {
+  margin: 14px 0 8px;
+  padding-top: 10px;
+  border-top: 1px dashed #e0d8ca;
+}
+
+.formulation-text {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: #fbf9f4;
+  border: 1px solid #ece6dc;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.formulation-suggest {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #2f7d5f;
+  overflow-wrap: anywhere;
+}
+.formulation-suggest .eyebrow { display: block; margin-bottom: 2px; }
+
+.formulation-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 0;
+}
+.formulation-sources > .eyebrow { margin-bottom: 1px; }
+
+.formulation-source {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: #f7f5f1;
+  text-decoration: none;
+  color: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.formulation-source:hover { background: #efece5; }
+.formulation-source .source-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+/* Grade first, because it decides how much the link is worth. A 媒体报道 link
+   and a 中央权威 link are not the same evidence and must not look alike. */
+.grade-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.grade-badge.grade-official  { color: #1f6b4a; background: #dff0e6; }
+.grade-badge.grade-regulator { color: #1f5a7a; background: #dfeaf2; }
+.grade-badge.grade-media     { color: #8a6a1f; background: #f6eedd; }
+.grade-badge.grade-other     { color: #88869a; background: #efeee9; }

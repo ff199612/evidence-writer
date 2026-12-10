@@ -15,8 +15,8 @@ import {
   type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
-  AskMessage, ConflictAction, ConflictGroup, EvidenceCardView, ProofIssue, ProofKind,
-  SearchHit, TierKey, Verdict, VerifyResponse, WebSearchStatus,
+  AskMessage, ConflictAction, ConflictGroup, EvidenceCardView, FormulationFinding, FormulationKind,
+  ProofIssue, ProofKind, SearchHit, SourceGrade, TierKey, Verdict, VerifyResponse, WebSearchStatus,
 } from './types';
 import './styles.css';
 
@@ -85,6 +85,28 @@ const PROOF_KIND_META: Record<ProofKind, { label: string; icon: string; tone: 'c
 
 const PROOF_SEVERITY_LABEL: Record<'high' | 'medium' | 'low', string> = {
   high: '高', medium: '中', low: '低',
+};
+
+/**
+ * Formulation labels.
+ *
+ * These cards answer a different question from a proofreading card: not "is this
+ * sentence sound?" but "does an authoritative source write it this way?". The
+ * glyphs are distinct for that reason — a 文件名称 problem should not look like a
+ * misplaced comma.
+ */
+const FORMULATION_META: Record<FormulationKind, { label: string; icon: string }> = {
+  document_title: { label: '文件名称', icon: '《' },
+  meeting: { label: '会议名称', icon: '会' },
+  quotation: { label: '重要论断', icon: '引' },
+  term: { label: '专业表述', icon: '辞' },
+};
+
+const SOURCE_GRADE_LABEL: Record<SourceGrade, string> = {
+  official: '中央权威',
+  regulator: '监管部门',
+  media: '媒体报道',
+  other: '其他来源',
 };
 
 /**
@@ -370,6 +392,8 @@ export default function App() {
    * failed fact check.
    */
   const [proofIssues, setProofIssues] = useState<ProofIssue[] | null>(null);
+  /** Formulation findings ride alongside the issues but are rendered apart. */
+  const [formulations, setFormulations] = useState<FormulationFinding[]>([]);
   const [proofNote, setProofNote] = useState('');
   const [proofScope, setProofScope] = useState<'selection' | 'document'>('selection');
   /** Which issues the author has already accepted, keyed by kind+offset. */
@@ -793,24 +817,31 @@ export default function App() {
     if (!target) { setError('请先选中要校对的文字，或把光标放进某个段落'); return; }
     setBusy('proof');
     setError(''); setMessage('');
-    setResult(null); setProofIssues(null); setProofNote(''); setAppliedIssues([]);
+    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]);
     setProofScope('selection');
     try {
       const ctx = await getSelectionContext(600);
       const response = await proofreadText(target, {
         ...(ctx.before ? { contextBefore: ctx.before } : {}),
         ...(ctx.after ? { contextAfter: ctx.after } : {}),
+        // Same switch as verification: if the author turned web off, formulations
+        // are not checked and the UI says so rather than implying they passed.
+        includeWeb: webEnabled,
         ...(draftId ? { draftId } : {}),
       });
       if (!response.ok) { setError(response.error || '校对失败'); return; }
       const issues = response.issues ?? [];
+      const found = response.formulations ?? [];
       setProofIssues(issues);
-      const note = issues.length
-        ? `校对完成：发现 ${issues.length} 处${response.dropped ? ` · ${response.dropped} 处无法定位已略过` : ''}`
-        : '校对完成：未发现问题';
+      setFormulations(found);
+      const parts = [
+        issues.length ? `发现 ${issues.length} 处` : '未发现文字问题',
+        found.length ? `表述待核 ${found.length} 处` : '',
+        response.dropped ? `${response.dropped} 处无法定位已略过` : '',
+      ].filter(Boolean);
+      const note = `校对完成：${parts.join(' · ')}${response.formulationNote ? `（${response.formulationNote}）` : ''}`;
       setProofNote(note);
       setMessage(note);
-      if (!issues.length) setProofScope('selection');
     } catch (cause) {
       setError((cause as Error).message);
     } finally { setBusy(null); }
@@ -820,18 +851,26 @@ export default function App() {
   const runProofreadDocument = async () => {
     setBusy('proofdoc');
     setError(''); setMessage('');
-    setResult(null); setProofIssues(null); setProofNote(''); setAppliedIssues([]);
+    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]);
     setProofScope('document');
     try {
       const text = await getDocumentText();
       if (!text.trim()) { setError('文档为空，没有可校对的内容'); return; }
-      const response = await proofreadDocument(text, draftId ? { draftId } : {});
+      const response = await proofreadDocument(text, {
+        includeWeb: webEnabled,
+        ...(draftId ? { draftId } : {}),
+      });
       if (!response.ok) { setError(response.error || '全文校对失败'); return; }
       const issues = response.issues ?? [];
+      const found = response.formulations ?? [];
       setProofIssues(issues);
-      const note = issues.length
-        ? `全文校对：${response.paragraphs ?? 0} 段中发现问题 ${issues.length} 处${response.dropped ? ` · ${response.dropped} 处无法定位已略过` : ''}`
-        : `全文校对完成：${response.paragraphs ?? 0} 段均未发现问题`;
+      setFormulations(found);
+      const parts = [
+        issues.length ? `发现问题 ${issues.length} 处` : '未发现文字问题',
+        found.length ? `表述待核 ${found.length} 处` : '',
+        response.dropped ? `${response.dropped} 处无法定位已略过` : '',
+      ].filter(Boolean);
+      const note = `全文校对：${response.paragraphs ?? 0} 段，${parts.join(' · ')}${response.formulationNote ? `（${response.formulationNote}）` : ''}`;
       setProofNote(note);
       setMessage(note);
     } catch (cause) {
@@ -859,6 +898,29 @@ export default function App() {
       setMessage(`已替换：${issue.original} → ${issue.suggestion}`);
       // The document moved, so the cached issues are now stale; re-read the
       // selection but keep the cards, which still describe what was reported.
+      void refreshSelection();
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setBusy(null); }
+  };
+
+  /**
+   * Adopt a formulation suggestion.
+   *
+   * Goes through the same string-match replace as a proofreading fix, so the
+   * same safety applies: a span that is no longer unique is refused rather than
+   * edited at a guess. A formulation suggestion is the model's, not a source's —
+   * the sources only told us the wording was unsettled — so the button is an
+   * offer, never automatic.
+   */
+  const applyFormulation = async (finding: FormulationFinding) => {
+    if (!finding.corrected) return;
+    setBusy('proof'); setError(''); setMessage('');
+    try {
+      const done = await replaceTextInDocument(finding.text, finding.corrected);
+      if (!done) { setError('原文已变化或该处不唯一，未替换。请重新核对。'); return; }
+      setFormulations((current) => current.filter((f) => !(f.kind === finding.kind && f.offset === finding.offset)));
+      setMessage(`已替换：${finding.text} → ${finding.corrected}`);
       void refreshSelection();
     } catch (cause) {
       setError((cause as Error).message);
@@ -1605,6 +1667,81 @@ export default function App() {
                       </article>
                     );
                   })}
+
+                  {/* Formulation cards come last: they are advisory, and the
+                      author's first job is the concrete defects above.
+                      A contradicted formulation is the one card in this pane
+                      that can be factually wrong, so it gets its own colour and
+                      the source it disagrees with, inline. */}
+                  {formulations.length > 0 && (
+                    <>
+                      <div className="formulation-divider">
+                        <span className="eyebrow">表述核对 · 依据权威来源</span>
+                      </div>
+                      {formulations.map((finding) => {
+                        const meta = FORMULATION_META[finding.kind];
+                        const key = `f-${finding.kind}-${finding.offset}`;
+                        return (
+                          <article key={key} className={`card v-${finding.contradicted ? 'contradict' : 'unclear'}`}>
+                            <div className="card-head">
+                              <span className={`badge ${finding.contradicted ? 'contradict' : 'unclear'}`}>
+                                <span className="badge-icon">{meta.icon}</span>
+                                {meta.label}
+                              </span>
+                              <span className="pill">
+                                {finding.contradicted ? '表述不一致' : '待人工核对'}
+                              </span>
+                              <span className="card-caret-spacer" />
+                            </div>
+
+                            <p className="formulation-text">{finding.text}</p>
+                            {finding.corrected && (
+                              <p className="formulation-suggest">
+                                <span className="eyebrow">建议表述</span>
+                                {finding.corrected}
+                              </p>
+                            )}
+
+                            <p className="stance-note">
+                              <span className="eyebrow">核对结果</span>
+                              {finding.reason}
+                            </p>
+
+                            {finding.sources.length > 0 && (
+                              <div className="formulation-sources">
+                                <span className="eyebrow">参照来源</span>
+                                {finding.sources.map((source) => (
+                                  <a
+                                    key={source.url}
+                                    className="formulation-source"
+                                    href={source.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={source.url}
+                                  >
+                                    <span className={`grade-badge grade-${source.grade}`}>
+                                      {SOURCE_GRADE_LABEL[source.grade]}
+                                    </span>
+                                    <span className="source-text">{source.title || source.url}</span>
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+
+                            {finding.corrected && (
+                              <div className="proof-actions">
+                                <button
+                                  className="ghost small"
+                                  disabled={busy !== null}
+                                  onClick={() => void applyFormulation(finding)}
+                                >采用建议表述</button>
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </>
+                  )}
                 </>
               )}
 

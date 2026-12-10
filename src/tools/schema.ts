@@ -306,6 +306,10 @@ export const proofreadSchema = z.object({
   contextAfter: z.string().max(8_000).default('').describe('Read-only following text, for consistency checks'),
   kinds: z.array(z.enum(PROOFREAD_KINDS)).max(7).optional()
     .describe('Restrict which classes of problem to report; omit for all'),
+  // Same name and meaning as verify_claim's switch, so one setting governs both:
+  // whether authoritative web sources may be consulted at all.
+  includeWeb: z.boolean().optional()
+    .describe('Check 文件名称/会议名称/领导人论断 against authoritative web sources (official/regulator only)'),
   draftId: z.number().int().positive().optional(),
 });
 
@@ -314,5 +318,6 @@ export const proofreadDocumentSchema = z.object({
   text: z.string().min(1).max(200_000),
   kinds: z.array(z.enum(PROOFREAD_KINDS)).max(7).optional(),
   maxParagraphs: z.number().int().min(1).max(80).default(40),
+  includeWeb: z.boolean().optional(),
   draftId: z.number().int().positive().optional(),
 });

@@ -93,7 +93,7 @@ export function verifyDocument(
  */
 export function proofreadText(
   text: string,
-  options: { contextBefore?: string; contextAfter?: string; kinds?: ProofKind[]; draftId?: number } = {},
+  options: { contextBefore?: string; contextAfter?: string; kinds?: ProofKind[]; includeWeb?: boolean; draftId?: number } = {},
 ): Promise<ProofreadResponse> {
   return request<ProofreadResponse>('/api/proofread', {
     method: 'POST',
@@ -104,7 +104,7 @@ export function proofreadText(
 /** Proofread every paragraph of the manuscript in one call. */
 export function proofreadDocument(
   text: string,
-  options: { kinds?: ProofKind[]; maxParagraphs?: number; draftId?: number } = {},
+  options: { kinds?: ProofKind[]; maxParagraphs?: number; includeWeb?: boolean; draftId?: number } = {},
 ): Promise<ProofreadResponse> {
   return request<ProofreadResponse>('/api/proofread-document', {
     method: 'POST',

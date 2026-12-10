@@ -124,3 +124,25 @@ describe('proofreading only reports defects', () => {
     for (const label of labelValues) expect(label).not.toMatch(/^[a-z]+$/);
   });
 });
+
+describe('misfiled kinds are re-filed by cause', () => {
+  it('re-files a quote-mark style fix from quote to punct', async () => {
+    const { refileKinds } = await import('../src/tools/defs/proofread.js');
+    // Only the marks changed: this is a punctuation problem, not a quotation
+    // that disagrees with its source.
+    const [issue] = refileKinds([{
+      kind: 'quote', severity: 'low', original: '「锚定', suggestion: '"锚定',
+      reason: 'x', offset: 0, paragraph: 0,
+    }]);
+    expect(issue.kind).toBe('punct');
+  });
+
+  it('keeps quote when the wording itself differs', async () => {
+    const { refileKinds } = await import('../src/tools/defs/proofread.js');
+    const [issue] = refileKinds([{
+      kind: 'quote', severity: 'high', original: '治国必先治党，党兴才能国强',
+      suggestion: '治国必先治党，党强才能国兴', reason: 'x', offset: 0, paragraph: 0,
+    }]);
+    expect(issue.kind).toBe('quote');
+  });
+});
