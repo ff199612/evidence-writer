@@ -18,6 +18,14 @@ const limit = limitMb * 1024 * 1024;
 const nm = join(srcRoot, 'node_modules');
 const units = [];
 for (const name of readdirSync(nm)) {
+  // `.bin` holds the executables npm links for `npm run <script>`. Skipping it
+  // (as a blanket dotfile filter would) yields a tree that installs but cannot
+  // build: `tsc` / `vite` resolve to "not recognized as a command".
+  if (name === '.bin') {
+    const p = join(nm, name);
+    if (statSync(p).isDirectory()) units.push({ key: name, path: p, size: dirSize(p), force: true });
+    continue;
+  }
   if (name.startsWith('.')) continue;
   const full = join(nm, name);
   const st = statSync(full);
