@@ -206,6 +206,18 @@ export interface DocSnapshot {
   created_at: string;
 }
 
+export interface StyleMemory {
+  id: number;
+  doc_type: string;
+  category: 'term' | 'banned' | 'sentence' | 'example';
+  surface: string;
+  value: string;
+  source: 'manual' | 'draft' | 'diff';
+  source_label: string;
+  weight: number;
+  created_at: string;
+}
+
 export interface EvidenceCard {
   id: number;
   draft_id: number | null;
@@ -480,6 +492,28 @@ CREATE INDEX IF NOT EXISTS idx_decisions_draft ON conflict_decisions(draft_id);
 -- Manuscript version snapshots. Unlike draft-backups (a shrink-guard artefact
 -- on disk), these are addressable rows keyed by the open document, so the add-in
 -- can attribute each stretch of change to AI or to the author's own hand.
+-- Manuscript style memory. Deliberately NOT linked to documents/passages: style
+-- is the author's habit, not evidence, and must never be retrieved as a citable
+-- source (that would let an old draft "prove" a claim in a new one).
+-- Each row is one learned preference under a document type; multiple rows of a
+-- category form that type's style brief.
+CREATE TABLE IF NOT EXISTS style_memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_type TEXT NOT NULL,
+  -- category: term (preferred wording), banned (never used), sentence (length/pattern), example (representative line)
+  category TEXT NOT NULL CHECK(category IN ('term','banned','sentence','example')),
+  -- surface is the trigger phrase (a banned term, or the "from" side of a term pair); value is the preferred form / note.
+  surface TEXT NOT NULL,
+  value TEXT NOT NULL DEFAULT '',
+  -- provenance: manual | draft (learned from a finished manuscript) | diff (learned from the author's edits)
+  source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual','draft','diff')),
+  source_label TEXT NOT NULL DEFAULT '',
+  weight REAL NOT NULL DEFAULT 1.0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(doc_type, category, surface)
+);
+CREATE INDEX IF NOT EXISTS idx_style_memories_type ON style_memories(doc_type, category);
+
 CREATE TABLE IF NOT EXISTS doc_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   doc_key TEXT NOT NULL,
@@ -1797,6 +1831,75 @@ export class Store {
 
   getDocSnapshot(id: number): DocSnapshot | undefined {
     return this.db.prepare('SELECT * FROM doc_snapshots WHERE id = ?').get(id) as DocSnapshot | undefined;
+  }
+
+  // ── Style memory ──────────────────────────────────────────────────────────
+  // Upsert by (doc_type, category, surface). Higher weight wins on conflict: a
+  // manually-entered rule must not be overwritten by an automatic re-learn.
+  upsertStyleMemory(input: {
+    docType: string;
+    category: StyleMemory['category'];
+    surface: string;
+    value?: string;
+    source?: StyleMemory['source'];
+    sourceLabel?: string;
+    weight?: number;
+  }): StyleMemory | null {
+    const docType = String(input.docType ?? '').trim();
+    const surface = String(input.surface ?? '').trim();
+    if (!docType || !surface) return null;
+    const weight = Number.isFinite(input.weight) ? Math.max(0, Math.min(10, input.weight as number)) : 1;
+    const existing = this.db.prepare(
+      'SELECT * FROM style_memories WHERE doc_type = ? AND category = ? AND surface = ?'
+    ).get(docType, input.category, surface) as StyleMemory | undefined;
+    if (existing) {
+      // Manual rules are authoritative: never let an auto-learn downgrade them.
+      if (existing.source === 'manual' && input.source !== 'manual') return existing;
+      this.db.prepare(
+        'UPDATE style_memories SET value = ?, source = ?, source_label = ?, weight = ? WHERE id = ?'
+      ).run(
+        input.value ?? '', input.source ?? 'manual', input.sourceLabel ?? '', weight, existing.id
+      );
+      return this.db.prepare('SELECT * FROM style_memories WHERE id = ?').get(existing.id) as StyleMemory;
+    }
+    const info = this.db.prepare(`
+      INSERT INTO style_memories (doc_type, category, surface, value, source, source_label, weight)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      docType, input.category, surface, input.value ?? '',
+      input.source ?? 'manual', input.sourceLabel ?? '', weight
+    );
+    return this.db.prepare('SELECT * FROM style_memories WHERE id = ?').get(info.lastInsertRowid) as StyleMemory;
+  }
+
+  listStyleMemories(docType?: string, category?: StyleMemory['category']): StyleMemory[] {
+    const clauses: string[] = [];
+    const args: unknown[] = [];
+    if (docType) { clauses.push('doc_type = ?'); args.push(docType); }
+    if (category) { clauses.push('category = ?'); args.push(category); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    return this.db.prepare(
+      `SELECT * FROM style_memories ${where} ORDER BY doc_type, weight DESC, id ASC`
+    ).all(...args) as StyleMemory[];
+  }
+
+  listStyleDocTypes(): Array<{ doc_type: string; entries: number; updated_at: string }> {
+    return this.db.prepare(`
+      SELECT doc_type, COUNT(*) AS entries, MAX(created_at) AS updated_at
+      FROM style_memories GROUP BY doc_type ORDER BY entries DESC, doc_type ASC
+    `).all() as Array<{ doc_type: string; entries: number; updated_at: string }>;
+  }
+
+  getStyleMemory(id: number): StyleMemory | undefined {
+    return this.db.prepare('SELECT * FROM style_memories WHERE id = ?').get(id) as StyleMemory | undefined;
+  }
+
+  deleteStyleMemory(id: number): boolean {
+    return this.db.prepare('DELETE FROM style_memories WHERE id = ?').run(id).changes > 0;
+  }
+
+  clearStyleMemories(docType: string): number {
+    return this.db.prepare('DELETE FROM style_memories WHERE doc_type = ?').run(docType).changes;
   }
 
   listDrafts(limit = 50): Draft[] {

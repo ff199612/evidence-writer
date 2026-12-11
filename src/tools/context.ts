@@ -39,6 +39,17 @@ export function localHit(
 export interface ToolContext {
   store: Store;
   config: AppConfig;
+  /**
+   * Author's style brief for the selected document type. Optional and ADVISORY:
+   * handlers render it as "the author tends to…", never as a hard rewrite rule.
+   * Built once per call from style_memories; absent when no type is selected.
+   */
+  styleBrief?: {
+    docType: string;
+    text: string;
+    terms: Array<{ from: string; to: string }>;
+    banned: string[];
+  };
 }
 
 export interface ToolDefinition {

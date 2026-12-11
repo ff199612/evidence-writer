@@ -7,6 +7,7 @@ import { fileHash, parseSightings, type Store, type EvidenceCardStatus, type Mcp
 import { evidenceStrength } from '../evidence.js';
 import { DraftShrinkError } from '../draft-guard.js';
 import { diffTexts, diffStats } from '../snapshot-diff.js';
+import { learnFromDraft, learnFromDiffs, buildStyleBrief, type StyleCategory } from '../style-memory.js';
 import type { AppConfig } from '../config.js';
 import {
   runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb,
@@ -265,7 +266,21 @@ export function createWebApp(
     if (!tool) throw new HttpError(404, `Unknown tool: ${name}`);
     const parsed = tool.schema.parse(args);
     try {
-      const result = await tool.handler(parsed, { store, config });
+      // Style is read from the ORIGINAL args, not `parsed`: docType is a
+      // cross-cutting concern and is deliberately absent from individual tool
+      // schemas so one selector governs every writing/proofreading tool.
+      const docType = typeof args.docType === 'string' ? args.docType.trim() : '';
+      const styleCtx = docType ? (() => {
+        const entries = store.listStyleMemories(docType);
+        const brief = buildStyleBrief(entries);
+        if (brief.empty) return undefined;
+        return {
+          docType, text: brief.text,
+          terms: brief.terms.map((t) => ({ from: t.from, to: t.to })),
+          banned: brief.banned,
+        };
+      })() : undefined;
+      const result = await tool.handler(parsed, { store, config, ...(styleCtx ? { styleBrief: styleCtx } : {}) });
       return stripSelfRef(result);
     } catch (error) {
       // Tool messages are written for humans (missing library, unreadable PDF, …):
@@ -904,6 +919,91 @@ export function createWebApp(
       baselineId: all[0]?.id ?? null,
       snapshotCount: all.length,
     });
+  }));
+
+  // ── Style memory ──────────────────────────────────────────────────────────
+  // Documents the author's wording habits per document type. Kept out of the
+  // evidence/libraries tables on purpose (see style_memories schema comment).
+  const STYLE_CATEGORIES: StyleCategory[] = ['term', 'banned', 'sentence', 'example'];
+
+  app.get('/api/style-memories', wrap(async (req, res) => {
+    const docType = typeof req.query.docType === 'string' ? req.query.docType : undefined;
+    const categoryRaw = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const category = STYLE_CATEGORIES.find((c) => c === categoryRaw);
+    res.json({
+      ok: true,
+      types: store.listStyleDocTypes(),
+      entries: store.listStyleMemories(docType, category),
+    });
+  }));
+
+  /** Learn rules from one approved manuscript, folded into a document type. */
+  app.post('/api/style-memories/learn', wrap(async (req, res) => {
+    const docType = String(req.body?.docType ?? '').trim();
+    if (!docType) throw new HttpError(400, '缺少 docType（文稿类型）');
+    const text = String(req.body?.text ?? '');
+    if (text.trim().length < 120) throw new HttpError(400, '成稿太短，至少需要 120 字才能提取风格');
+    const label = String(req.body?.label ?? '').slice(0, 120);
+    const learned = learnFromDraft(text, label);
+    let written = 0;
+    for (const entry of learned) {
+      if (store.upsertStyleMemory({
+        docType, category: entry.category, surface: entry.surface, value: entry.value,
+        source: entry.source, sourceLabel: entry.sourceLabel, weight: entry.weight,
+      })) written++;
+    }
+    res.json({ ok: true, docType, learned: learned.length, written, sample: learned.slice(0, 8) });
+  }));
+
+  /** Learn from the author's own edits (P0-2 timeline hops where by === 'human'). */
+  app.post('/api/style-memories/learn-edits', wrap(async (req, res) => {
+    const docType = String(req.body?.docType ?? '').trim();
+    if (!docType) throw new HttpError(400, '缺少 docType（文稿类型）');
+    const changes = Array.isArray(req.body?.changes) ? req.body.changes : [];
+    const label = String(req.body?.label ?? '').slice(0, 120);
+    const learned = learnFromDiffs(changes, label);
+    let written = 0;
+    for (const entry of learned) {
+      if (store.upsertStyleMemory({
+        docType, category: entry.category, surface: entry.surface, value: entry.value,
+        source: entry.source, sourceLabel: entry.sourceLabel, weight: entry.weight,
+      })) written++;
+    }
+    res.json({ ok: true, docType, learned: learned.length, written, sample: learned.slice(0, 8) });
+  }));
+
+  /** Hand-enter or correct one rule. Manual rules outrank auto-learned ones. */
+  app.post('/api/style-memories', wrap(async (req, res) => {
+    const docType = String(req.body?.docType ?? '').trim();
+    const category = STYLE_CATEGORIES.find((c) => c === req.body?.category);
+    const surface = String(req.body?.surface ?? '').trim();
+    if (!docType || !category || !surface) {
+      throw new HttpError(400, '需要 docType、category（term/banned/sentence/example）与 surface');
+    }
+    const entry = store.upsertStyleMemory({
+      docType, category, surface,
+      value: String(req.body?.value ?? ''),
+      source: 'manual',
+      sourceLabel: String(req.body?.label ?? '手工维护').slice(0, 120),
+      weight: 5,
+    });
+    if (!entry) throw new HttpError(400, '无法保存该词条');
+    res.json({ ok: true, entry });
+  }));
+
+  app.delete('/api/style-memories/:id', wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, '无效的 id');
+    res.json({ ok: true, deleted: store.deleteStyleMemory(id) });
+  }));
+
+  /** Compact brief for injection. Advisory by contract — never an instruction to rewrite. */
+  app.post('/api/style-memories/brief', wrap(async (req, res) => {
+    const docType = String(req.body?.docType ?? '').trim();
+    if (!docType) { res.json({ ok: true, docType: '', brief: { text: '', empty: true }, entries: 0 }); return; }
+    const entries = store.listStyleMemories(docType);
+    const brief = buildStyleBrief(entries);
+    res.json({ ok: true, docType, brief, entries: entries.length });
   }));
 
   app.post('/api/client-log', wrap(async (req, res) => {

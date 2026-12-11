@@ -9,6 +9,7 @@ import { z } from 'zod';
 import type { Store } from './db.js';
 import type { AppConfig } from './config.js';
 import { tools, findTool } from './tools/registry.js';
+import { buildStyleBrief } from './style-memory.js';
 
 export function createServer(store: Store, config: AppConfig): Server {
   const server = new Server(
@@ -33,8 +34,20 @@ export function createServer(store: Store, config: AppConfig): Server {
       };
     }
     try {
-      const args = tool.schema.parse(request.params.arguments ?? {});
-      const result = await tool.handler(args, { store, config });
+      const rawArgs = (request.params.arguments ?? {}) as Record<string, unknown>;
+      const args = tool.schema.parse(rawArgs);
+      const docType = typeof rawArgs.docType === 'string' ? rawArgs.docType.trim() : '';
+      const brief = docType ? buildStyleBrief(store.listStyleMemories(docType)) : null;
+      const result = await tool.handler(args, {
+        store, config,
+        ...(brief && !brief.empty ? {
+          styleBrief: {
+            docType, text: brief.text,
+            terms: brief.terms.map((t) => ({ from: t.from, to: t.to })),
+            banned: brief.banned,
+          },
+        } : {}),
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };

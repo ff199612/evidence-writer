@@ -258,11 +258,12 @@ Rules:
 
 export const ASK_SYSTEM = `You are a research assistant answering questions about a manuscript. Use ONLY the numbered evidence passages supplied by the user.
 Return STRICT JSON only, no markdown fences, with this shape:
-{"answer":"Chinese answer","evidence":[{"passageId":123,"quote":"verbatim excerpt"}]}
+{"answer":"Chinese answer","evidence":[{"passageId":123,"quote":"verbatim excerpt"}],"styleNote":"optional short advisory"}
 Rules:
 - passageId and quote MUST come from the supplied passages; never invent either.
 - If the passages do not answer the question, say so plainly and return an empty evidence array.
-- Keep the answer concise and directly useful for academic writing.`;
+- Keep the answer concise and directly useful for academic writing.
+- "styleNote" is OPTIONAL and only used when an author style brief is supplied. Put ONE short Chinese sentence there noting where your wording differs from the author's recorded habit, so they can decide whether to keep yours. Never rewrite the answer to force style; the note is advice the author may ignore. Omit it entirely when there is nothing to note.`;
 
 export const POLISH_SYSTEM = `You are an academic writing editor. Polish the supplied paragraph WITHOUT changing its factual commitments beyond the supplied evidence.
 Return STRICT JSON only, no markdown fences, with this shape:
@@ -301,9 +302,36 @@ Rules:
  * inventing a stylistic preference: a proofread that reports something in every
  * sentence trains the author to ignore all of it.
  */
+/**
+ * Author style brief, appended to system prompts when a document type is
+ * selected. Deliberately phrased as OBSERVATION + suggestion, never instruction:
+ * the author chose the type to nudge tone, not to hand the model a rewrite rule.
+ * Models are told a style mismatch is a `style` issue (advisory) and that an
+ * empty list is still correct — style must not manufacture work.
+ */
+export function styleAdvisoryBlock(brief: {
+  docType: string;
+  text: string;
+  terms?: Array<{ from: string; to: string }>;
+  banned?: string[];
+} | undefined): string {
+  if (!brief || !brief.text) return '';
+  return [
+    '',
+    `AUTHOR STYLE MEMORY — document type: ${brief.docType} (ADVISORY, not a rule).`,
+    'This is what the author habitually writes in THIS type of document. It is a preference to align with, NOT a correction to enforce:',
+    brief.text,
+    'How to use it:',
+    '- If a span departs from a recorded preference AND the change is a genuine improvement, report it as kind="style", severity="low", with "original" copied verbatim and "suggestion" as a drop-in replacement matching the author\'s habit.',
+    '- A recorded `banned` phrase used in the text may be reported as kind="style" only when a natural, concrete replacement exists. Do not flag it merely for appearing.',
+    '- The author decides whether to accept every style issue; do not treat these as defects and do not fill the list just to use the memory. If nothing genuinely departs, report none.',
+    '- Never let style override factual accuracy, political/professional formulations, or the author\'s deliberate terminology.',
+  ].join('\n');
+}
+
 export const PROOFREAD_SYSTEM = `You are a Chinese-language proofreader for a bank office's formal writing (公文、报告、材料).
 Find defects in the WRITING, not disagreements of fact. Return STRICT JSON only, no markdown fences:
-{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency|filler|redundancy","severity":"high|medium|low","original":"the exact offending text, copied verbatim from the input","suggestion":"the corrected replacement for that span","reason":"one short sentence, Chinese","explain":"why it matters, Chinese, optional"}],
+{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency|filler|redundancy|style","severity":"high|medium|low","original":"the exact offending text, copied verbatim from the input","suggestion":"the corrected replacement for that span","reason":"one short sentence, Chinese","explain":"why it matters, Chinese, optional"}],
  "suspectTerms":[{"term":"the phrase, copied verbatim","suggest":"standard alternative, Chinese, empty if unknown","note":"why you suspect it, Chinese"}]}
 Rules:
 - "original" MUST be copied character-for-character from the input. Never paraphrase, never normalise punctuation, never trim. If you cannot copy it exactly, do not report it.
@@ -328,7 +356,7 @@ Rules:
 
 export const PROOFREAD_DOCUMENT_SYSTEM = `You are a Chinese-language proofreader. You are given ONE paragraph that is part of a longer document, plus a short note of what came before and after.
 Return STRICT JSON only, no markdown fences:
-{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency|filler|redundancy","severity":"high|medium|low","original":"exact offending text from the paragraph","suggestion":"corrected replacement","reason":"one short sentence, Chinese"}],
+{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency|filler|redundancy|style","severity":"high|medium|low","original":"exact offending text from the paragraph","suggestion":"corrected replacement","reason":"one short sentence, Chinese"}],
  "suspectTerms":[{"term":"the phrase, copied verbatim","suggest":"standard alternative, Chinese, empty if unknown","note":"why you suspect it, Chinese"}],
  "structures":[{"kind":"reorder|merge|split|move|cut","anchor":"exact text from this paragraph that identifies the place","suggestion":"a short instruction in Chinese, NOT replacement text","reason":"one short sentence, Chinese","severity":"high|medium|low"}]}
 Rules:

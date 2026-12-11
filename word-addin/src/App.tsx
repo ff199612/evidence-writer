@@ -5,7 +5,8 @@ import {
   setSuggestionStatus,
   verifyClaim, continueText,
   recordSnapshot, snapshotTimeline,
-  type ProjectView, type VerifyOptions, type SnapshotTimeline,
+  listStyleMemories, learnStyleFromDraft, styleBrief,
+  type ProjectView, type VerifyOptions, type SnapshotTimeline, type StyleMemoryEntry,
 } from './api';
 import {
   applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost,
@@ -86,7 +87,17 @@ const PROOF_KIND_META: Record<ProofKind, { label: string; icon: string; tone: 'c
   consistency: { label: '前后矛盾',   icon: '≠', tone: 'contradict' },
   filler:      { label: '套话空转',   icon: '空', tone: 'unclear' },
   redundancy:  { label: '冗余重复',   icon: '冗', tone: 'unclear' },
+  style:       { label: '文风建议',   icon: '风', tone: 'unclear' },
 };
+
+/**
+ * Document types the author can select. This is only a label sent to the web
+ * service — all style knowledge lives there, keyed by this exact string, so the
+ * add-in stays a thin client. The list is editable locally; a type with no
+ * memory simply injects nothing.
+ */
+const DEFAULT_DOC_TYPES = ['通用公文', '工作报告', '领导讲话', '信息简报', '调研报告', '会议纪要'];
+const DOC_TYPES_KEY = 'evidence-writer.docTypes';
 
 /** Read-only advice about paragraph organisation. Never an apply button. */
 const STRUCTURE_META: Record<StructureKind, { label: string; icon: string }> = {
@@ -592,6 +603,21 @@ export default function App() {
   const [timeline, setTimeline] = useState<SnapshotTimeline | null>(null);
   const [timelineBusy, setTimelineBusy] = useState(false);
   const [showTimeline, setShowTimeline] = useState(false);
+  // Document type drives style memory. Empty = no style injected. Persisted so
+  // the author picks once per habit, not once per button press.
+  const [docType, setDocType] = useState(() => localStorage.getItem('evidence-writer.docType') ?? '');
+  const [docTypes, setDocTypes] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(DOC_TYPES_KEY) ?? 'null');
+      return Array.isArray(saved) && saved.length ? saved.map(String) : DEFAULT_DOC_TYPES;
+    } catch { return DEFAULT_DOC_TYPES; }
+  });
+  const [showStyle, setShowStyle] = useState(false);
+  const [styleEntries, setStyleEntries] = useState<StyleMemoryEntry[]>([]);
+  const [styleTypes, setStyleTypes] = useState<Array<{ doc_type: string; entries: number }>>([]);
+  const [styleBusy, setStyleBusy] = useState(false);
+  const [styleNote, setStyleNote] = useState('');
+  const [styleDraftText, setStyleDraftText] = useState('');
   const [draftId, setDraftId] = useState<number | undefined>(undefined);
   // Web is on unless the author explicitly turned it off. It used to default to
   // false, so a fresh install silently skipped the web tier even after the server
@@ -626,8 +652,9 @@ export default function App() {
       includeWeb: webEnabled,
       tiers: [...tiers, ...(webEnabled && !tiers.includes('web') ? ['web' as TierKey] : [])],
       ...(scopedDraftId ? { draftId: scopedDraftId } : {}),
+      ...(docType ? { docType } : {}),
     };
-  }, [webEnabled, tiers, draftId, project]);
+  }, [webEnabled, tiers, draftId, project, docType]);
 
   const testConnection = useCallback(async (base?: string) => {
     if (base) {
@@ -837,6 +864,66 @@ export default function App() {
     await refreshTimeline();
   };
 
+  // ── Style memory (web-side) ───────────────────────────────────────────────
+  const selectDocType = (value: string) => {
+    setDocType(value);
+    if (value) localStorage.setItem('evidence-writer.docType', value);
+    else localStorage.removeItem('evidence-writer.docType');
+  };
+
+  const refreshStyle = useCallback(async (type: string) => {
+    setStyleBusy(true);
+    try {
+      const data = await listStyleMemories(type || undefined);
+      setStyleEntries(data.entries ?? []);
+      setStyleTypes(data.types ?? []);
+      // Surface types learned elsewhere (e.g. from the web panel) in the picker.
+      setDocTypes((current) => {
+        const extras = (data.types ?? []).map((t) => t.doc_type).filter((t) => !current.includes(t));
+        return extras.length ? [...current, ...extras] : current;
+      });
+    } catch (cause) { setStyleNote((cause as Error).message); }
+    finally { setStyleBusy(false); }
+  }, []);
+
+  const openStyle = async () => {
+    setShowStyle((v) => !v);
+    setStyleNote('');
+    if (!showStyle) await refreshStyle(docType);
+  };
+
+  /** Learn from the live document text; never reads any file off disk. */
+  const learnFromCurrentDocument = async () => {
+    if (!docType) { setStyleNote('请先选择文稿类型'); return; }
+    if (styleDraftText.trim().length < 120) {
+      setStyleNote('请在下方粘贴一段你认可的定稿（至少 120 字）');
+      return;
+    }
+    setStyleBusy(true); setStyleNote('');
+    try {
+      const label = docIdentity?.title || '定稿';
+      const data = await learnStyleFromDraft(docType, styleDraftText, label);
+      setStyleNote(`已从定稿提取 ${data.learned} 条，写入 ${data.written} 条到「${docType}」。`);
+      await refreshStyle(docType);
+    } catch (cause) { setStyleNote((cause as Error).message); }
+    finally { setStyleBusy(false); }
+  };
+
+  const previewStyleBrief = async () => {
+    if (!docType) { setStyleNote('请先选择文稿类型'); return; }
+    setStyleBusy(true);
+    try {
+      const data = await styleBrief(docType);
+      setStyleNote(data.brief.empty
+        ? `「${docType}」尚无风格记忆，写作时不会注入任何风格建议。`
+        : `当前注入的建议（仅作参考，可忽略）：\n${data.brief.text}`);
+      // The brief and the entry list load on separate paths; keep them in sync
+      // so the panel never shows a populated preview above "no memory yet".
+      void refreshStyle(docType);
+    } catch (cause) { setStyleNote((cause as Error).message); }
+    finally { setStyleBusy(false); }
+  };
+
   const toggleTier = (tier: TierKey) => {
     setTiers((current) => {
       const next = current.includes(tier) ? current.filter((item) => item !== tier) : [...current, tier];
@@ -997,6 +1084,7 @@ export default function App() {
         // are not checked and the UI says so rather than implying they passed.
         includeWeb: webEnabled,
         ...(draftId ? { draftId } : {}),
+        ...(docType ? { docType } : {}),
       });
       if (!response.ok) { setError(response.error || '校对失败'); return; }
       const issues = response.issues ?? [];
@@ -1032,6 +1120,7 @@ export default function App() {
       const response = await proofreadDocument(text, {
         includeWeb: webEnabled,
         ...(draftId ? { draftId } : {}),
+        ...(docType ? { docType } : {}),
       });
       if (!response.ok) { setError(response.error || '全文校对失败'); return; }
       const issues = response.issues ?? [];
@@ -1169,6 +1258,7 @@ export default function App() {
       const data = await polishText(selection, {
         instruction: (directive ?? instruction) || undefined,
         ...(draftId ? { draftId } : {}),
+        ...(docType ? { docType } : {}),
       });
       const text = data.text || '';
       if (!text) { setError(data.error || data.warning || '改写结果为空'); return; }
@@ -1192,7 +1282,10 @@ export default function App() {
     setBusy('continue'); setError(''); setMessage('');
     try {
       const ctx = await getSelectionContext();
-      const data = await continueText(ctx.before || ctx.selection, ctx.after, draftId ? { draftId } : {});
+      const data = await continueText(ctx.before || ctx.selection, ctx.after, {
+        ...(draftId ? { draftId } : {}),
+        ...(docType ? { docType } : {}),
+      });
       if (!data.applied || !data.text) { setError(data.warning || data.error || '续写未通过证据回验，未生成'); return; }
       setResult({ ok: true, claim: ctx.selection, verdict: 'qualify', evidenceCards: data.evidenceCards ?? [] });
       setMessage('续写已生成，请在下方选择插入位置');
@@ -1235,7 +1328,12 @@ export default function App() {
         ? `\n\n（可回验证据 ${count} 条${rejectedCount ? `，剔除 ${rejectedCount} 条无法回验的引用` : ''}）`
         : '';
       const body = data.answer || data.warning || '（无答案）';
-      setMessages((current) => [...current, { role: 'assistant', content: `${body}${suffix}` }]);
+      // Style is a NOTE appended to the answer, never a rewritten answer: the
+      // author keeps the model's words and decides separately whether to align.
+      const styleSuffix = data.styleNote
+        ? `\n\n（文风参考 · ${data.styleDocType || docType}：${data.styleNote}）`
+        : '';
+      setMessages((current) => [...current, { role: 'assistant', content: `${body}${suffix}${styleSuffix}` }]);
       if (count > 0) {
         // Merge, newest first: each question contributes its own evidence and the
         // cards from earlier questions stay inspectable.
@@ -1594,6 +1692,22 @@ export default function App() {
             </button>
           </div>
         </div>
+        {/* Document type is the ONLY style control in the add-in. Selecting one
+            makes the web service inject that type's memory as advice into 校对/问AI/双写. */}
+        <div className="row-tight style-select-row">
+          <label htmlFor="doc-type-select">文稿类型</label>
+          <select
+            id="doc-type-select"
+            value={docType}
+            onChange={(event) => selectDocType(event.target.value)}
+          >
+            <option value="">（不套用风格）</option>
+            {docTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+          </select>
+          <button className="link" onClick={() => void openStyle()}>
+            {showStyle ? '收起风格' : '风格记忆'}
+          </button>
+        </div>
         {showTimeline && (
           <div className="timeline-panel">
             <div className="row-tight">
@@ -1620,6 +1734,48 @@ export default function App() {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+        {showStyle && (
+          <div className="style-panel">
+            <div className="row-tight">
+              <span className="pill">风格记忆 · {docType || '未选类型'}</span>
+              <button className="link" disabled={styleBusy} onClick={() => void refreshStyle(docType)}>刷新</button>
+              <button className="link" disabled={styleBusy || !docType} onClick={() => void previewStyleBrief()}>预览注入的建议</button>
+            </div>
+            <p className="note">
+              风格存在网页端，按文稿类型积累；这里只选择类型。校对/问AI/双写时作为建议注入，
+              改不改由你决定。可粘贴一段你认可的定稿，自动提取术语与文风。
+            </p>
+            <textarea
+              className="style-draft-input"
+              placeholder="粘贴一段你认可的定稿（至少 120 字），从中学习该类型的措辞风格…"
+              value={styleDraftText}
+              onChange={(event) => setStyleDraftText(event.target.value)}
+              rows={4}
+            />
+            <div className="actions wrap">
+              <button disabled={styleBusy || !docType} onClick={() => void learnFromCurrentDocument()}>
+                {styleBusy ? '处理中…' : '从定稿学习'}
+              </button>
+            </div>
+            {styleNote && <pre className="style-note">{styleNote}</pre>}
+            {styleEntries.length === 0 ? (
+              <p className="note">该类型还没有风格记忆。可从定稿学习，或在网页端手工维护词条。</p>
+            ) : (
+              <div className="style-entry-list">
+                {styleEntries.map((entry) => (
+                  <div key={entry.id} className="style-entry">
+                    <span className={`style-cat cat-${entry.category}`}>{
+                      { term: '用语', banned: '禁用', sentence: '句法', example: '例句' }[entry.category]
+                    }</span>
+                    <span className="style-surface" title={entry.surface}>{entry.surface}</span>
+                    {entry.value && <span className="style-value">{entry.value}</span>}
+                    <span className="style-src">{entry.source === 'manual' ? '手工' : entry.source === 'diff' ? '手改' : '定稿'}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
         {showProject && (

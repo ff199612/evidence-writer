@@ -10,7 +10,7 @@
 import { chatJson, checkModelConfig } from '../../model.js';
 import type { ToolDefinition } from '../context.js';
 import { proofreadDocumentSchema, proofreadSchema, type ProofreadKind } from '../schema.js';
-import { PROOFREAD_DOCUMENT_SYSTEM, PROOFREAD_SYSTEM, assertQuota, modelMeta, recordModelUsage } from '../prompting.js';
+import { PROOFREAD_DOCUMENT_SYSTEM, PROOFREAD_SYSTEM, assertQuota, modelMeta, recordModelUsage, styleAdvisoryBlock } from '../prompting.js';
 import { checkFormulations } from '../formulation.js';
 
 /** Human labels for the card header. Kept here so client and server agree. */
@@ -24,6 +24,7 @@ export const PROOFREAD_KIND_LABEL: Record<ProofreadKind, string> = {
   consistency: '前后矛盾',
   filler: '套话空转',
   redundancy: '冗余重复',
+  style: '文风建议',
 };
 
 /**
@@ -277,7 +278,7 @@ export const proofreadTextTool: ToolDefinition = {
     ].filter(Boolean).join('\n\n');
 
     const { data, result } = await chatJson<{ issues?: RawIssue[]; suspectTerms?: Array<{ term?: string; suggest?: string }> }>(ctx.config, [
-      { role: 'system', content: PROOFREAD_SYSTEM },
+      { role: 'system', content: PROOFREAD_SYSTEM + styleAdvisoryBlock(ctx.styleBrief) },
       { role: 'user', content: userContent },
     ], { temperature: 0.1 });
     recordModelUsage(ctx, 'proofread_text', result, parsed.draftId);
@@ -339,7 +340,7 @@ export const proofreadDocumentTool: ToolDefinition = {
           suspectTerms?: Array<{ term?: string; suggest?: string }>;
           structures?: Array<Record<string, unknown>>;
         }>(ctx.config, [
-          { role: 'system', content: PROOFREAD_DOCUMENT_SYSTEM },
+          { role: 'system', content: PROOFREAD_DOCUMENT_SYSTEM + styleAdvisoryBlock(ctx.styleBrief) },
           { role: 'user', content: [
             `PARAGRAPH (index ${index + 1} of ${paragraphs.length}):\n${para.text}`,
             before ? `PREVIOUS PARAGRAPH (context only):\n${before}` : '',

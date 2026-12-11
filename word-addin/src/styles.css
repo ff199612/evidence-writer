@@ -2028,3 +2028,95 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   text-decoration: line-through;
   border-radius: 2px;
 }
+
+/* ── Document type + style memory ────────────────────────────────────────── */
+/* The single style control in the add-in. Muted so it reads as a lens on the
+   writing, not another action that competes with 核验/校对/问AI. */
+.style-select-row {
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 4px;
+  padding: 6px 9px;
+  border: 1px solid #e8e2d6;
+  border-radius: 6px;
+  background: #fcfbf7;
+}
+.style-select-row label { font-size: 12px; color: #6b655c; }
+.style-select-row select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px;
+  font-size: 12px;
+  border: 1px solid #d9d2c4;
+  border-radius: 5px;
+  background: #fff;
+  color: #33302b;
+}
+.style-panel {
+  border: 1px solid #e5ded2;
+  border-radius: 7px;
+  margin: 8px 0;
+  padding: 9px 11px;
+  background: #fdfcf9;
+}
+.style-panel .note { margin: 6px 0; }
+.style-draft-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 6px 0;
+  padding: 7px 9px;
+  font-size: 12px;
+  line-height: 1.6;
+  border: 1px solid #d9d2c4;
+  border-radius: 5px;
+  resize: vertical;
+}
+.style-note {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #f4f1ea;
+  border-left: 3px solid #b8ae9c;
+  border-radius: 4px;
+  color: #4b4750;
+}
+.style-entry-list { margin-top: 8px; max-height: 220px; overflow-y: auto; }
+.style-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 4px 2px;
+  border-bottom: 1px dashed #eee8dc;
+  font-size: 12px;
+}
+.style-cat {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: #eef2f5;
+  color: #4a5b6b;
+}
+.style-cat.cat-banned { background: #f9e6e3; color: #9c2b1e; }
+.style-cat.cat-sentence { background: #f2ecdf; color: #6b5a35; }
+.style-cat.cat-example { background: #e9f3ec; color: #2f6b45; }
+.style-surface {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #33302b;
+}
+.style-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7a7368;
+}
+.style-src { flex: 0 0 auto; font-size: 11px; color: #a49e92; }

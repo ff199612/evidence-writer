@@ -11,7 +11,7 @@ import { escapeFtsQuery, headingForCitation } from '../chunking.js';
 import { collectEvidence, defaultTiers, resolveLocalLibraryIds } from '../retrieval.js';
 import type { RetrievalTrace } from '../retrieval.js';
 import { classifyEpistemicStatus, downgradeSelfReference, extractConditions, markSelfReference } from '../verification.js';
-import { ASK_SYSTEM, AUTOCOMPLETE_SYSTEM, CONTINUE_SYSTEM, COWRITE_SYSTEM, DRAFT_SYSTEM, POLISH_SYSTEM, assertQuota, cardsFromCitations, evidenceBlock, modelMeta, publicCard, recordModelUsage } from '../prompting.js';
+import { ASK_SYSTEM, AUTOCOMPLETE_SYSTEM, CONTINUE_SYSTEM, COWRITE_SYSTEM, DRAFT_SYSTEM, POLISH_SYSTEM, assertQuota, cardsFromCitations, evidenceBlock, modelMeta, publicCard, recordModelUsage, styleAdvisoryBlock } from '../prompting.js';
 
 export const draftWithEvidenceTool: ToolDefinition = {
     name: 'draft_with_evidence',
@@ -296,8 +296,9 @@ export const askWithContextTool: ToolDefinition = {
       const { data, result } = await chatJson<{
         answer?: string;
         evidence?: unknown;
+        styleNote?: string;
       }>(ctx.config, [
-        { role: 'system', content: ASK_SYSTEM },
+        { role: 'system', content: ASK_SYSTEM + styleAdvisoryBlock(ctx.styleBrief) },
         ...(parsed.messages ?? []),
         { role: 'user', content: userContent },
       ], { temperature: 0.1 });
@@ -334,6 +335,9 @@ export const askWithContextTool: ToolDefinition = {
         }),
         rejected: validation.rejected,
         warning,
+        ...(ctx.styleBrief && data.styleNote?.trim()
+          ? { styleNote: data.styleNote.trim(), styleDocType: ctx.styleBrief.docType }
+          : {}),
         search,
         model: modelMeta(result),
       };

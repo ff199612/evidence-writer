@@ -46,7 +46,7 @@ describe('proofread issues are anchored to the manuscript', () => {
 
   it('drops an unknown kind rather than inventing a label for it', () => {
     const { issues, dropped } = normalizeIssues({
-      issues: [{ kind: 'style', original: '规订', suggestion: '规定' }],
+      issues: [{ kind: 'not_a_real_kind', original: '规订', suggestion: '规定' }],
     }, TEXT);
 
     expect(issues).toHaveLength(0);
@@ -120,7 +120,7 @@ describe('proofreading only reports defects', () => {
 
   it('labels every kind the schema allows, so no card renders an enum', () => {
     const labelValues = Object.values(PROOFREAD_KIND_LABEL);
-    expect(labelValues).toHaveLength(9); // 7 hard defects + filler + redundancy
+    expect(labelValues).toHaveLength(10); // 7 hard defects + filler + redundancy + style
     for (const label of labelValues) expect(label).not.toMatch(/^[a-z]+$/);
   });
 });

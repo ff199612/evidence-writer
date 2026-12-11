@@ -297,6 +297,7 @@ export const PROOFREAD_KINDS = [
   'consistency', // 同文内前后表述矛盾
   'filler',      // 套话、空转、无信息量的过渡（建议删，非缺陷）
   'redundancy',  // 同义反复、可整句删去而不损内容（建议删，非缺陷）
+  'style',       // 与此文稿类型的作者文风不符（建议，非缺陷；来自风格记忆）
 ] as const;
 
 export type ProofreadKind = typeof PROOFREAD_KINDS[number];
@@ -306,7 +307,7 @@ export const proofreadSchema = z.object({
     .describe('Text to proofread (the selection, or one paragraph)'),
   contextBefore: z.string().max(8_000).default('').describe('Read-only preceding text, for consistency checks'),
   contextAfter: z.string().max(8_000).default('').describe('Read-only following text, for consistency checks'),
-  kinds: z.array(z.enum(PROOFREAD_KINDS)).max(9).optional()
+  kinds: z.array(z.enum(PROOFREAD_KINDS)).max(10).optional()
     .describe('Restrict which classes of problem to report; omit for all'),
   // Same name and meaning as verify_claim's switch, so one setting governs both:
   // whether authoritative web sources may be consulted at all.
@@ -318,7 +319,7 @@ export const proofreadSchema = z.object({
 /** Whole-document proofread: splits paragraphs and reports per-paragraph issues. */
 export const proofreadDocumentSchema = z.object({
   text: z.string().min(1).max(200_000),
-  kinds: z.array(z.enum(PROOFREAD_KINDS)).max(9).optional(),
+  kinds: z.array(z.enum(PROOFREAD_KINDS)).max(10).optional(),
   maxParagraphs: z.number().int().min(1).max(80).default(40),
   includeWeb: z.boolean().optional(),
   draftId: z.number().int().positive().optional(),

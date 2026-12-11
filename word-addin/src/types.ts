@@ -163,6 +163,9 @@ export interface AskResponse {
   evidenceCards?: EvidenceCardView[];
   warning?: string;
   rejected?: unknown[];
+  /** Optional advisory note comparing the answer's wording with the author's style memory. */
+  styleNote?: string;
+  styleDocType?: string;
 }
 
 export interface DraftResponse {
@@ -247,10 +250,10 @@ export type ConflictAction =
 /** Defect classes, mirroring PROOFREAD_KINDS on the server. */
 export type ProofKind =
   | 'typo' | 'grammar' | 'punct' | 'wording' | 'number' | 'quote' | 'consistency'
-  | 'filler' | 'redundancy';
+  | 'filler' | 'redundancy' | 'style';
 
-/** Kinds that are optional cuts, shown in a separate "建议删" column. */
-export const SOFT_PROOF_KINDS: ProofKind[] = ['filler', 'redundancy'];
+/** Kinds that are advisory, shown in a separate folded column. Style is advice about the author's habitual wording, not a defect. */
+export const SOFT_PROOF_KINDS: ProofKind[] = ['filler', 'redundancy', 'style'];
 
 export function isSoftProofKind(kind: ProofKind): boolean {
   return SOFT_PROOF_KINDS.includes(kind);

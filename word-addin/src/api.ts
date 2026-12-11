@@ -59,6 +59,7 @@ export interface VerifyOptions {
   includeWeb?: boolean;
   tiers?: string[];
   draftId?: number;
+  docType?: string;
 }
 
 export function verifyClaim(claim: string, options: VerifyOptions = {}): Promise<VerifyResponse> {
@@ -93,7 +94,7 @@ export function verifyDocument(
  */
 export function proofreadText(
   text: string,
-  options: { contextBefore?: string; contextAfter?: string; kinds?: ProofKind[]; includeWeb?: boolean; draftId?: number } = {},
+  options: { contextBefore?: string; contextAfter?: string; kinds?: ProofKind[]; includeWeb?: boolean; draftId?: number; docType?: string } = {},
 ): Promise<ProofreadResponse> {
   return request<ProofreadResponse>('/api/proofread', {
     method: 'POST',
@@ -104,7 +105,7 @@ export function proofreadText(
 /** Proofread every paragraph of the manuscript in one call. */
 export function proofreadDocument(
   text: string,
-  options: { kinds?: ProofKind[]; maxParagraphs?: number; includeWeb?: boolean; draftId?: number } = {},
+  options: { kinds?: ProofKind[]; maxParagraphs?: number; includeWeb?: boolean; draftId?: number; docType?: string } = {},
 ): Promise<ProofreadResponse> {
   return request<ProofreadResponse>('/api/proofread-document', {
     method: 'POST',
@@ -146,14 +147,14 @@ export function searchTiered(query: string, options: { tiers?: string[]; limit?:
   return request<TieredResult>(`/api/search/tiered?${params.toString()}`);
 }
 
-export function polishText(text: string, options: { instruction?: string; draftId?: number } = {}): Promise<PolishResponse> {
+export function polishText(text: string, options: { instruction?: string; draftId?: number; docType?: string } = {}): Promise<PolishResponse> {
   return request<PolishResponse>('/api/polish', {
     method: 'POST',
     body: JSON.stringify({ text, ...options }),
   });
 }
 
-export function continueText(contextBefore: string, contextAfter: string, options: { draftId?: number } = {}): Promise<ContinueResponse> {
+export function continueText(contextBefore: string, contextAfter: string, options: { draftId?: number; docType?: string } = {}): Promise<ContinueResponse> {
   return request<ContinueResponse>('/api/continue', {
     method: 'POST',
     body: JSON.stringify({ contextBefore, contextAfter, ...options }),
@@ -167,6 +168,7 @@ export interface CowriteOptions {
   contextAfter?: string;
   mode?: 'replace' | 'insert_after' | 'insert_before' | 'append';
   draftId?: number;
+  docType?: string;
 }
 
 export function cowrite(options: CowriteOptions): Promise<CowriteResponse> {
@@ -176,14 +178,14 @@ export function cowrite(options: CowriteOptions): Promise<CowriteResponse> {
   });
 }
 
-export function askQuestion(question: string, options: { selectionText?: string; messages?: AskMessage[]; draftId?: number; tiers?: string[]; includeWeb?: boolean } = {}): Promise<AskResponse> {
+export function askQuestion(question: string, options: { selectionText?: string; messages?: AskMessage[]; draftId?: number; tiers?: string[]; includeWeb?: boolean; docType?: string } = {}): Promise<AskResponse> {
   return request<AskResponse>('/api/ask', {
     method: 'POST',
     body: JSON.stringify({ question, ...options }),
   });
 }
 
-export function generateDraft(topic: string, options: { instruction?: string; draftId?: number } = {}): Promise<DraftResponse> {
+export function generateDraft(topic: string, options: { instruction?: string; draftId?: number; docType?: string } = {}): Promise<DraftResponse> {
   return request<DraftResponse>('/api/draft', {
     method: 'POST',
     body: JSON.stringify({
@@ -311,5 +313,79 @@ export function snapshotTimeline(docKey: string, currentText?: string): Promise<
   return request('/api/snapshots/timeline', {
     method: 'POST',
     body: JSON.stringify({ docKey, ...(currentText != null ? { currentText } : {}) }),
+  });
+}
+
+// ── Style memory (web-side) ─────────────────────────────────────────────────
+// The add-in owns no style data. It only names a document type; the web service
+// keeps the memory and injects the advisory brief into every writing tool.
+
+export interface StyleMemoryEntry {
+  id: number;
+  doc_type: string;
+  category: 'term' | 'banned' | 'sentence' | 'example';
+  surface: string;
+  value: string;
+  source: 'manual' | 'draft' | 'diff';
+  source_label: string;
+  weight: number;
+  created_at: string;
+}
+
+export interface StyleMemoriesResponse {
+  ok: boolean;
+  types: Array<{ doc_type: string; entries: number; updated_at: string }>;
+  entries: StyleMemoryEntry[];
+}
+
+export function listStyleMemories(docType?: string): Promise<StyleMemoriesResponse> {
+  const q = docType ? `?docType=${encodeURIComponent(docType)}` : '';
+  return request(`/api/style-memories${q}`);
+}
+
+export function learnStyleFromDraft(
+  docType: string,
+  text: string,
+  label = '',
+): Promise<{ ok: boolean; learned: number; written: number; sample: StyleMemoryEntry[] }> {
+  return request('/api/style-memories/learn', {
+    method: 'POST',
+    body: JSON.stringify({ docType, text, label }),
+  });
+}
+
+export function learnStyleFromEdits(
+  docType: string,
+  changes: Array<{ by: string; segments: Array<{ op: string; text: string }> }>,
+  label = '',
+): Promise<{ ok: boolean; learned: number; written: number; sample: StyleMemoryEntry[] }> {
+  return request('/api/style-memories/learn-edits', {
+    method: 'POST',
+    body: JSON.stringify({ docType, changes, label }),
+  });
+}
+
+export function addStyleMemory(input: {
+  docType: string;
+  category: StyleMemoryEntry['category'];
+  surface: string;
+  value?: string;
+  label?: string;
+}): Promise<{ ok: boolean; entry: StyleMemoryEntry }> {
+  return request('/api/style-memories', { method: 'POST', body: JSON.stringify(input) });
+}
+
+export function deleteStyleMemory(id: number): Promise<{ ok: boolean; deleted: boolean }> {
+  return request(`/api/style-memories/${id}`, { method: 'DELETE' });
+}
+
+export function styleBrief(docType: string): Promise<{
+  ok: boolean;
+  docType: string;
+  brief: { text: string; empty: boolean; terms: Array<{ from: string; to: string }>; banned: string[] };
+}> {
+  return request('/api/style-memories/brief', {
+    method: 'POST',
+    body: JSON.stringify({ docType }),
   });
 }
