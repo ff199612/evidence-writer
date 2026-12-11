@@ -26,6 +26,7 @@ chi_sim.traineddata
 # Secrets and local overrides
 .env
 .env.*
+!.env.example
 *.local
 
 # Editor / OS noise
