@@ -4,14 +4,15 @@ import {
   getWebSearchStatus, polishText, proofreadDocument, proofreadText, resolveProject, searchTiered, setApiBase,
   setSuggestionStatus,
   verifyClaim, continueText,
-  type ProjectView, type VerifyOptions,
+  recordSnapshot, snapshotTimeline,
+  type ProjectView, type VerifyOptions, type SnapshotTimeline,
 } from './api';
 import {
   applyWrite, caretParagraphText, clearMarks, ensureWord, getDocumentIdentity, getDocumentText, getHost,
   getSelectionContext,
   getSelectionText, markSelection, mountPlainDocument, onPlainSelectionChange,
   replaceSelectionIfUnchanged,
-  replaceTextInDocument,
+  replaceTextInDocument, setWriteSnapshotHook,
   type HostKind, type MarkupRecord, type WriteMode,
 } from './word';
 import type {
@@ -588,6 +589,9 @@ export default function App() {
   const [docIdentity, setDocIdentity] = useState<{ path: string; title: string } | null>(null);
   const [projectBusy, setProjectBusy] = useState(false);
   const [projectNote, setProjectNote] = useState('');
+  const [timeline, setTimeline] = useState<SnapshotTimeline | null>(null);
+  const [timelineBusy, setTimelineBusy] = useState(false);
+  const [showTimeline, setShowTimeline] = useState(false);
   const [draftId, setDraftId] = useState<number | undefined>(undefined);
   // Web is on unless the author explicitly turned it off. It used to default to
   // false, so a fresh install silently skipped the web tier even after the server
@@ -735,6 +739,47 @@ export default function App() {
     }
   }, [hostKind]);
 
+  /* ---- Version snapshots -----------------------------------------------
+   * Every AI write is bracketed by a pre-ai and an ai snapshot (wired in word.ts).
+   * Opening a document lays down a human baseline. The delta after the last ai
+   * snapshot is the author's own hand — previously discarded, now reviewable.
+   */
+  const snapshotKeyRef = useRef('');
+  const snapshotDraftRef = useRef<number | null>(null);
+
+  /** Stable document key: full path in Word, a sandbox-scoped key otherwise. */
+  const docKeyOf = (identity: { path: string; title: string } | null): string => {
+    if (!identity) return '';
+    return identity.path || `sandbox:${identity.title || 'doc'}`;
+  };
+
+  /** Capture the current body as a snapshot. Never throws into the caller. */
+  const writeSnapshot = useCallback(async (origin: 'ai' | 'human' | 'pre-ai', reason: string) => {
+    const docKey = snapshotKeyRef.current;
+    if (!docKey || hostKind === 'none') return;
+    try {
+      const content = await getDocumentText();
+      if (!content) return;
+      await recordSnapshot({
+        docKey,
+        title: docIdentity?.title ?? '',
+        content,
+        origin,
+        reason,
+        draftId: snapshotDraftRef.current,
+      });
+    } catch {
+      // Snapshots are advisory; a missing service must not disturb the session.
+    }
+  }, [hostKind, docIdentity?.title]);
+
+  // Register the write hook once. It reads refs, not state, so it always sees the
+  // current document even though the hook function itself is installed for good.
+  useEffect(() => {
+    setWriteSnapshotHook((phase, reason) => writeSnapshot(phase, reason));
+    return () => setWriteSnapshotHook(null);
+  }, [writeSnapshot]);
+
   /**
    * Read the open document's identity and look up (never create) its project.
    *
@@ -747,18 +792,50 @@ export default function App() {
     try {
       const identity = await getDocumentIdentity();
       setDocIdentity(identity);
+      snapshotKeyRef.current = docKeyOf(identity);
       const result = await resolveProject({
         ...(identity.path ? { sourcePath: identity.path } : {}),
         ...(identity.title ? { title: identity.title } : {}),
         create: false,
       });
       setProject(result.project ?? null);
+      snapshotDraftRef.current = result.project?.id ?? null;
+      // Opening baseline: the state the author starts from. Deduped server-side,
+      // so reopening an unchanged document adds nothing.
+      void writeSnapshot('human', 'open');
     } catch (cause) {
       setProjectNote((cause as Error).message);
     }
-  }, [hostKind]);
+  }, [hostKind, writeSnapshot]);
 
   useEffect(() => { void refreshProject(); }, [refreshProject]);
+
+  /**
+   * Build the attribution timeline. The current live body is sent so the last
+   * (uncommitted) stretch — the author's hand since the final AI write — shows up
+   * as a red hop even before any explicit snapshot is taken.
+   */
+  const refreshTimeline = useCallback(async (): Promise<SnapshotTimeline | null> => {
+    const docKey = snapshotKeyRef.current;
+    if (!docKey || hostKind === 'none') { setTimeline({ ok: true, changes: [], baselineId: null, snapshotCount: 0 }); return null; }
+    setTimelineBusy(true);
+    try {
+      const currentText = await getDocumentText().catch(() => '');
+      const data = await snapshotTimeline(docKey, currentText || undefined);
+      setTimeline(data);
+      return data;
+    } catch (cause) {
+      setError((cause as Error).message);
+      return null;
+    } finally { setTimelineBusy(false); }
+  }, [hostKind]);
+
+  /** Open the review panel and populate it in one step. */
+  const openTimeline = async () => {
+    setShowTimeline(true);
+    setError('');
+    await refreshTimeline();
+  };
 
   const toggleTier = (tier: TierKey) => {
     setTiers((current) => {
@@ -1506,11 +1583,45 @@ export default function App() {
             {project
               ? <span className="pill on">{`已关联 · ${project.documentCount} 篇`}</span>
               : <span className="pill">未关联</span>}
+            <button
+              className="link"
+              disabled={hostKind === 'none' || timelineBusy}
+              title="查看 AI 写入与你的手改分别改了什么"
+              onClick={() => void openTimeline()}
+            >{timelineBusy ? '对比中…' : '版本对比'}</button>
             <button className="link" onClick={() => setShowProject((value) => !value)}>
               {showProject ? '收起' : '详情'}
             </button>
           </div>
         </div>
+        {showTimeline && (
+          <div className="timeline-panel">
+            <div className="row-tight">
+              <span className="note">红色＝你手改 · 绿色＝AI 写入 · 同一处修改前后对照</span>
+              <button className="link" onClick={() => void refreshTimeline()}>刷新</button>
+              <button className="link" onClick={() => setShowTimeline(false)}>收起</button>
+            </div>
+            {timeline && timeline.changes.length === 0 && (
+              <p className="note">还没有版本记录。AI 写入或你手动改过正文后，这里会逐段显示改了什么。</p>
+            )}
+            {timeline?.changes.map((change, index) => (
+              <div key={`${change.fromId}-${change.toId}-${index}`} className={`timeline-hop ${change.by}`}>
+                <div className="timeline-hop-head">
+                  <span className="pill">{change.by === 'ai' ? 'AI 写入' : '你手改'}</span>
+                  <span className="note">
+                    +{change.stats.added} / −{change.stats.removed} 字
+                    {change.reason ? ` · ${change.reason}` : ''}
+                  </span>
+                </div>
+                <div className="timeline-diff">
+                  {change.segments.filter((seg) => seg.op !== 'equal').map((seg, si) => (
+                    <span key={si} className={`diff-${seg.op}`}>{seg.text}</span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         {showProject && (
         <>
         <p className="path" title={docIdentity?.path || ''}>

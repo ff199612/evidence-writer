@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { fileHash, parseSightings, type Store, type EvidenceCardStatus, type McpSource } from '../db.js';
 import { evidenceStrength } from '../evidence.js';
 import { DraftShrinkError } from '../draft-guard.js';
+import { diffTexts, diffStats } from '../snapshot-diff.js';
 import type { AppConfig } from '../config.js';
 import {
   runtimeModelPath, saveRuntimeModel, publicWebConfig, saveRuntimeWeb,
@@ -786,6 +787,125 @@ export function createWebApp(
    * it. Deliberately tiny and unauthenticated-but-loopback-only: it carries no
    * user content, only host/version/error strings.
    */
+  /* ---------------------------------------------------------------- *
+   * Document version snapshots: attribute each edit to AI or to the
+   * author's own hand. The add-in brackets every AI write with a pre-ai
+   * snapshot and an ai snapshot; everything else is a human baseline.
+   * ---------------------------------------------------------------- */
+
+  app.post('/api/snapshots', wrap(async (req, res) => {
+    const docKey = String(req.body?.docKey ?? '').trim();
+    if (!docKey) {
+      res.status(400).json({ ok: false, error: 'docKey is required' });
+      return;
+    }
+    const origin = req.body?.origin;
+    if (origin !== 'ai' && origin !== 'human' && origin !== 'pre-ai') {
+      res.status(400).json({ ok: false, error: 'origin must be ai | human | pre-ai' });
+      return;
+    }
+    const snapshot = store.addDocSnapshot({
+      docKey,
+      title: String(req.body?.title ?? ''),
+      content: String(req.body?.content ?? ''),
+      origin,
+      reason: String(req.body?.reason ?? ''),
+      draftId: req.body?.draftId != null ? Number(req.body.draftId) : null,
+    });
+    // A duplicate content write is a normal no-op, not an error.
+    res.json({ ok: true, snapshot, recorded: snapshot != null });
+  }));
+
+  app.get('/api/snapshots', wrap(async (req, res) => {
+    const docKey = String(req.query.docKey ?? '').trim();
+    if (!docKey) {
+      res.status(400).json({ ok: false, error: 'docKey is required' });
+      return;
+    }
+    const limit = Number(req.query.limit ?? 80);
+    const snapshots = store.listDocSnapshots(docKey, Number.isFinite(limit) ? limit : 80);
+    res.json({ ok: true, snapshots: snapshots.map((s) => ({
+      id: s.id, hash: s.hash, origin: s.origin, reason: s.reason,
+      title: s.title, created_at: s.created_at, chars: Array.from(s.content).length,
+    })) });
+  }));
+
+  app.post('/api/snapshots/diff', wrap(async (req, res) => {
+    const docKey = String(req.body?.docKey ?? '').trim();
+    if (!docKey) {
+      res.status(400).json({ ok: false, error: 'docKey is required' });
+      return;
+    }
+    const fromId = req.body?.fromId != null ? Number(req.body.fromId) : undefined;
+    const toId = req.body?.toId != null ? Number(req.body.toId) : undefined;
+    const from = fromId != null ? store.getDocSnapshot(fromId) : undefined;
+    const to = toId != null ? store.getDocSnapshot(toId) : undefined;
+    if (!from || !to || from.doc_key !== docKey || to.doc_key !== docKey) {
+      res.status(404).json({ ok: false, error: 'snapshot not found for this document' });
+      return;
+    }
+    const segments = diffTexts(from.content, to.content);
+    res.json({
+      ok: true,
+      segments,
+      stats: diffStats(segments),
+      from: { id: from.id, origin: from.origin, reason: from.reason, created_at: from.created_at },
+      to: { id: to.id, origin: to.origin, reason: to.reason, created_at: to.created_at },
+      by: to.origin === 'ai' ? 'ai' : 'human',
+    });
+  }));
+
+  /**
+   * Full attribution timeline. Pairs adjacent snapshots and diffs each hop; the
+   * later snapshot's origin decides who made that change. A `pre-ai` snapshot is
+   * the author's hand between two AI writes, so its hop is attributed to human.
+   * If `currentText` is given and differs from the newest snapshot, the final hop
+   * is the author's uncommitted hand (red in the UI).
+   */
+  app.post('/api/snapshots/timeline', wrap(async (req, res) => {
+    const docKey = String(req.body?.docKey ?? '').trim();
+    if (!docKey) {
+      res.status(400).json({ ok: false, error: 'docKey is required' });
+      return;
+    }
+    const all = store.listDocSnapshots(docKey, 500).slice().reverse(); // oldest first
+    const currentText = req.body?.currentText != null ? String(req.body.currentText) : undefined;
+    const changes: Array<Record<string, unknown>> = [];
+    for (let i = 1; i < all.length; i++) {
+      const from = all[i - 1];
+      const to = all[i];
+      if (from.hash === to.hash) continue;
+      const segments = diffTexts(from.content, to.content);
+      const by = to.origin === 'ai' ? 'ai' : 'human';
+      changes.push({
+        fromId: from.id, toId: to.id, by,
+        reason: to.reason,
+        created_at: to.created_at,
+        segments,
+        stats: diffStats(segments),
+      });
+    }
+    if (currentText != null && all.length) {
+      const last = all[all.length - 1];
+      if (fileHash(currentText) !== last.hash) {
+        const segments = diffTexts(last.content, currentText);
+        changes.push({
+          fromId: last.id, toId: null, by: 'human',
+          reason: 'live',
+          created_at: '',
+          segments,
+          stats: diffStats(segments),
+        });
+      }
+    }
+    res.json({
+      ok: true,
+      changes: changes.slice(-40),
+      baselineId: all[0]?.id ?? null,
+      snapshotCount: all.length,
+    });
+  }));
+
   app.post('/api/client-log', wrap(async (req, res) => {
     const target = process.env.EVIDENCE_WRITER_ADDIN_LOG;
     if (target) {

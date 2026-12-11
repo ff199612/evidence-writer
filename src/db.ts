@@ -193,6 +193,19 @@ export interface CowriteLog {
   created_at: string;
 }
 
+/** One point in a document's version history. */
+export interface DocSnapshot {
+  id: number;
+  doc_key: string;
+  title: string;
+  content: string;
+  hash: string;
+  origin: 'ai' | 'human' | 'pre-ai';
+  reason: string;
+  draft_id: number | null;
+  created_at: string;
+}
+
 export interface EvidenceCard {
   id: number;
   draft_id: number | null;
@@ -464,6 +477,23 @@ CREATE TABLE IF NOT EXISTS conflict_decisions (
 CREATE INDEX IF NOT EXISTS idx_decisions_draft ON conflict_decisions(draft_id);
 
 /** Human-AI co-writing audit trail: what instruction produced what text, with which evidence. */
+-- Manuscript version snapshots. Unlike draft-backups (a shrink-guard artefact
+-- on disk), these are addressable rows keyed by the open document, so the add-in
+-- can attribute each stretch of change to AI or to the author's own hand.
+CREATE TABLE IF NOT EXISTS doc_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_key TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK(origin IN ('ai','human','pre-ai')),
+  reason TEXT NOT NULL DEFAULT '',
+  draft_id INTEGER REFERENCES drafts(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_snapshots_key ON doc_snapshots(doc_key, id);
+
 CREATE TABLE IF NOT EXISTS cowrite_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   draft_id INTEGER REFERENCES drafts(id) ON DELETE SET NULL,
@@ -1721,6 +1751,52 @@ export class Store {
     ).run(id);
     if (!result.changes) return undefined;
     return this.getDraft(id);
+  }
+
+  /**
+   * Append a version snapshot for a document. Deduplicates: consecutive writes of
+   * identical content are ignored, so an AI write that produced no actual change
+   * does not create a misleading pair of snapshots.
+   */
+  addDocSnapshot(input: {
+    docKey: string;
+    title?: string;
+    content: string;
+    origin: 'ai' | 'human' | 'pre-ai';
+    reason?: string;
+    draftId?: number | null;
+  }): DocSnapshot | null {
+    const docKey = String(input.docKey ?? '').trim();
+    if (!docKey) return null;
+    const hash = fileHash(input.content);
+    const last = this.db.prepare(
+      'SELECT hash FROM doc_snapshots WHERE doc_key = ? ORDER BY id DESC LIMIT 1'
+    ).get(docKey) as { hash: string } | undefined;
+    if (last?.hash === hash) return null;
+    const info = this.db.prepare(`
+      INSERT INTO doc_snapshots (doc_key, title, content, hash, origin, reason, draft_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      docKey,
+      input.title ?? '',
+      input.content,
+      hash,
+      input.origin,
+      input.reason ?? '',
+      input.draftId ?? null,
+    );
+    return this.db.prepare('SELECT * FROM doc_snapshots WHERE id = ?').get(info.lastInsertRowid) as DocSnapshot;
+  }
+
+  /** Version history for a document, newest first. */
+  listDocSnapshots(docKey: string, limit = 80): DocSnapshot[] {
+    return this.db.prepare(
+      'SELECT * FROM doc_snapshots WHERE doc_key = ? ORDER BY id DESC LIMIT ?'
+    ).all(docKey, Math.max(1, Math.min(500, limit))) as DocSnapshot[];
+  }
+
+  getDocSnapshot(id: number): DocSnapshot | undefined {
+    return this.db.prepare('SELECT * FROM doc_snapshots WHERE id = ?').get(id) as DocSnapshot | undefined;
   }
 
   listDrafts(limit = 50): Draft[] {

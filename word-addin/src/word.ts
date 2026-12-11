@@ -26,6 +26,32 @@ export type WriteMode = 'replace' | 'insert_after' | 'insert_before' | 'append';
 let sequence = 0;
 let host: HostKind = 'none';
 
+/**
+ * Snapshot hook wired by the app: every AI write is bracketed by a `pre-ai`
+ * state and an `ai` state, so version history can attribute the change. Kept at
+ * the host layer — not in App's many call sites — so no write path can forget it.
+ * The hook receives the phase and must never throw into the write path.
+ */
+export type WriteSnapshotHook = (phase: 'pre-ai' | 'ai', reason: string) => Promise<void>;
+let writeSnapshotHook: WriteSnapshotHook | null = null;
+
+export function setWriteSnapshotHook(hook: WriteSnapshotHook | null): void {
+  writeSnapshotHook = hook;
+}
+
+/** Snapshots are best-effort: cap their latency so a slow service cannot stall a write. */
+const SNAPSHOT_TIMEOUT_MS = 2500;
+
+async function signalWriteSnapshot(phase: 'pre-ai' | 'ai', reason: string): Promise<void> {
+  if (!writeSnapshotHook) return;
+  try {
+    await Promise.race([
+      writeSnapshotHook(phase, reason),
+      new Promise<void>((resolve) => setTimeout(resolve, SNAPSHOT_TIMEOUT_MS)),
+    ]);
+  } catch { /* snapshots never block a write */ }
+}
+
 /** Query string flag used by the sandbox shell: `?shell=plain`. */
 function prefersPlain(): boolean {
   try {
@@ -475,6 +501,15 @@ function insertLocation(mode: WriteMode): Word.InsertLocation {
 
 /** Apply generated text to the host document. Only `replace` touches the selection. */
 export async function applyWrite(text: string, mode: WriteMode): Promise<void> {
+  await signalWriteSnapshot('pre-ai', `写入(${mode})`);
+  try {
+    await applyWriteInner(text, mode);
+  } finally {
+    await signalWriteSnapshot('ai', `写入(${mode})`);
+  }
+}
+
+async function applyWriteInner(text: string, mode: WriteMode): Promise<void> {
   if (host === 'plain') {
     const doc = plainDoc();
     if (!doc) throw new Error('未找到沙箱文档');
@@ -545,6 +580,13 @@ export async function replaceSelectionIfUnchanged(
  */
 export async function replaceTextInDocument(original: string, replacement: string): Promise<boolean> {
   if (!original.trim()) return false;
+  await signalWriteSnapshot('pre-ai', `替换("${original.slice(0, 12)}")`);
+  const done = await replaceTextInDocumentInner(original, replacement);
+  if (done) await signalWriteSnapshot('ai', `替换("${original.slice(0, 12)}")`);
+  return done;
+}
+
+async function replaceTextInDocumentInner(original: string, replacement: string): Promise<boolean> {
   if (host === 'plain') {
     const doc = plainDoc();
     const range = plainRange();

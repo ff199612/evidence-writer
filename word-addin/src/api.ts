@@ -250,3 +250,66 @@ export function detachProject(draftId: number): Promise<{ ok: boolean; project: 
     body: JSON.stringify({ draftId }),
   });
 }
+
+/* ---- Document version snapshots ---------------------------------------- */
+
+export type SnapshotOrigin = 'ai' | 'human' | 'pre-ai';
+
+export interface DiffSegment {
+  op: 'equal' | 'insert' | 'delete';
+  text: string;
+}
+
+export interface DiffStats {
+  added: number;
+  removed: number;
+}
+
+export interface SnapshotMeta {
+  id: number;
+  hash: string;
+  origin: SnapshotOrigin;
+  reason: string;
+  title: string;
+  created_at: string;
+  chars: number;
+}
+
+export interface TimelineChange {
+  fromId: number;
+  toId: number | null;
+  by: 'ai' | 'human';
+  reason: string;
+  created_at: string;
+  segments: DiffSegment[];
+  stats: DiffStats;
+}
+
+export interface SnapshotTimeline {
+  ok: boolean;
+  changes: TimelineChange[];
+  baselineId: number | null;
+  snapshotCount: number;
+}
+
+export function recordSnapshot(input: {
+  docKey: string;
+  title?: string;
+  content: string;
+  origin: SnapshotOrigin;
+  reason?: string;
+  draftId?: number | null;
+}): Promise<{ ok: boolean; recorded: boolean; snapshot: SnapshotMeta | null }> {
+  return request('/api/snapshots', { method: 'POST', body: JSON.stringify(input) });
+}
+
+export function listSnapshots(docKey: string, limit = 80): Promise<{ ok: boolean; snapshots: SnapshotMeta[] }> {
+  return request(`/api/snapshots?docKey=${encodeURIComponent(docKey)}&limit=${limit}`);
+}
+
+export function snapshotTimeline(docKey: string, currentText?: string): Promise<SnapshotTimeline> {
+  return request('/api/snapshots/timeline', {
+    method: 'POST',
+    body: JSON.stringify({ docKey, ...(currentText != null ? { currentText } : {}) }),
+  });
+}

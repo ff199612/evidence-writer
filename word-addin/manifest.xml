@@ -4,7 +4,7 @@
            xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
            xsi:type="TaskPaneApp">
   <Id>e3add7f4-eac4-48a0-972c-aab79aeafcc0</Id>
-  <Version>1.0.0.8</Version>
+  <Version>1.0.0.9</Version>
   <ProviderName>Evidence Writer</ProviderName>
   <DefaultLocale>zh-CN</DefaultLocale>
   <DisplayName DefaultValue="Evidence Writer"/>
@@ -20,7 +20,7 @@
     <Host Name="Document"/>
   </Hosts>
   <DefaultSettings>
-    <SourceLocation DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html?v=20261211P1"/>
+    <SourceLocation DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html?v=20261211S2"/>
   </DefaultSettings>
   <Permissions>ReadWriteDocument</Permissions>
   <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
@@ -65,7 +65,7 @@
         <bt:Image id="Icon80" DefaultValue="http://127.0.0.1:5173/word-addin/icon80.png"/>
       </bt:Images>
       <bt:Urls>
-        <bt:Url id="TaskPaneUrl" DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html?v=20261211P1"/>
+        <bt:Url id="TaskPaneUrl" DefaultValue="http://127.0.0.1:5173/word-addin/taskpane.html?v=20261211S2"/>
       </bt:Urls>
       <bt:ShortStrings>
         <bt:String id="TabLabel" DefaultValue="Evidence Writer"/>
