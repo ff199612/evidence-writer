@@ -1943,3 +1943,45 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   font-size: 11px;
   color: #8a8a8a;
 }
+
+/* ---- Optional cuts (套话/冗余) ------------------------------------------ */
+/* Folded by default: a typo is a defect, a stylistic cut is a choice. Giving
+   both the same visual weight made the pane read as a list of mistakes. */
+.soft-proof-block {
+  border: 1px solid #e5ded2;
+  border-radius: 7px;
+  margin: 10px 0;
+  overflow: hidden;
+}
+.soft-proof-block.open { border-color: #d9cfbe; }
+.soft-proof-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  background: #faf8f4;
+  color: #4b4750;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.soft-proof-toggle:hover { background: #f4f0e8; }
+.soft-proof-toggle .pill { margin-left: auto; }
+.soft-proof-block > .note,
+.soft-proof-block > .proof-batch,
+.soft-proof-block > .card {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.card.proof-soft { border-left-color: #a9a39a; background: #fdfcf9; }
+
+/* Structural advice is read-only. No checkbox, no apply button — the muted
+   border is a second signal on top of the "仅建议" badge. */
+.card.proof-structure {
+  border-left-style: dashed;
+  border-left-color: #9b968d;
+  background: #fcfbf8;
+}

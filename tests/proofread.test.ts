@@ -120,7 +120,7 @@ describe('proofreading only reports defects', () => {
 
   it('labels every kind the schema allows, so no card renders an enum', () => {
     const labelValues = Object.values(PROOFREAD_KIND_LABEL);
-    expect(labelValues).toHaveLength(7);
+    expect(labelValues).toHaveLength(9); // 7 hard defects + filler + redundancy
     for (const label of labelValues) expect(label).not.toMatch(/^[a-z]+$/);
   });
 });

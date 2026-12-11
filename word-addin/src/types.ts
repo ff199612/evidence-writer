@@ -246,7 +246,28 @@ export type ConflictAction =
 
 /** Defect classes, mirroring PROOFREAD_KINDS on the server. */
 export type ProofKind =
-  | 'typo' | 'grammar' | 'punct' | 'wording' | 'number' | 'quote' | 'consistency';
+  | 'typo' | 'grammar' | 'punct' | 'wording' | 'number' | 'quote' | 'consistency'
+  | 'filler' | 'redundancy';
+
+/** Kinds that are optional cuts, shown in a separate "建议删" column. */
+export const SOFT_PROOF_KINDS: ProofKind[] = ['filler', 'redundancy'];
+
+export function isSoftProofKind(kind: ProofKind): boolean {
+  return SOFT_PROOF_KINDS.includes(kind);
+}
+
+/** Paragraph-level advice. Read-only by design: there is no replacement span. */
+export type StructureKind = 'reorder' | 'merge' | 'split' | 'move' | 'cut';
+
+export interface StructureSuggestion {
+  kind: StructureKind;
+  severity: 'high' | 'medium' | 'low';
+  anchor: string;
+  suggestion: string;
+  reason: string;
+  paragraph: number;
+  offset: number;
+}
 
 /**
  * One defect with its replacement.
@@ -269,6 +290,8 @@ export interface ProofreadResponse {
   ok: boolean;
   error?: string;
   issues?: ProofIssue[];
+  /** Whole-document only. Advisory, never auto-applied. */
+  structures?: StructureSuggestion[];
   /**
    * Formulation findings, kept separate from `issues` on purpose.
    *

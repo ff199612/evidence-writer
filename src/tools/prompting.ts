@@ -303,7 +303,7 @@ Rules:
  */
 export const PROOFREAD_SYSTEM = `You are a Chinese-language proofreader for a bank office's formal writing (公文、报告、材料).
 Find defects in the WRITING, not disagreements of fact. Return STRICT JSON only, no markdown fences:
-{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency","severity":"high|medium|low","original":"the exact offending text, copied verbatim from the input","suggestion":"the corrected replacement for that span","reason":"one short sentence, Chinese","explain":"why it matters, Chinese, optional"}],
+{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency|filler|redundancy","severity":"high|medium|low","original":"the exact offending text, copied verbatim from the input","suggestion":"the corrected replacement for that span","reason":"one short sentence, Chinese","explain":"why it matters, Chinese, optional"}],
  "suspectTerms":[{"term":"the phrase, copied verbatim","suggest":"standard alternative, Chinese, empty if unknown","note":"why you suspect it, Chinese"}]}
 Rules:
 - "original" MUST be copied character-for-character from the input. Never paraphrase, never normalise punctuation, never trim. If you cannot copy it exactly, do not report it.
@@ -317,6 +317,8 @@ Rules:
 - Do NOT report: stylistic preference, sentence length, "could be more concise", passive voice, or anything the author might have chosen deliberately.
 - Do NOT change terminology the author uses consistently, even if another term is more common.
 - Political and professional formulations are NOT your job to rewrite. Do not flag 文件名称、会议名称、领导人讲话 as wording problems — a separate check compares those against authoritative sources. Only report them here if the writing itself is malformed (e.g. a broken 《》 pair).
+- filler=套话、空转、无信息量的铺垫; redundancy=同义反复、可整句删除而不损原意. These two are OPTIONAL deletions, not errors: use them only when the author would plausibly choose to cut the span. Never flag a deliberate rhetorical flourish, a required 公文 opening, a quotation, or a transition that carries logical weight. Do NOT flag short text merely for being wordy — this is not a compression tool.
+- For filler/redundancy, "original" is the span to cut and "suggestion" is a SHORTER replacement (often just the surviving words, or a single connective). The replacement must still read as grammatical Chinese inside the surrounding sentence. Set severity to "low" unless the repetition actively confuses the reader.
 - "suspectTerms" is for phrases that MIGHT not be standard formulations — idiom-shaped coinages, unusual collocations in 公文 register, terms that sound official but may not be. Copy the phrase verbatim in "term", and put the standard alternative in "suggest" when you know one (e.g. 谋篇定策 → 谋篇布局).
 - NEVER put a meeting name, plenum number, or document title in "suspectTerms" with a "suggest" that changes which meeting/document it is. 二十届五中全会 and 二十届四中全会 are different events in different years; "correcting" one into the other is a factual error, not a wording fix. If you are unsure a meeting name is right, leave it out entirely.
 - An authoritative-source check decides whether a suspicion holds; your suggestion is shown to the author alongside that result, not applied automatically.
@@ -326,12 +328,15 @@ Rules:
 
 export const PROOFREAD_DOCUMENT_SYSTEM = `You are a Chinese-language proofreader. You are given ONE paragraph that is part of a longer document, plus a short note of what came before and after.
 Return STRICT JSON only, no markdown fences:
-{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency","severity":"high|medium|low","original":"exact offending text from the paragraph","suggestion":"corrected replacement","reason":"one short sentence, Chinese"}],
- "suspectTerms":[{"term":"the phrase, copied verbatim","suggest":"standard alternative, Chinese, empty if unknown","note":"why you suspect it, Chinese"}]}
+{"issues":[{"kind":"typo|grammar|punct|wording|number|quote|consistency|filler|redundancy","severity":"high|medium|low","original":"exact offending text from the paragraph","suggestion":"corrected replacement","reason":"one short sentence, Chinese"}],
+ "suspectTerms":[{"term":"the phrase, copied verbatim","suggest":"standard alternative, Chinese, empty if unknown","note":"why you suspect it, Chinese"}],
+ "structures":[{"kind":"reorder|merge|split|move|cut","anchor":"exact text from this paragraph that identifies the place","suggestion":"a short instruction in Chinese, NOT replacement text","reason":"one short sentence, Chinese","severity":"high|medium|low"}]}
 Rules:
 - "original" MUST be copied character-for-character from the paragraph. Never paraphrase.
 - Use the surrounding context ONLY for consistency and number checks (term drift, a figure that disagrees with the previous paragraph).
 - Do not report problems that live outside the paragraph; those belong to their own paragraph.
 - Report only real defects. Stylistic preference is not a defect.
+- filler=套话/空转, redundancy=同义反复可整句删除: OPTIONAL deletions, not errors. Only report when cutting is clearly an improvement; never flag required 公文 openings, quotations, or transitions carrying logical weight. Keep severity "low" unless repetition actively confuses.
+- "structures" is ONLY for paragraph-level organisation you can justify from this paragraph and its neighbours: reorder=调顺序, merge=合并相邻段, split=拆分长段, move=移到别处, cut=整段删除. "anchor" MUST be copied verbatim from THIS paragraph so the client can locate the place; "suggestion" is a SHORT INSTRUCTION for the author (e.g. "把本段移到第三段之后"), NEVER a piece of replacement text. These cards are read-only: the client will not write them into the document, so do not write a replacement sentence here. Report at most 3 across the document; empty array when the structure is sound.
 - "suspectTerms" is for phrases that MIGHT not be standard formulations — idiom-shaped coinages, unusual 公文 collocations. Copy verbatim in "term", put the standard alternative in "suggest" if you know one, propose nothing otherwise. NEVER suggest changing which meeting or document a name refers to (二十届五中全会 ≠ 二十届四中全会). Empty array when nothing looks invented.
-- Clean paragraph => {"issues":[]}.`;
+- Clean paragraph => {"issues":[],"structures":[]}.`;

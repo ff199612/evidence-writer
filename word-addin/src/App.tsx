@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   askQuestion, checkHealth, cowrite, detachProject, getApiBase, getConflicts, resolveConflict, getStatus,
   getWebSearchStatus, polishText, proofreadDocument, proofreadText, resolveProject, searchTiered, setApiBase,
@@ -16,8 +16,10 @@ import {
 } from './word';
 import type {
   AskMessage, ConflictAction, ConflictGroup, EvidenceCardView, FormulationFinding, FormulationKind,
-  ProofIssue, ProofKind, SearchHit, SourceGrade, TierKey, Verdict, VerifyResponse, WebSearchStatus,
+  ProofIssue, ProofKind, SearchHit, SourceGrade, StructureKind, StructureSuggestion, TierKey, Verdict,
+  VerifyResponse, WebSearchStatus,
 } from './types';
+import { isSoftProofKind } from './types';
 import './styles.css';
 
 /**
@@ -81,6 +83,17 @@ const PROOF_KIND_META: Record<ProofKind, { label: string; icon: string; tone: 'c
   number:      { label: '数字不一致', icon: '#', tone: 'contradict' },
   quote:       { label: '引文不符',   icon: '“', tone: 'contradict' },
   consistency: { label: '前后矛盾',   icon: '≠', tone: 'contradict' },
+  filler:      { label: '套话空转',   icon: '空', tone: 'unclear' },
+  redundancy:  { label: '冗余重复',   icon: '冗', tone: 'unclear' },
+};
+
+/** Read-only advice about paragraph organisation. Never an apply button. */
+const STRUCTURE_META: Record<StructureKind, { label: string; icon: string }> = {
+  reorder: { label: '调整顺序', icon: '⇄' },
+  merge: { label: '合并段落', icon: '⧉' },
+  split: { label: '拆分段落', icon: '⤬' },
+  move: { label: '移动位置', icon: '↷' },
+  cut: { label: '建议删除', icon: '−' },
 };
 
 const PROOF_SEVERITY_LABEL: Record<'high' | 'medium' | 'low', string> = {
@@ -449,6 +462,7 @@ export default function App() {
    * failed fact check.
    */
   const [proofIssues, setProofIssues] = useState<ProofIssue[] | null>(null);
+  const [structures, setStructures] = useState<StructureSuggestion[]>([]);
   /** Formulation findings ride alongside the issues but are rendered apart. */
   const [formulations, setFormulations] = useState<FormulationFinding[]>([]);
   const [proofNote, setProofNote] = useState('');
@@ -467,6 +481,19 @@ export default function App() {
   const [hits, setHits] = useState<SearchHit[]>([]);
   /** Weakly related cards are collapsed by default: they are context, not evidence. */
   const [showWeakCards, setShowWeakCards] = useState(false);
+  /** Optional cuts start folded: the author's first job is the hard defects. */
+  const [showSoftProof, setShowSoftProof] = useState(false);
+  // A hard defect changes meaning; a soft finding only proposes a cut. Splitting
+  // them here keeps the batch bar honest — "全选" never silently deletes a span
+  // the author has not opened the "建议删" column to see.
+  const hardIssues = useMemo(
+    () => (proofIssues ?? []).filter((issue) => !isSoftProofKind(issue.kind)),
+    [proofIssues],
+  );
+  const softIssues = useMemo(
+    () => (proofIssues ?? []).filter((issue) => isSoftProofKind(issue.kind)),
+    [proofIssues],
+  );
   const [busy, setBusy] = useState<Action | 'write' | null>(null);
   /** Candidate retrieval is silent otherwise: external tiers can take seconds. */
   const [searching, setSearching] = useState(false);
@@ -882,7 +909,7 @@ export default function App() {
     if (!target) { setError('请先选中要校对的文字，或把光标放进某个段落'); return; }
     setBusy('proof');
     setError(''); setMessage('');
-    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]); setSelectedIssues([]);
+    setResult(null); setProofIssues(null); setStructures([]); setFormulations([]); setProofNote(''); setAppliedIssues([]); setSelectedIssues([]); setShowSoftProof(false);
     setProofScope('selection');
     try {
       const ctx = await getSelectionContext(600);
@@ -898,9 +925,13 @@ export default function App() {
       const issues = response.issues ?? [];
       const found = response.formulations ?? [];
       setProofIssues(issues);
+      setStructures([]);
       setFormulations(found);
+      const hard = issues.filter((issue) => !isSoftProofKind(issue.kind)).length;
+      const soft = issues.length - hard;
       const parts = [
-        issues.length ? `发现 ${issues.length} 处` : '未发现文字问题',
+        hard ? `需改 ${hard} 处` : '未发现文字问题',
+        soft ? `建议删 ${soft} 处` : '',
         found.length ? `表述待核 ${found.length} 处` : '',
         response.dropped ? `${response.dropped} 处无法定位已略过` : '',
       ].filter(Boolean);
@@ -916,7 +947,7 @@ export default function App() {
   const runProofreadDocument = async () => {
     setBusy('proofdoc');
     setError(''); setMessage('');
-    setResult(null); setProofIssues(null); setFormulations([]); setProofNote(''); setAppliedIssues([]); setSelectedIssues([]);
+    setResult(null); setProofIssues(null); setStructures([]); setFormulations([]); setProofNote(''); setAppliedIssues([]); setSelectedIssues([]); setShowSoftProof(false);
     setProofScope('document');
     try {
       const text = await getDocumentText();
@@ -928,10 +959,16 @@ export default function App() {
       if (!response.ok) { setError(response.error || '全文校对失败'); return; }
       const issues = response.issues ?? [];
       const found = response.formulations ?? [];
+      const parsedStructures = response.structures ?? [];
       setProofIssues(issues);
+      setStructures(parsedStructures);
       setFormulations(found);
+      const hard = issues.filter((issue) => !isSoftProofKind(issue.kind)).length;
+      const soft = issues.length - hard;
       const parts = [
-        issues.length ? `发现问题 ${issues.length} 处` : '未发现文字问题',
+        hard ? `需改 ${hard} 处` : '未发现文字问题',
+        soft ? `建议删 ${soft} 处` : '',
+        parsedStructures.length ? `结构建议 ${parsedStructures.length} 条` : '',
         found.length ? `表述待核 ${found.length} 处` : '',
         response.dropped ? `${response.dropped} 处无法定位已略过` : '',
       ].filter(Boolean);
@@ -1743,20 +1780,20 @@ export default function App() {
                   {proofIssues.length > 0 && (
                     <div className="proof-strip">
                       <span className="source-filter-label">类型</span>
-                      {countProofKinds(proofIssues).map(([kind, count]) => (
+                      {countProofKinds(hardIssues).map(([kind, count]) => (
                         <span key={kind} className={`proof-chip ${PROOF_KIND_META[kind].tone}`}>
                           {PROOF_KIND_META[kind].label} {count}
                         </span>
                       ))}
+                      {softIssues.length > 0 && (
+                        <span className="proof-chip unclear">建议删 {softIssues.length}</span>
+                      )}
                     </div>
                   )}
-                  {/* Batch bar. Every fix below is individually adoptable; this is
-                      for the common case of clearing a whole proofread in one pass.
-                      It states the count rather than just offering a button, so the
-                      author knows how much of the document will change before
-                      pressing it. */}
-                  {proofIssues.length > 0 && (() => {
-                    const live = proofIssues.filter((i) => !appliedIssues.includes(`${i.kind}-${i.offset}`));
+                  {/* Batch bar. Scoped to hard defects only: a "全选" here must
+                      never adopt optional cuts the author has not looked at. */}
+                  {hardIssues.length > 0 && (() => {
+                    const live = hardIssues.filter((i) => !appliedIssues.includes(`${i.kind}-${i.offset}`));
                     const pending = live.filter((i) => selectedIssues.includes(`${i.kind}-${i.offset}`));
                     const allTicked = live.length > 0 && pending.length === live.length;
                     return (
@@ -1766,9 +1803,12 @@ export default function App() {
                             type="checkbox"
                             checked={allTicked}
                             disabled={busy !== null || live.length === 0}
-                            onChange={() => setSelectedIssues(allTicked ? [] : live.map((i) => `${i.kind}-${i.offset}`))}
+                            onChange={() => setSelectedIssues((current) => {
+                              const soft = current.filter((k) => softIssues.some((i) => `${i.kind}-${i.offset}` === k));
+                              return allTicked ? soft : [...soft, ...live.map((i) => `${i.kind}-${i.offset}`)];
+                            })}
                           />
-                          <span>{allTicked ? '取消全选' : '全选'}</span>
+                          <span>{allTicked ? '取消全选' : '全选必改'}</span>
                         </label>
                         <span className="proof-batch-count">
                           已选 {pending.length} / {live.length} 处
@@ -1784,7 +1824,7 @@ export default function App() {
                   {proofIssues.length === 0 && (
                     <p className="note">未发现错别字、语法、标点、用词或数据不一致的问题。</p>
                   )}
-                  {proofIssues.map((issue) => {
+                  {hardIssues.map((issue) => {
                     const meta = PROOF_KIND_META[issue.kind];
                     const key = `${issue.kind}-${issue.offset}`;
                     const applied = appliedIssues.includes(key);
@@ -1849,6 +1889,122 @@ export default function App() {
                       </article>
                     );
                   })}
+
+                  {/* Optional cuts live behind a disclosure. They are not defects:
+                      showing them at full weight next to a typo implies the author
+                      is wrong for keeping a stylistic choice. */}
+                  {softIssues.length > 0 && (
+                    <div className={`soft-proof-block ${showSoftProof ? 'open' : ''}`}>
+                      <button
+                        type="button"
+                        className="soft-proof-toggle"
+                        aria-expanded={showSoftProof}
+                        onClick={() => setShowSoftProof((value) => !value)}
+                      >
+                        <span className="conflict-caret">{showSoftProof ? '▾' : '▸'}</span>
+                        建议删 · {softIssues.length} 处可选精简
+                        <span className="pill">非错误</span>
+                      </button>
+                      {showSoftProof && (
+                        <>
+                          <p className="note">这些是可删的套话与重复，不影响正确性。采纳后在 Word 中以修订痕迹呈现，可逐条拒绝。</p>
+                          <div className="proof-batch">
+                            <label className="proof-batch-toggle">
+                              <input
+                                type="checkbox"
+                                checked={softIssues.every((i) => appliedIssues.includes(`${i.kind}-${i.offset}`) || selectedIssues.includes(`${i.kind}-${i.offset}`))}
+                                disabled={busy !== null}
+                                onChange={(event) => setSelectedIssues((current) => {
+                                  const hard = current.filter((k) => hardIssues.some((i) => `${i.kind}-${i.offset}` === k));
+                                  const keys = softIssues
+                                    .filter((i) => !appliedIssues.includes(`${i.kind}-${i.offset}`))
+                                    .map((i) => `${i.kind}-${i.offset}`);
+                                  const allTicked = keys.every((k) => current.includes(k));
+                                  return allTicked ? hard : [...hard, ...keys];
+                                })}
+                              />
+                              <span>全选建议删</span>
+                            </label>
+                            <button
+                              className="proof-apply"
+                              disabled={busy !== null || !softIssues.some((i) => selectedIssues.includes(`${i.kind}-${i.offset}`) && !appliedIssues.includes(`${i.kind}-${i.offset}`))}
+                              onClick={() => void applySelectedIssues()}
+                            >采纳勾选的精简</button>
+                          </div>
+                          {softIssues.map((issue) => {
+                            const meta = PROOF_KIND_META[issue.kind];
+                            const key = `${issue.kind}-${issue.offset}`;
+                            const applied = appliedIssues.includes(key);
+                            const ticked = selectedIssues.includes(key);
+                            return (
+                              <article key={key} className={`card v-${meta.tone} proof-soft${applied ? ' proof-applied' : ''}${ticked ? ' proof-ticked' : ''}`}>
+                                <div className="card-head">
+                                  <input
+                                    type="checkbox"
+                                    className="proof-tick"
+                                    checked={ticked}
+                                    disabled={busy !== null || applied}
+                                    aria-label={`选择此精简：${issue.original} → ${issue.suggestion}`}
+                                    onChange={() => setSelectedIssues((current) => (
+                                      current.includes(key) ? current.filter((k) => k !== key) : [...current, key]
+                                    ))}
+                                  />
+                                  <span className={`badge ${meta.tone}`}>
+                                    <span className="badge-icon">{meta.icon}</span>
+                                    {meta.label}
+                                  </span>
+                                  {proofScope === 'document' && <span className="pill">§{issue.paragraph}</span>}
+                                  <span className="card-caret-spacer" />
+                                  {applied && <span className="review-pill accepted">已采纳</span>}
+                                </div>
+                                <p className="proof-diff">
+                                  <del>{issue.original}</del>
+                                  <ins>{issue.suggestion}</ins>
+                                </p>
+                                {issue.reason && <p className="stance-note"><span className="eyebrow">说明</span>{issue.reason}</p>}
+                              </article>
+                            );
+                          })}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Structural advice is read-only: there is no replacement span
+                      to apply, so the card deliberately has no tick box and no
+                      "采纳" button. The author moves the paragraphs themselves. */}
+                  {structures.length > 0 && (
+                    <>
+                      <div className="formulation-divider">
+                        <span className="eyebrow">结构建议 · 需手工调整</span>
+                      </div>
+                      {structures.map((item) => {
+                        const key = `s-${item.kind}-${item.offset}`;
+                        const meta = STRUCTURE_META[item.kind];
+                        return (
+                          <article key={key} className="card v-unclear proof-structure">
+                            <div className="card-head">
+                              <span className="badge unclear">
+                                <span className="badge-icon">{meta.icon}</span>
+                                {meta.label}
+                              </span>
+                              <span className="pill">§{item.paragraph}</span>
+                              <span className="card-caret-spacer" />
+                              <span className="review-pill">仅建议</span>
+                            </div>
+                            <p className="formulation-text">{item.anchor}</p>
+                            <p className="formulation-suggest">
+                              <span className="eyebrow">建议动作</span>
+                              {item.suggestion}
+                            </p>
+                            {item.reason && (
+                              <p className="stance-note"><span className="eyebrow">原因</span>{item.reason}</p>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </>
+                  )}
 
                   {/* Formulation cards come last: they are advisory, and the
                       author's first job is the concrete defects above.

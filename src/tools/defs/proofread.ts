@@ -22,7 +22,41 @@ export const PROOFREAD_KIND_LABEL: Record<ProofreadKind, string> = {
   number: '数字不一致',
   quote: '引文不符',
   consistency: '前后矛盾',
+  filler: '套话空转',
+  redundancy: '冗余重复',
 };
+
+/**
+ * Paragraph-level advice that the client must NOT write into the manuscript.
+ *
+ * An issue carries a verbatim span and a drop-in replacement, so applying it is
+ * mechanical. A structure suggestion carries an instruction ("move this after
+ * paragraph 3") — there is no span to replace, and guessing one would silently
+ * destroy text. Keeping the two in separate arrays makes the read-only nature of
+ * structural advice a property of the data model, not just of the current UI.
+ */
+export type StructureKind = 'reorder' | 'merge' | 'split' | 'move' | 'cut';
+
+export const STRUCTURE_KIND_LABEL: Record<StructureKind, string> = {
+  reorder: '调整顺序',
+  merge: '合并段落',
+  split: '拆分段落',
+  move: '移动位置',
+  cut: '建议删除',
+};
+
+export interface StructureSuggestion {
+  kind: StructureKind;
+  severity: 'high' | 'medium' | 'low';
+  /** Verbatim text from the paragraph, used only to locate the place. */
+  anchor: string;
+  /** Short instruction for the author. Never a replacement text. */
+  suggestion: string;
+  reason: string;
+  paragraph: number;
+  /** Document offset of `anchor`, for display only. */
+  offset: number;
+}
 
 interface RawIssue {
   kind?: string;
@@ -144,6 +178,57 @@ export function normalizeIssues(raw: unknown, text: string, paragraph = 0): { is
   return { issues, dropped };
 }
 
+/** Cap on structural advice per document. More cards than this bury the defects. */
+const MAX_STRUCTURES = 3;
+
+/**
+ * Normalise paragraph-level structural advice.
+ *
+ * Two guards matter here. First, the anchor must exist verbatim in the
+ * paragraph — otherwise the card points at no place in the manuscript and the
+ * author cannot act on it. Second, the "suggestion" is an instruction, never a
+ * replacement: nothing from this array may reach a write API. The client has no
+ * apply button for these cards, and this function drops anything that looks
+ * like it came from the issue channel (no `original`, no replacement pair).
+ */
+export function normalizeStructures(
+  raw: unknown,
+  text: string,
+  paragraph: number,
+  paragraphOffset = 0,
+): StructureSuggestion[] {
+  const list = Array.isArray((raw as { structures?: unknown })?.structures)
+    ? (raw as { structures?: Array<Record<string, unknown>> }).structures ?? []
+    : [];
+  const kinds = new Set<StructureKind>(['reorder', 'merge', 'split', 'move', 'cut']);
+  const out: StructureSuggestion[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const kind = (item?.kind ?? '').toString().trim() as StructureKind;
+    const anchor = typeof item?.anchor === 'string' ? item.anchor.trim() : '';
+    const suggestion = typeof item?.suggestion === 'string' ? item.suggestion.trim() : '';
+    if (!kinds.has(kind) || !anchor || !suggestion) continue;
+    const offset = text.indexOf(anchor);
+    if (offset < 0) continue;
+    // Dedupe by anchor+kind: several paragraphs often describe the same move.
+    const key = `${kind}:${anchor}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const severity = item?.severity === 'high' || item?.severity === 'medium' || item?.severity === 'low'
+      ? item.severity : 'medium';
+    out.push({
+      kind,
+      severity,
+      anchor,
+      suggestion,
+      reason: typeof item?.reason === 'string' ? item.reason.trim() : '',
+      paragraph,
+      offset: paragraphOffset + offset,
+    });
+  }
+  return out.sort((a, b) => a.offset - b.offset).slice(0, MAX_STRUCTURES);
+}
+
 /**
  * Split a document into paragraph-sized units, keeping each paragraph's own
  * offset so a reported issue maps back to the document, not to the slice.
@@ -242,14 +327,18 @@ export const proofreadDocumentTool: ToolDefinition = {
     if (!modelStatus.available) return { ok: false, error: modelStatus.message };
 
     const paragraphs = splitParagraphs(parsed.text, parsed.maxParagraphs);
-    if (!paragraphs.length) return { ok: true, issues: [], paragraphs: 0, dropped: 0 };
+    if (!paragraphs.length) return { ok: true, issues: [], structures: [], paragraphs: 0, dropped: 0 };
 
     const results = await Promise.all(paragraphs.map(async (para, index) => {
       const before = index > 0 ? paragraphs[index - 1].text.slice(-300) : '';
       const after = index + 1 < paragraphs.length ? paragraphs[index + 1].text.slice(0, 300) : '';
       try {
         assertQuota(ctx, 'proofread_text');
-        const { data, result } = await chatJson<{ issues?: RawIssue[]; suspectTerms?: Array<{ term?: string; suggest?: string }> }>(ctx.config, [
+        const { data, result } = await chatJson<{
+          issues?: RawIssue[];
+          suspectTerms?: Array<{ term?: string; suggest?: string }>;
+          structures?: Array<Record<string, unknown>>;
+        }>(ctx.config, [
           { role: 'system', content: PROOFREAD_DOCUMENT_SYSTEM },
           { role: 'user', content: [
             `PARAGRAPH (index ${index + 1} of ${paragraphs.length}):\n${para.text}`,
@@ -268,14 +357,22 @@ export const proofreadDocumentTool: ToolDefinition = {
             ...(typeof item?.suggest === 'string' ? { suggest: item.suggest } : {}),
           }))
           .filter((item) => item.term.trim().length >= 2);
+        // Structural advice is parsed from every paragraph; the per-document cap
+        // is applied after all paragraphs are collected so one chatty paragraph
+        // cannot crowd out advice from the rest of the file.
+        const structures = normalizeStructures(data, para.text, index + 1, para.offset);
         // Re-anchor to the document, not the slice.
         return {
           issues: issues.map((issue) => ({ ...issue, offset: issue.offset + para.offset })),
           dropped,
           suspects,
+          structures,
         };
       } catch {
-        return { issues: [] as ProofIssue[], dropped: 0, suspects: [] as Array<{ term: string; suggest?: string }> };
+        return {
+          issues: [] as ProofIssue[], dropped: 0, suspects: [] as Array<{ term: string; suggest?: string }>,
+          structures: [] as StructureSuggestion[],
+        };
       }
     }));
 
@@ -283,6 +380,11 @@ export const proofreadDocumentTool: ToolDefinition = {
       .flatMap((r) => r.issues)
       .filter((issue) => !parsed.kinds?.length || parsed.kinds.includes(issue.kind))
       .sort((a, b) => a.offset - b.offset);
+
+    const structures = results
+      .flatMap((r) => r.structures)
+      .sort((a, b) => a.offset - b.offset)
+      .slice(0, MAX_STRUCTURES);
 
     // Formulation check runs once over the whole body, not per paragraph: a
     // document title or a leader's assertion can wrap a line break, and a
@@ -306,6 +408,7 @@ export const proofreadDocumentTool: ToolDefinition = {
     return {
       ok: true,
       issues,
+      structures,
       formulations: formulation.findings,
       formulationsChecked: formulation.checked,
       ...(formulation.skipped ? { formulationNote: formulation.skipped } : {}),

@@ -421,6 +421,52 @@ export async function getSelectionContext(chars = 3000): Promise<SelectionContex
   });
 }
 
+/**
+ * Run a manuscript write under Word's native Track Changes.
+ *
+ * AI edits must be visible and rejectable in the document itself — a card list
+ * that claims "已采纳" while the body shows no revision is an illusion of
+ * control. We remember the author's original mode, turn tracking on for the
+ * write, and restore it afterwards: if they were not tracking, we do not leave
+ * the document in a state they did not choose.
+ *
+ * Failures are deliberately swallowed. Track Changes is WordApi 1.4 and older
+ * perpetual builds may not expose it; losing revision marks is bad, but losing
+ * the author's actual edit because a tracking API was unavailable is worse.
+ * The plain sandbox has no revisions and simply runs the write.
+ */
+async function withTrackedChanges<T>(write: () => Promise<T>): Promise<T> {
+  if (host !== 'word') return write();
+  let previous: Word.ChangeTrackingMode | 'Off' | 'TrackAll' | 'TrackMineOnly' | null = null;
+  try {
+    await Word.run(async (context) => {
+      context.document.load('changeTrackingMode');
+      await context.sync();
+      previous = context.document.changeTrackingMode;
+      if (previous !== 'TrackAll' && previous !== 'TrackMineOnly') {
+        context.document.changeTrackingMode = 'TrackAll';
+        await context.sync();
+      }
+    });
+  } catch {
+    previous = null;
+  }
+  try {
+    return await write();
+  } finally {
+    if (previous && previous !== 'TrackAll' && previous !== 'TrackMineOnly') {
+      try {
+        await Word.run(async (context) => {
+          context.document.changeTrackingMode = previous as Word.ChangeTrackingMode;
+          await context.sync();
+        });
+      } catch {
+        // Restoration is best-effort; never mask the write's own result.
+      }
+    }
+  }
+}
+
 function insertLocation(mode: WriteMode): Word.InsertLocation {
   if (mode === 'insert_after') return Word.InsertLocation.after;
   if (mode === 'insert_before') return Word.InsertLocation.before;
@@ -455,7 +501,7 @@ export async function applyWrite(text: string, mode: WriteMode): Promise<void> {
     notifyPlain();
     return;
   }
-  await Word.run(async (context) => {
+  await withTrackedChanges(() => Word.run(async (context) => {
     if (mode === 'append') {
       context.document.body.insertText(text, Word.InsertLocation.end);
     } else {
@@ -463,7 +509,7 @@ export async function applyWrite(text: string, mode: WriteMode): Promise<void> {
       selection.insertText(text, insertLocation(mode));
     }
     await context.sync();
-  });
+  }));
 }
 
 export async function replaceSelection(text: string): Promise<void> {
@@ -525,7 +571,7 @@ export async function replaceTextInDocument(original: string, replacement: strin
     }
     return false;
   }
-  return Word.run(async (context) => {
+  return withTrackedChanges(() => Word.run(async (context) => {
     const body = context.document.body;
     const found = body.search(original, { matchCase: true, matchWholeWord: false });
     found.load('items/length');
@@ -534,7 +580,7 @@ export async function replaceTextInDocument(original: string, replacement: strin
     found.items[0].insertText(replacement, Word.InsertLocation.replace);
     await context.sync();
     return true;
-  });
+  }));
 }
 
 function highlightColor(verdict: Verdict): string {
