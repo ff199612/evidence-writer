@@ -5,7 +5,7 @@ import {
   setSuggestionStatus,
   verifyClaim, continueText,
   recordSnapshot, snapshotTimeline,
-  listStyleMemories, learnStyleFromDraft, styleBrief,
+  listStyleMemories, learnStyleFromDraft, learnStyleFromEdits, styleBrief,
   type ProjectView, type VerifyOptions, type SnapshotTimeline, type StyleMemoryEntry,
 } from './api';
 import {
@@ -617,6 +617,9 @@ export default function App() {
   const [styleTypes, setStyleTypes] = useState<Array<{ doc_type: string; entries: number }>>([]);
   const [styleBusy, setStyleBusy] = useState(false);
   const [styleNote, setStyleNote] = useState('');
+  /** Kept apart from styleNote: this one reports inside the version panel, which
+   *  renders whether or not the style panel is open. */
+  const [handLearnNote, setHandLearnNote] = useState('');
   const [styleDraftText, setStyleDraftText] = useState('');
   const [draftId, setDraftId] = useState<number | undefined>(undefined);
   // Web is on unless the author explicitly turned it off. It used to default to
@@ -921,6 +924,39 @@ export default function App() {
       // so the panel never shows a populated preview above "no memory yet".
       void refreshStyle(docType);
     } catch (cause) { setStyleNote((cause as Error).message); }
+    finally { setStyleBusy(false); }
+  };
+
+  /**
+   * Turn the author's own hand edits into style rules in one click.
+   *
+   * The diff already splits changes by origin, so this needs no extra request:
+   * anything tagged `by: 'human'` is the author's own hand, which is exactly the
+   * evidence a style profile wants. AI hops are dropped — feeding those back
+   * would teach the model its own voice.
+   */
+  const handEdits = useMemo(
+    () => (timeline?.changes ?? []).filter((c) => c.by === 'human' && c.segments.some((s) => s.op !== 'equal')),
+    [timeline],
+  );
+
+  const learnFromHandEdits = async () => {
+    if (!docType) { setHandLearnNote('请先在上方选择文稿类型，手改记录才能归到对应文风'); return; }
+    if (!handEdits.length) { setHandLearnNote('还没有可学习的手改记录。手动改几处正文后再来。'); return; }
+    setStyleBusy(true); setHandLearnNote('');
+    try {
+      const label = docIdentity?.title || '手改记录';
+      const data = await learnStyleFromEdits(
+        docType,
+        handEdits.map((c) => ({ by: c.by, segments: c.segments })),
+        label,
+      );
+      setHandLearnNote(data.learned
+        ? `已从 ${handEdits.length} 段手改提取 ${data.learned} 条，写入 ${data.written} 条到「${docType}」。`
+          + (data.written < data.learned ? '\n其余为已有词条，按权重合并，未覆盖你手工维护的规则。' : '')
+        : `这 ${handEdits.length} 段手改里没有可归纳的措辞规则（长段改写跨度太大，不作为用词规则）。`);
+      await refreshStyle(docType);
+    } catch (cause) { setHandLearnNote((cause as Error).message); }
     finally { setStyleBusy(false); }
   };
 
@@ -1715,6 +1751,26 @@ export default function App() {
               <button className="link" onClick={() => void refreshTimeline()}>刷新</button>
               <button className="link" onClick={() => setShowTimeline(false)}>收起</button>
             </div>
+            {/* The shortcut from "I keep making this edit" to "stop making it".
+                Placed at panel level because it consumes every hand-edit hop at
+                once, and states the count so pressing it is never a blind bet. */}
+            {handEdits.length > 0 && (
+              <div className="hand-learn-row">
+                <span className="note">
+                  {docType
+                    ? `这 ${handEdits.length} 段手改可归纳为「${docType}」的文风`
+                    : `这 ${handEdits.length} 段手改可归纳为文风，先选文稿类型`}
+                </span>
+                <button
+                  className="proof-apply"
+                  disabled={styleBusy || !docType}
+                  onClick={() => void learnFromHandEdits()}
+                >{styleBusy ? '处理中…' : '转成风格词条'}</button>
+              </div>
+            )}
+            {/* Kept separate from styleNote: this panel renders whether or not the
+                style panel is open, so the outcome has to be reported here. */}
+            {handLearnNote && <pre className="style-note">{handLearnNote}</pre>}
             {timeline && timeline.changes.length === 0 && (
               <p className="note">还没有版本记录。AI 写入或你手动改过正文后，这里会逐段显示改了什么。</p>
             )}

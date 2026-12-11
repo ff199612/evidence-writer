@@ -55,4 +55,18 @@ describe('add-in style memory contract', () => {
     expect(api).toContain("'/api/style-memories'");
     expect(app).toContain('listStyleMemories');
   });
+
+  /**
+   * One-click conversion of hand edits. The guard that matters is the split:
+   * only `by: 'human'` hops may become rules, never AI hops.
+   */
+  it('converts only the author hand-edit hops into style rules', () => {
+    expect(app).toContain('learnFromHandEdits');
+    expect(app).toContain("c.by === 'human'");
+    expect(app).toContain('learnStyleFromEdits');
+    expect(api).toContain("'/api/style-memories/learn-edits'");
+    // Requires a document type before writing: an untyped rule would be
+    // injected into every later document.
+    expect(app).toMatch(/if \(!docType\) \{ setHandLearnNote/);
+  });
 });

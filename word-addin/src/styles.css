@@ -2120,3 +2120,19 @@ button.ghost.wide:hover { background: #fafafa; color: var(--accent); }
   color: #7a7368;
 }
 .style-src { flex: 0 0 auto; font-size: 11px; color: #a49e92; }
+
+/* The bridge from "I keep making this edit" to "stop making it". Sits inside
+   the version panel, styled as a call to action rather than a passive note. */
+.hand-learn-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  margin: 8px 0 4px;
+  padding: 7px 10px;
+  border: 1px dashed #d6c9b4;
+  border-radius: 6px;
+  background: #fdfaf3;
+}
+.hand-learn-row .note { flex: 1 1 auto; min-width: 0; }
+.hand-learn-row .proof-apply { flex: 0 0 auto; white-space: nowrap; }
